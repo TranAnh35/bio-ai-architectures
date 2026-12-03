@@ -1,0 +1,1236 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Khoảng Trống Nghiên Cứu Y Sinh Cho Kiến Trúc AI Thế Hệ Mới</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    body {
+      font-family: 'Be Vietnam Pro', sans-serif;
+      background-color: #FAF8F5;
+      color: #1E293B;
+    }
+    .font-mono-code {
+      font-family: 'JetBrains Mono', monospace;
+    }
+    .chart-container {
+      position: relative;
+      width: 100%;
+      max-width: 600px;
+      margin-left: auto;
+      margin-right: auto;
+      height: 300px;
+      max-height: 380px;
+    }
+    @media (min-width: 768px) {
+      .chart-container {
+        height: 340px;
+      }
+    }
+    .nav-pill-active {
+      background-color: #0F766E;
+      color: #FFFFFF;
+      box-shadow: 0 2px 6px rgba(15, 118, 110, 0.25);
+    }
+    .card-surface {
+      background-color: #FFFFFF;
+      border: 1px solid #E7E2D8;
+      transition: all 0.2s ease;
+    }
+    .card-surface:hover {
+      border-color: #0F766E;
+      box-shadow: 0 8px 20px -6px rgba(30, 41, 59, 0.08);
+    }
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: #F3EFE8;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #CBD5E1;
+      border-radius: 3px;
+    }
+  </style>
+</head>
+<body class="antialiased selection:bg-teal-100 selection:text-teal-900 overflow-x-hidden">
+  <!-- Chosen Palette: Warm Parchment & Biomedical Teal (Main background #FAF8F5, elevated cards #FFFFFF, soft sand secondary #F3EFE8, deep slate text #1E293B, primary biomedical teal #0F766E, warm amber accent #B45309) -->
+
+  <!-- Application Structure Plan: The SPA is architected into 4 task-oriented research workspaces rather than a linear document mirror: (1) Strategic Landscape & MLP Bottlenecks (why not to fight MLP on static tasks, visualizing the 4 structural blind spots and the Hardware Lottery), (2) Interactive 7 Biomedical Research Gaps Explorer (combining a multi-dimensional scatter matrix with a filterable detail inspector), (3) Bio-to-Nature Translation Lab & 3 Candidate Architectures (interactive 4-step translation protocol, 5 Nature/PNAS precedent matrix, and interactive HTML/CSS architectural blueprints), and (4) Validation Roadmap & Trade-off Simulator (including an interactive sparsity break-even calculator for temporal delay models and an Anti-Metaphor ablation checklist). This non-linear dashboard structure lets an AI researcher rapidly compare gaps, inspect mathematical operators, and evaluate feasibility. -->
+
+  <!-- Visualization & Content Choices:
+    1. MLP vs. Bio-AI Capability Radar Chart (Chart.js Canvas): Compares Dense MLP/Transformer against Biological Multi-timescale Systems across 5 dimensions (Static GPU Scaling, Continual Plasticity, Catastrophic Forgetting Resistance, Routing Efficiency, Energy/Local Credit) -> Goal: Compare -> Interactive toggle to overlay target candidate profiles -> No SVG.
+    2. 7 Research Gaps Strategic Matrix Bubble/Scatter Chart (Chart.js Canvas): Plots the 7 biomedical mechanisms by GPU Compatibility (X), Theoretical Novelty (Y), and Readiness/Evidence (Bubble size) -> Goal: Relationships/Organize -> Clicking a point updates the deep-dive inspector panel -> No SVG.
+    3. Temporal Delay Memory Break-Even Bar/Line Chart (Chart.js Canvas): Visualizes the 2026 empirical finding requiring 43% sparsity (axonal delay) and 74% sparsity (synaptic delay) to match dense baseline memory footprints, with interactive sparsity slider -> Goal: Change/Compare -> No SVG.
+    4. Interactive Candidate Blueprint Diagrams & 4-Step Protocol: Built with structured HTML/CSS Tailwind grids, flexbox connectors, and Unicode icons -> Goal: Organize -> Clickable nodes reveal operator equations and target Nature benchmarks -> No SVG/Mermaid.
+  -->
+
+  <!-- CONFIRMATION: NO SVG graphics used. NO Mermaid JS used. -->
+
+  <header class="sticky top-0 z-40 bg-[#FAF8F5]/95 backdrop-blur-md border-b border-[#E7E2D8]">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-xl bg-teal-800 text-white flex items-center justify-center text-xl font-bold shadow-sm">
+          🧬
+        </div>
+        <div>
+          <div class="flex items-center gap-2">
+            <span class="text-xs font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-amber-100 text-amber-800">Chiến lược Nature / PNAS / NMI</span>
+            <span class="text-xs text-slate-500 hidden sm:inline">Tổng hợp Y sinh – AI 2023–2026</span>
+          </div>
+          <h1 class="text-base sm:text-lg font-bold text-slate-900 leading-tight">
+            Khoảng Trống Y Sinh Cho Kiến Trúc AI Thế Hệ Mới
+          </h1>
+        </div>
+      </div>
+
+      <nav class="flex flex-wrap items-center gap-1.5" aria-label="Điều hướng chính">
+        <button onclick="switchSection('landscape')" id="nav-landscape" class="nav-btn nav-pill-active px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition cursor-pointer">
+          1. Chiến trường Ngoài MLP
+        </button>
+        <button onclick="switchSection('gaps')" id="nav-gaps" class="nav-btn px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium text-slate-700 hover:bg-[#EFECE6] transition cursor-pointer">
+          2. 7 Khoảng trống Y sinh
+        </button>
+        <button onclick="switchSection('blueprints')" id="nav-blueprints" class="nav-btn px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium text-slate-700 hover:bg-[#EFECE6] transition cursor-pointer">
+          3. Dịch thuật & 3 Kiến trúc
+        </button>
+        <button onclick="switchSection('validation')" id="nav-validation" class="nav-btn px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium text-slate-700 hover:bg-[#EFECE6] transition cursor-pointer">
+          4. Kiểm chứng & Cạm bẫy
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-10">
+
+    <section class="bg-[#F3EFE8] border border-[#E2DCD0] rounded-2xl p-5 sm:p-7">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
+        <div class="lg:col-span-8 space-y-3">
+          <p class="text-xs font-semibold uppercase tracking-widest text-teal-800">Luận điểm Cốt lõi của Báo cáo</p>
+          <h2 class="text-xl sm:text-2xl font-bold text-slate-900">
+            Rời bỏ nơ-ron điểm bão hòa để tiến vào cơ chế phi-khớp thần kinh, đa thang thời gian và phi-nơ-ron
+          </h2>
+          <p class="text-sm sm:text-base text-slate-700 leading-relaxed">
+            Cố gắng vượt qua Perceptron đa tầng (MLP) và Transformer trên các bài toán học có giám sát tĩnh là bất khả thi về mặt thực nghiệm và phần cứng. Tuy nhiên, cánh cửa công bố trên <em>Nature</em> hay <em>PNAS</em> đang mở rộng ở nơi học sâu đương đại bế tắc: <strong>mất độ dẻo (loss of plasticity)</strong>, <strong>quên thảm họa</strong>, <strong>định tuyến O(N²)</strong> và <strong>nút thắt năng lượng / gán tín dụng cục bộ</strong>.
+          </p>
+        </div>
+        <div class="lg:col-span-4 grid grid-cols-2 gap-3">
+          <div class="bg-white rounded-xl p-3.5 border border-[#E7E2D8]">
+            <div class="text-2xl font-bold text-teal-800">7</div>
+            <div class="text-xs text-slate-600 mt-0.5">Khoảng trống y sinh chưa khai thác (2023–2026)</div>
+          </div>
+          <div class="bg-white rounded-xl p-3.5 border border-[#E7E2D8]">
+            <div class="text-2xl font-bold text-amber-700">4</div>
+            <div class="text-xs text-slate-600 mt-0.5">Tử huyệt cấu trúc của MLP & Transformer</div>
+          </div>
+          <div class="bg-white rounded-xl p-3.5 border border-[#E7E2D8]">
+            <div class="text-2xl font-bold text-slate-800">50–90%</div>
+            <div class="text-xs text-slate-600 mt-0.5">Tỷ trọng tế bào glia bị bỏ quên khỏi công thức AI</div>
+          </div>
+          <div class="bg-white rounded-xl p-3.5 border border-[#E7E2D8]">
+            <div class="text-2xl font-bold text-indigo-700">3</div>
+            <div class="text-xs text-slate-600 mt-0.5">Bản thiết kế kiến trúc ứng viên chuẩn Top Journal</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 1: STRATEGIC LANDSCAPE -->
+    <section id="sec-landscape" class="workspace-section space-y-6">
+      <div class="border-b border-[#E7E2D8] pb-4">
+        <span class="text-xs font-semibold uppercase tracking-wider text-teal-800">Phần 01 / Phân tích Bối cảnh & Rào cản</span>
+        <h2 class="text-xl sm:text-2xl font-bold text-slate-900 mt-1">Giải Mã Cánh Cửa Hẹp: Ba Rào Cản Thực Sự & Bốn Tử Huyệt Của Học Sâu</h2>
+        <p class="text-sm text-slate-600 mt-2 leading-relaxed">
+          Phần này hệ thống hóa lý do phần lớn kiến trúc "lấy cảm hứng sinh học" thất bại trước hội đồng phản biện đỉnh cao—từ hiệu ứng <strong>Xổ số phần cứng</strong> và <strong>Quy luật mở rộng</strong> đến cái bẫy <strong>Tái đóng gói ẩn dụ</strong>—đồng thời xác định chính xác bốn mặt trận nơi MLP và Transformer lộ rõ giới hạn gốc rễ. Hãy tương tác với biểu đồ radar và thẻ rào cản bên dưới để đối chiếu năng lực các hệ hình.
+        </p>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div class="lg:col-span-6 card-surface rounded-2xl p-5 flex flex-col justify-between">
+          <div>
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <h3 class="font-bold text-slate-900 text-base">Đối chiếu Biên độ Năng lực: MLP/Transformer vs. Hệ Bio-AI</h3>
+              <div class="flex gap-1.5">
+                <button onclick="toggleRadarDataset(2)" id="btn-radar-candidate" class="text-xs px-2.5 py-1 rounded-md bg-teal-50 text-teal-800 border border-teal-200 font-medium hover:bg-teal-100 cursor-pointer">
+                  + Hiện Kiến trúc Đa chất nền
+                </button>
+              </div>
+            </div>
+            <p class="text-xs text-slate-600 mb-4">
+              Biểu đồ cho thấy MLP/Transformer thống trị tuyệt đối ở khả năng mở rộng tĩnh trên GPU, nhưng sụp đổ ở tính dẻo suốt đời (Continual ImageNet 2.000 tác vụ) và hiệu quả năng lượng cục bộ.
+            </p>
+          </div>
+
+          <div class="chart-container">
+            <canvas id="radarLandscapeChart"></canvas>
+          </div>
+
+          <div class="mt-4 pt-3 border-t border-slate-100 text-xs text-slate-600 flex items-start gap-2">
+            <span class="text-amber-700 font-bold">💡 Kết luận chiến lược:</span>
+            <span>Không cạnh tranh trực diện ở trục "Khớp hàm tĩnh GPU"; hãy định vị bài báo ở 4 trục còn lại nơi bằng chứng thực nghiệm của Dohare & Sutton (<em>Nature</em>, 2024) và Kudithipudi (<em>Nature</em>, 2025) đã mở sẵn khoảng trống.</span>
+          </div>
+        </div>
+
+        <div class="lg:col-span-6 space-y-4">
+          <div class="card-surface rounded-2xl p-5">
+            <h3 class="font-bold text-slate-900 text-base mb-3">Ba Lực Cản Hệ Thống Khi Đưa Ý Tưởng Y Sinh Vào AI</h3>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div class="p-3.5 rounded-xl bg-[#FAF8F5] border border-[#E7E2D8]">
+                <div class="text-lg mb-1">🎰</div>
+                <h4 class="font-semibold text-sm text-slate-900">Xổ số Phần cứng</h4>
+                <p class="text-xs text-slate-600 mt-1 leading-relaxed">
+                  GPU tối ưu cho nhân ma trận dày đặc. Mô hình xung rời rạc (SNN) hay vi phân tuần tự (Neural ODE) chịu bất lợi tốc độ nặng nề nếu không có phép xấp xỉ dạng đóng như CfC.
+                </p>
+              </div>
+              <div class="p-3.5 rounded-xl bg-[#FAF8F5] border border-[#E7E2D8]">
+                <div class="text-lg mb-1">⚖️</div>
+                <h4 class="font-semibold text-sm text-slate-900">Nghịch lý Scaling</h4>
+                <p class="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Ở kích thước vô hạn, mạng cần ít cấu trúc cứng hơn. Ngược lại, động lực học sinh học tỏa sáng ở biên tài nguyên cực nhỏ (12–30 nơ-ron điều khiển xe/drone) và môi trường biến đổi liên tục.
+                </p>
+              </div>
+              <div class="p-3.5 rounded-xl bg-[#FAF8F5] border border-[#E7E2D8]">
+                <div class="text-lg mb-1">🎭</div>
+                <h4 class="font-semibold text-sm text-slate-900">Bẫy Tái đóng gói</h4>
+                <p class="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Hơn 1/3 thuật toán bio-inspired chỉ đổi tên toán tử cũ sang tên sinh học (Somvanshi et al., 2025). <em>Nature</em> đòi hỏi tính mới ở cấp độ toán tử hoặc năng lực trồi sinh thực thụ.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div class="card-surface rounded-2xl p-5">
+            <h3 class="font-bold text-slate-900 text-base mb-2">Bốn Tử Huyệt Cấu Trúc Của Học Sâu Đương Đại</h3>
+            <p class="text-xs text-slate-600 mb-3">Chọn từng tử huyệt để xem bằng chứng từ các tạp chí hàng đầu và cơ chế y sinh đối ứng:</p>
+            <div class="grid grid-cols-2 gap-2 mb-3" id="bottleneck-tabs">
+              <button onclick="selectBottleneck(0)" class="bn-btn text-left p-2.5 rounded-xl border border-teal-700 bg-teal-50/70 transition cursor-pointer">
+                <div class="text-xs font-bold text-teal-900">1. Mất độ dẻo (Loss of Plasticity)</div>
+                <div class="text-[11px] text-teal-700">Nature, 8/2024 • Dohare & Sutton</div>
+              </button>
+              <button onclick="selectBottleneck(1)" class="bn-btn text-left p-2.5 rounded-xl border border-[#E7E2D8] bg-white hover:bg-slate-50 transition cursor-pointer">
+                <div class="text-xs font-bold text-slate-800">2. Quên thảm họa & Xung đột</div>
+                <div class="text-[11px] text-slate-500">BioSystems 2023 • Nature 2024</div>
+              </button>
+              <button onclick="selectBottleneck(2)" class="bn-btn text-left p-2.5 rounded-xl border border-[#E7E2D8] bg-white hover:bg-slate-50 transition cursor-pointer">
+                <div class="text-xs font-bold text-slate-800">3. Định tuyến O(N²) & Thiếu hiện thân</div>
+                <div class="text-[11px] text-slate-500">Nat. Comm. 2023 • Neuron 2023</div>
+              </button>
+              <button onclick="selectBottleneck(3)" class="bn-btn text-left p-2.5 rounded-xl border border-[#E7E2D8] bg-white hover:bg-slate-50 transition cursor-pointer">
+                <div class="text-xs font-bold text-slate-800">4. Khóa cập nhật & Nút thắt Năng lượng</div>
+                <div class="text-[11px] text-slate-500">Nat. Neurosci. 2024 • Nature 2025</div>
+              </button>
+            </div>
+            <div id="bottleneck-detail" class="p-3.5 rounded-xl bg-[#FAF8F5] border border-[#E7E2D8] text-xs text-slate-700 space-y-1.5">
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: 7 BIOMEDICAL RESEARCH GAPS -->
+    <section id="sec-gaps" class="workspace-section space-y-6">
+      <div class="border-b border-[#E7E2D8] pb-4">
+        <span class="text-xs font-semibold uppercase tracking-wider text-teal-800">Phần 02 / Bản Đồ Khoảng Trống Y Sinh</span>
+        <h2 class="text-xl sm:text-2xl font-bold text-slate-900 mt-1">Phân Tích Chuyên Sâu 7 Nguyên Lý Y Sinh Chưa Được Khai Thác Đúng Mức</h2>
+        <p class="text-sm text-slate-600 mt-2 leading-relaxed">
+          Suốt hơn bảy thập kỷ, công thức nơ-ron điểm $y = \sigma(Wx + b)$ đã lược bỏ 50–90% tế bào đệm của não bộ, trường điện ngoại bào, tính toán nhánh gai và bộ nhớ phân tử nội bào. Hãy lọc theo nhóm cơ chế hoặc nhấp trực tiếp vào từng điểm trên biểu đồ phân tán và danh sách để khám phá <strong>cơ chế y sinh</strong>, <strong>hiện trạng AI</strong> và <strong>khoảng trống nghiên cứu thực sự</strong> của từng hướng.
+        </p>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-3 bg-white p-3.5 rounded-xl border border-[#E7E2D8]">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-xs font-semibold text-slate-600 mr-1">Lọc theo hướng:</span>
+          <button onclick="filterGaps('all')" class="gap-filter-btn px-3 py-1 rounded-lg text-xs font-medium bg-teal-800 text-white cursor-pointer" data-filter="all">Tất cả (7)</button>
+          <button onclick="filterGaps('gpu')" class="gap-filter-btn px-3 py-1 rounded-lg text-xs font-medium bg-[#F3EFE8] text-slate-700 hover:bg-teal-50 cursor-pointer" data-filter="gpu">Tương thích GPU cao</button>
+          <button onclick="filterGaps('routing')" class="gap-filter-btn px-3 py-1 rounded-lg text-xs font-medium bg-[#F3EFE8] text-slate-700 hover:bg-teal-50 cursor-pointer" data-filter="routing">Giải quyết O(N²) / Ngữ cảnh</button>
+          <button onclick="filterGaps('continual')" class="gap-filter-btn px-3 py-1 rounded-lg text-xs font-medium bg-[#F3EFE8] text-slate-700 hover:bg-teal-50 cursor-pointer" data-filter="continual">Chống Quên & Mất độ dẻo</button>
+        </div>
+        <div class="text-xs text-slate-500">
+          Nhấp vào thẻ hoặc điểm trên biểu đồ để xem phân tích chi tiết
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div class="lg:col-span-5 space-y-4">
+          <div class="card-surface rounded-2xl p-4">
+            <h3 class="font-bold text-slate-900 text-sm mb-1">Ma trận Khả thi Phần cứng vs. Độ Mới Lý thuyết</h3>
+            <p class="text-xs text-slate-500 mb-3">Trục X: Mức tương thích GPU hiện tại | Trục Y: Tính mới kiến trúc | Kích thước: Độ chín bằng chứng y sinh</p>
+            <div class="chart-container" style="height: 270px;">
+              <canvas id="gapsScatterChart"></canvas>
+            </div>
+          </div>
+
+          <div id="gaps-list" class="space-y-2 max-h-[420px] overflow-y-auto custom-scrollbar pr-1">
+          </div>
+        </div>
+
+        <div class="lg:col-span-7">
+          <div id="gap-inspector" class="card-surface rounded-2xl p-6 sticky top-20 space-y-5">
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: TRANSLATION PROTOCOL & 3 CANDIDATE BLUEPRINTS -->
+    <section id="sec-blueprints" class="workspace-section space-y-6">
+      <div class="border-b border-[#E7E2D8] pb-4">
+        <span class="text-xs font-semibold uppercase tracking-wider text-teal-800">Phần 03 / Phương Pháp Luận & Thiết Kế Kiến Trúc</span>
+        <h2 class="text-xl sm:text-2xl font-bold text-slate-900 mt-1">Quy Trình Dịch Thuật 4 Bước & 3 Bản Thiết Kế Ứng Viên Chuẩn Nature</h2>
+        <p class="text-sm text-slate-600 mt-2 leading-relaxed">
+          Để vượt qua <em>khoảng cách chất nền</em> giữa hóa học ướt và số học dấu phẩy động, nhà nghiên cứu phải thực hiện quy trình dịch thuật toán học 4 bước như các công trình tiêu biểu (CfC, Astrocyte-DAM, Prospective Configuration, Continual Backprop, dANN). Bên dưới là khung phương pháp luận cùng trình khám phá tương tác của <strong>3 kiến trúc ứng viên</strong> được ghép đôi từ 7 khoảng trống trên.
+        </p>
+      </div>
+
+      <div class="card-surface rounded-2xl p-5">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
+          <div>
+            <h3 class="font-bold text-slate-900 text-base">Quy Trình Dịch Thuật Từ Y Sinh Sang Toán Tử AI (4 Bước Chuẩn)</h3>
+            <p class="text-xs text-slate-600">Nhấp vào từng bước để xem tiêu chuẩn thẩm định của hội đồng <em>Nature / PNAS</em></p>
+          </div>
+          <span class="text-xs font-mono-code px-2.5 py-1 rounded bg-slate-100 text-slate-700">Substrate Gap → Operator Novelty</span>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-4" id="protocol-steps">
+        </div>
+
+        <div id="protocol-step-detail" class="p-4 rounded-xl bg-[#FAF8F5] border border-[#E7E2D8] text-xs sm:text-sm text-slate-700">
+        </div>
+      </div>
+
+      <div class="card-surface rounded-2xl p-5 space-y-5">
+        <div class="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-[#E7E2D8] pb-4">
+          <div>
+            <span class="text-xs font-semibold uppercase tracking-wider text-amber-700">Trình Khám Phá Kiến Trúc Ứng Viên</span>
+            <h3 class="font-bold text-slate-900 text-lg mt-0.5">Chọn Một Trong Ba Hướng Thiết Kế Đột Phá (2026–2028)</h3>
+          </div>
+          <div class="flex flex-wrap gap-2" id="candidate-selector">
+            <button onclick="selectCandidate(0)" class="cand-btn px-3.5 py-2 rounded-xl text-xs font-semibold bg-teal-800 text-white shadow-sm cursor-pointer">
+              Ứng viên 1: Nhánh gai – Tế bào hình sao (GPU cao)
+            </button>
+            <button onclick="selectCandidate(1)" class="cand-btn px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#F3EFE8] text-slate-800 hover:bg-teal-50 cursor-pointer">
+              Ứng viên 2: Truyền thông kép Ephaptic (Hậu-Transformer)
+            </button>
+            <button onclick="selectCandidate(2)" class="cand-btn px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#F3EFE8] text-slate-800 hover:bg-teal-50 cursor-pointer">
+              Ứng viên 3: Tiên đoán dạng đóng + Miễn dịch (Hậu-Backprop)
+            </button>
+          </div>
+        </div>
+
+        <div id="candidate-blueprint-view" class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        </div>
+      </div>
+
+      <div class="card-surface rounded-2xl p-5 overflow-hidden">
+        <h3 class="font-bold text-slate-900 text-base mb-1">Đối Chiếu 5 Công Trình Bio-AI Tiền Lệ Thành Công Trên Top Journal</h3>
+        <p class="text-xs text-slate-600 mb-4">Cách các tác giả hàng đầu biến hiện tượng y sinh thành định lý toán học và dự đoán kiểm chứng được.</p>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr class="bg-[#F3EFE8] text-slate-800 border-b border-[#E2DCD0]">
+                <th class="p-3 font-semibold">Công trình & Tạp chí</th>
+                <th class="p-3 font-semibold">Cơ chế y sinh</th>
+                <th class="p-3 font-semibold">Phép trừu tượng hóa toán học</th>
+                <th class="p-3 font-semibold">Điểm mù AI giải quyết</th>
+                <th class="p-3 font-semibold">Yếu tố thuyết phục hội đồng</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[#E7E2D8] text-slate-700">
+              <tr class="hover:bg-[#FAF8F5]">
+                <td class="p-3 font-semibold text-teal-900">CfC<br><span class="font-normal text-slate-500">Hasani et al., NMI 2022</span></td>
+                <td class="p-3">Động lực học màng dẫn truyền & khớp thần kinh phi tuyến</td>
+                <td class="p-3">Nghiệm dạng đóng xấp xỉ có cận sai số chặt cho hệ ODE Liquid Time-Constant</td>
+                <td class="p-3">Chi phí bộ giải ODE; nhanh hơn ≥100×, chính xác/thời gian tăng >150×</td>
+                <td class="p-3">Chứng minh toán học độ chặt + mở rộng GPU thực tế</td>
+              </tr>
+              <tr class="hover:bg-[#FAF8F5]">
+                <td class="p-3 font-semibold text-teal-900">Astrocyte-DAM<br><span class="font-normal text-slate-500">Kozachkov et al., PNAS 2023+</span></td>
+                <td class="p-3">Khớp thần kinh ba thành phần & dòng Ca²⁺ tế bào hình sao</td>
+                <td class="p-3">Hệ động lực Lagrangian sinh tương tác bậc bốn T<sub>ijkl</sub> (~N² đơn vị)</td>
+                <td class="p-3">Thống nhất lý thuyết Transformer & Bộ nhớ Liên kết Dày đặc</td>
+                <td class="p-3">Dự đoán thực nghiệm bác bỏ được (tắt Ca²⁺ giảm hồi tưởng)</td>
+              </tr>
+              <tr class="hover:bg-[#FAF8F5]">
+                <td class="p-3 font-semibold text-teal-900">Prospective Config.<br><span class="font-normal text-slate-500">Song et al., Nat. Neurosci. 2024</span></td>
+                <td class="p-3">Mã hóa tiên đoán vỏ não (Predictive Coding)</td>
+                <td class="p-3">Thư giãn trạng thái hoạt động về cực tiểu năng lượng <em>trước</em> cập nhật Hebb</td>
+                <td class="p-3">Quên thảm họa & thích ứng ngữ cảnh ngoài backpropagation</td>
+                <td class="p-3">Khớp định lượng dữ liệu hành vi suy luận ngữ cảnh ở người</td>
+              </tr>
+              <tr class="hover:bg-[#FAF8F5]">
+                <td class="p-3 font-semibold text-teal-900">Continual Backprop<br><span class="font-normal text-slate-500">Dohare, Sutton et al., Nature 2024</span></td>
+                <td class="p-3">Thay thế liên tục các đơn vị kém hoạt động</td>
+                <td class="p-3">Bổ sung thành phần ngẫu nhiên tái khởi tạo chọn lọc đơn vị ít hữu ích</td>
+                <td class="p-3">Khắc phục <em>Mất độ dẻo</em> qua ≥5.000 tác vụ không dừng</td>
+                <td class="p-3">Khảo sát hệ thống trên Continual ImageNet & CIFAR-100</td>
+              </tr>
+              <tr class="hover:bg-[#FAF8F5]">
+                <td class="p-3 font-semibold text-teal-900">dANN<br><span class="font-normal text-slate-500">Chavlis & Poirazi, Nat. Comm. 2025</span></td>
+                <td class="p-3">Hình thái nhánh gai & trường tiếp nhận cục bộ thưa</td>
+                <td class="p-3">Kiến trúc 2 tầng thưa có cấu trúc (nhánh gai → thân tế bào)</td>
+                <td class="p-3">Giảm mạnh tham số huấn luyện & chống quá khớp trên ảnh</td>
+                <td class="p-3">Chạy chuẩn trên PyTorch/JAX kèm phân tích chiến lược học</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: VALIDATION ROADMAP & PITFALLS -->
+    <section id="sec-validation" class="workspace-section space-y-6">
+      <div class="border-b border-[#E7E2D8] pb-4">
+        <span class="text-xs font-semibold uppercase tracking-wider text-teal-800">Phần 04 / Thực Nghiệm & Kỷ Luật Phản Biện</span>
+        <h2 class="text-xl sm:text-2xl font-bold text-slate-900 mt-1">Lộ Trình Kiểm Chứng Thực Nghiệm & Những Cạm Bẫy Cần Tránh</h2>
+        <p class="text-sm text-slate-600 mt-2 leading-relaxed">
+          Ngay cả một nguyên lý y sinh xuất sắc cũng có thể bị từ chối nếu đánh giá trên benchmark tĩnh đã bão hòa, bỏ qua chi phí bộ nhớ tham số phụ trợ, hoặc thiếu phép thử cắt bỏ chống ẩn dụ. Hãy dùng bộ mô phỏng ngưỡng hòa vốn bộ nhớ và danh mục kiểm tra thực nghiệm dưới đây để chuẩn bị bộ thí nghiệm thuyết phục.
+        </p>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div class="lg:col-span-6 card-surface rounded-2xl p-5 flex flex-col justify-between">
+          <div>
+            <h3 class="font-bold text-slate-900 text-base">Bài Học Cái Giá Bộ Nhớ: Ngưỡng Độ Thưa Hòa Vốn Của Độ Trễ Học Được</h3>
+            <p class="text-xs text-slate-600 mt-1 mb-3">
+              Nghiên cứu năm 2026 trên SHD/SSC chỉ ra việc thêm tham số độ trễ giúp tăng ~3% độ chính xác, nhưng làm phình dấu chân bộ nhớ nếu không đủ thưa. Hãy kéo thanh trượt độ thưa để xem điểm hòa vốn so với mô hình cơ sở dày đặc (100%):
+            </p>
+
+            <div class="bg-[#FAF8F5] p-3 rounded-xl border border-[#E7E2D8] mb-3">
+              <div class="flex items-center justify-between text-xs font-semibold mb-1.5">
+                <span>Tỷ lệ cắt tỉa thưa mạng (Sparsity): <span id="sparsity-val" class="text-teal-800 font-mono-code text-sm">50%</span></span>
+                <span id="sparsity-status" class="px-2 py-0.5 rounded bg-teal-100 text-teal-900">Đạt hòa vốn Độ trễ Sợi trục</span>
+              </div>
+              <input type="range" id="sparsity-slider" min="0" max="90" value="50" class="w-full accent-teal-700 cursor-pointer" oninput="updateSparsityChart(this.value)" />
+              <div class="flex justify-between text-[10px] text-slate-500 mt-1">
+                <span>0% (Dày đặc)</span>
+                <span>43% (Hòa vốn Sợi trục)</span>
+                <span>74% (Hòa vốn Khớp thần kinh)</span>
+                <span>90%</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="chart-container" style="height: 250px;">
+            <canvas id="memoryTradeoffChart"></canvas>
+          </div>
+
+          <p class="text-xs text-slate-600 mt-3 pt-2 border-t border-slate-100">
+            <strong>Gợi ý đột phá:</strong> Dùng <em>điều biến độ trễ ephaptic</em> (độ trễ tập thể theo cường độ bó sợi) giúp né hoàn toàn ngưỡng thưa 43–74% vì không cần lưu bảng tham số độ trễ riêng cho từng khớp thần kinh.
+          </p>
+        </div>
+
+        <div class="lg:col-span-6 card-surface rounded-2xl p-5 space-y-4">
+          <div class="flex items-center justify-between">
+            <div>
+              <h3 class="font-bold text-slate-900 text-base">Bộ Kiểm Tra Kỷ Luật Bản Thảo Top Journal</h3>
+              <p class="text-xs text-slate-600">Đánh dấu các tiêu chuẩn đã hoàn thiện cho kiến trúc của bạn</p>
+            </div>
+            <span id="checklist-score" class="text-xs font-bold px-2.5 py-1 rounded-full bg-teal-50 text-teal-800 border border-teal-200">0 / 4 Hoàn tất</span>
+          </div>
+
+          <div class="space-y-2.5" id="validation-checklist">
+            <label class="flex items-start gap-3 p-3.5 rounded-xl bg-[#FAF8F5] border border-[#E7E2D8] hover:border-teal-600 cursor-pointer transition">
+              <input type="checkbox" class="val-check mt-1 accent-teal-700 w-4 h-4" onchange="updateChecklistScore()" />
+              <div class="text-xs space-y-1">
+                <div class="font-bold text-slate-900">1. Định chuẩn trên "Thước đo Sống còn" thay vì benchmark bão hòa</div>
+                <p class="text-slate-600 leading-relaxed">
+                  Thay vì lấy độ chính xác MNIST/CIFAR tĩnh làm trọng tâm, hãy kiểm chứng trên <strong>Continual ImageNet</strong> (≥2.000–5.000 tác vụ đo mất độ dẻo + quên thảm họa), <strong>psMNIST/nsCIFAR-10</strong>, <strong>Super-dimensional ICL</strong>, <strong>ARC-AGI</strong> và khung <strong>NeuroBench</strong> (<em>Nat. Comm.</em>, 2025).
+                </p>
+              </div>
+            </label>
+
+            <label class="flex items-start gap-3 p-3.5 rounded-xl bg-[#FAF8F5] border border-[#E7E2D8] hover:border-teal-600 cursor-pointer transition">
+              <input type="checkbox" class="val-check mt-1 accent-teal-700 w-4 h-4" onchange="updateChecklistScore()" />
+              <div class="text-xs space-y-1">
+                <div class="font-bold text-slate-900">2. Phép thử Cắt bỏ Chống Ẩn dụ (Anti-Metaphor Ablation)</div>
+                <p class="text-slate-600 leading-relaxed">
+                  Đối chứng ngang số tham số & FLOPs bằng cách tước bỏ cấu trúc sinh học (thay trường ephaptic bằng trung bình toàn cục, thay nhánh gai bằng MLP 2 tầng, thay cổng chuyển hóa bằng L2 / Shrink-and-Perturb) để chứng minh chênh lệch thống kê hoặc đặc tính định tính (giảm phương sai hạt giống, tự phục hồi).
+                </p>
+              </div>
+            </label>
+
+            <label class="flex items-start gap-3 p-3.5 rounded-xl bg-[#FAF8F5] border border-[#E7E2D8] hover:border-teal-600 cursor-pointer transition">
+              <input type="checkbox" class="val-check mt-1 accent-teal-700 w-4 h-4" onchange="updateChecklistScore()" />
+              <div class="text-xs space-y-1">
+                <div class="font-bold text-slate-900">3. Báo cáo tường minh Đường biên Đánh đổi (Pareto Frontier)</div>
+                <p class="text-slate-600 leading-relaxed">
+                  Công bố đồng thời độ chính xác, thời gian chạy thực tế trên GPU (wall-clock time), dấu chân bộ nhớ tham số phụ trợ và chi phí năng lượng/hoạt động thưa thay vì chỉ báo cáo số lượng tham số trọng số danh nghĩa.
+                </p>
+              </div>
+            </label>
+
+            <label class="flex items-start gap-3 p-3.5 rounded-xl bg-[#FAF8F5] border border-[#E7E2D8] hover:border-teal-600 cursor-pointer transition">
+              <input type="checkbox" class="val-check mt-1 accent-teal-700 w-4 h-4" onchange="updateChecklistScore()" />
+              <div class="text-xs space-y-1">
+                <div class="font-bold text-slate-900">4. Thiết lập Dự đoán Sinh học Kiểm chứng / Bác bỏ được</div>
+                <p class="text-slate-600 leading-relaxed">
+                  Đối chiếu trạng thái ẩn của mô hình với dữ liệu sinh học thực (sóng Ca²⁺ tế bào hình sao, tín hiệu LFP đa điện cực, hồ sơ thụ thể GPCR đơn bào hoặc dữ liệu hành vi chuyển đổi ngữ cảnh) để mở cánh cửa tạp chí liên ngành đỉnh cao.
+                </p>
+              </div>
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="border-t border-[#E7E2D8] bg-[#F3EFE8] mt-12 py-6">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600">
+      <div>
+        Tổng hợp phân tích từ các công bố <em>Nature</em>, <em>Nature Neuroscience</em>, <em>Nature Machine Intelligence</em>, <em>Nature Metabolism</em>, <em>Nature Communications</em>, <em>PNAS</em> & <em>Neuron</em> (2022–2026).
+      </div>
+      <div class="font-medium text-teal-800">
+        Ứng dụng Khám phá Chiến lược Kiến trúc Bio-AI
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const bottlenecksData = [
+      {
+        title: "1. Mất độ dẻo (Loss of Plasticity)",
+        evidence: "Dohare, Sutton và cộng sự (Nature, tháng 8/2024) chứng minh trên Continual ImageNet rằng đến tác vụ thứ 2.000, lan truyền ngược tiêu chuẩn (SGD/Adam) mất phần lớn khả năng học dữ liệu mới ở mọi tốc độ học.",
+        implication: "Hạ gradient thuần túy làm bão hòa đơn vị và giảm thứ hạng biểu diễn. Cần cơ chế tái khởi tạo có chọn lọc, cổng chuyển hóa năng lượng hoặc tiến hóa quần thể phi-gradient."
+      },
+      {
+        title: "2. Quên thảm họa & Xung đột Tri thức",
+        evidence: "Mạng nơ-ron hiện đại nhồi chung dữ kiện định lượng (facts), mô hình sinh và cơ chế suy luận vào cùng ma trận trọng số W, gây nhiễu chéo khi cập nhật liên tục.",
+        implication: "Tách biệt mã trí nhớ phân tử nội bào (mô hình sinh) khỏi trọng số khớp thần kinh (suy luận xấp xỉ) theo học thuyết của Gershman (BioSystems, 2023) hoặc dùng bộ đệm khớp thần kinh."
+      },
+      {
+        title: "3. Định tuyến O(N²) & Thiếu Năng lực Hiện thân",
+        evidence: "Self-Attention chịu chi phí O(N²) khi mở rộng ngữ cảnh, trong khi Zador et al. (Nat. Comm., 2023) nhấn mạnh học sâu vẫn yếu ở Phép thử Turing Hiện thân (tương tác cảm giác–vận động linh hoạt, ít dữ liệu).",
+        implication: "Kết hợp xương sống khớp thần kinh thưa O(N) với trường điện ngoại bào ephaptic O(N log N) và phát quảng bá thụ thể neuropeptide để điều phối toàn cục không cần cập nhật trọng số."
+      },
+      {
+        title: "4. Khóa cập nhật Tuần tự & Nút thắt Năng lượng",
+        evidence: "Não chiếm ~2% khối lượng cơ thể nhưng dùng ~20% năng lượng để đạt mật độ tính toán cực lớn nhờ tính thưa hoạt động 3D (Kudithipudi et al., Nature 2025), trái ngược lịch trình tính toán tĩnh dày đặc của GPU.",
+        implication: "Sử dụng Cấu hình Tiên đoán dạng đóng, học tập vật lý tương phản cục bộ và chuẩn đánh giá vết hoạt động NeuroBench (Nat. Comm., 2025)."
+      }
+    ];
+
+    const gapsData = [
+      {
+        id: 1,
+        shortName: "Tế bào hình sao & Chuyển hóa",
+        title: "1. Tế bào hình sao, Khớp thần kinh ba thành phần & Cổng điều tiết Chuyển hóa",
+        tags: ["gpu", "routing", "continual"],
+        gpuScore: 9.0,
+        noveltyScore: 8.5,
+        evidenceScore: 18,
+        journalRef: "PNAS 2023+ • Nature Metabolism 2025 • eLife",
+        bioMechanism: "Tế bào glia chiếm 50–90% tế bào não; một tế bào hình sao (astrocyte) kết nối hàng triệu khớp thần kinh, giải phóng gliotransmitters theo sóng Ca²⁺ và cấp lactate (ANLS) kích hoạt thụ thể NMDA qua CaMKII. Thụ thể adenosine chuyển hóa mức tiêu thụ ATP thành tín hiệu huy động glycogen và áp lực ngủ.",
+        aiState: "Kozachkov, Slotine & Krotov (PNAS) chứng minh hệ động lực nơ-ron – tế bào hình sao thống nhất Transformer và Dense Associative Memory nhờ tạo tương tác bậc bốn T_ijkl (~N² đơn vị tính toán).",
+        researchGap: "Chưa có kiến trúc nào đưa động lực học sóng Ca²⁺ bán cục bộ trên lưới đồng bào kết hợp 'Cổng chuyển hóa' (metabolic gating) và lưu đệm khớp thần kinh (tiết kiệm tới 80% năng lượng học lý tưởng): dùng biến nợ năng lượng để tự động khóa tính dẻo cụm bão hòa (chống quên) và chuyển hướng sang nhánh dự phòng (chống mất độ dẻo).",
+        targetBattlefield: "Học luồng không dừng (Continual ImageNet ≥5.000 tác vụ), thay thế Attention O(N²) bằng tương tác đồng bào bậc thấp."
+      },
+      {
+        id: 2,
+        shortName: "Điện trường Ephaptic & Neuropeptide",
+        title: "2. Truyền thông Phi-khớp thần kinh: Điện trường Ngoại bào & Kết nối Không dây Neuropeptide",
+        tags: ["gpu", "routing"],
+        gpuScore: 8.2,
+        noveltyScore: 9.4,
+        evidenceScore: 17,
+        journalRef: "Cerebral Cortex 2023 & 6/2026 • Neuron 2023",
+        bioMechanism: "Pinotsis & Miller chứng minh điện trường ngoại bào E_e = -∇V_e dẫn dắt ngược từng nơ-ron theo 'nguyên lý chế ngự' (nhân quả vòng lặp) và khóa pha 1–100 Hz. Song song, Ripoll-Sánchez, Vértes & Schafer (Neuron, 2023) lập bản đồ 92 mạng truyền thông không dây neuropeptide (NPP–GPCR) trên C. elegans.",
+        aiState: "AI hiện đại bị kẹt giữa kết nối thưa thiếu ngữ cảnh toàn cục và Self-Attention dày đặc O(N²). Cơ chế ephaptic coupling gần như hoàn toàn vắng bóng trong học sâu.",
+        researchGap: "Xây dựng Kiến trúc Truyền thông Kép (Wired + Wireless): xương sống khớp thần kinh cực thưa O(N) kết hợp trường liên tục chiều thấp giải nhanh bằng FFT O(N log N) (ephaptic) và kênh phát quảng bá định tuyến bằng hồ sơ thụ thể GPCR học được để chuyển chế độ tác vụ tức thì mà không ghi đè trọng số.",
+        targetBattlefield: "Xử lý ngữ cảnh dài chi phí O(N log N), chuyển đổi tác vụ không cần cập nhật trọng số, tổng quát hóa OOD."
+      },
+      {
+        id: 3,
+        shortName: "Nhánh gai chủ động & Ống nano DNT",
+        title: "3. Nhánh gai Chủ động, Tính dẻo Cấu trúc & Ống nano Nhánh gai (DNTs)",
+        tags: ["gpu", "continual"],
+        gpuScore: 8.8,
+        noveltyScore: 8.2,
+        evidenceScore: 16,
+        journalRef: "Nat. Comm. 2025 • Nature 2026 • bioRxiv 5/2025",
+        bioMechanism: "Nhánh gai tách biệt đầu vào truyền thẳng (basal) và ngữ cảnh hồi tiếp (apical), phát xung phi tuyến cục bộ và gom cụm khớp thần kinh đồng kích hoạt. Tháng 5/2025, Chang et al. phát hiện ống nano nhánh gai (DNTs) nối trực tiếp nhánh gai các nơ-ron lân cận ngoài khớp thần kinh.",
+        aiState: "dANN (Nat. Comm., 2025) giảm mạnh tham số trên ảnh; DW-RNN (2026) tăng độ chính xác chuỗi và giảm phương sai hạt giống; DendriCL đạt R² = 0,93 khi giải mã quỹ đạo học trực tuyến trên nhánh đỉnh trong super-dimensional ICL.",
+        researchGap: "Chưa có toán tử khả vi quy mô lớn cho 'tính dẻo cấu trúc gom cụm khớp thần kinh lên nhánh' và chưa mô hình hóa trực tiếp liên kết ngang kiểu DNT giữa các khoang nhánh gai lân cận để truyền ngữ cảnh cục bộ không qua thân tế bào.",
+        targetBattlefield: "Học trong ngữ cảnh siêu chiều (Super-dimensional ICL), giảm phương sai hạt giống, học ít tham số chống quá khớp."
+      },
+      {
+        id: 4,
+        shortName: "Mã trí nhớ phân tử nội bào",
+        title: "4. Mã Trí nhớ Phân tử Nội bào: Tách biệt Mô hình Sinh và Mô hình Suy luận",
+        tags: ["continual"],
+        gpuScore: 7.4,
+        noveltyScore: 9.2,
+        evidenceScore: 14,
+        journalRef: "BioSystems 2023 (Gershman) • Epigenetic Memory",
+        bioMechanism: "Khớp thần kinh khó lưu trữ các dữ kiện định lượng chính xác (tọa độ, khoảng thời gian). Tổng hợp giả thuyết Gallistel với biến đổi biểu sinh/RNA, Gershman đề xuất phân tử nội bào lưu tham số mô hình sinh (dữ kiện thế giới), còn khớp thần kinh lưu tham số mô hình suy luận xấp xỉ.",
+        aiState: "Mạng nơ-ron truyền thống nhồi cả dữ kiện thực tế lẫn suy luận vào cùng ma trận trọng số W, gây xung đột và tốn kém khi tinh chỉnh.",
+        researchGap: "Thiết kế Kiến trúc Đa chất nền (Dual-Substrate Architecture): mỗi nút duy trì một bộ nhớ nội bào có cấu trúc cho tham số mô hình sinh (được đọc xuất ra đầu ra), tách biệt hoàn toàn với trọng số khớp thần kinh chỉ làm suy luận nhanh (amortized inference).",
+        targetBattlefield: "Cập nhật tri thức/dữ kiện tức thời (instant fact editing) và học liên tục không làm méo mạng nhận diện."
+      },
+      {
+        id: 5,
+        shortName: "Cấu hình tiên đoán & Giấc ngủ vật lý",
+        title: "5. Cấu hình Tiên đoán, Học tập Vật lý Tương phản & Pha Ngủ Phục hồi",
+        tags: ["continual"],
+        gpuScore: 5.5,
+        noveltyScore: 9.0,
+        evidenceScore: 16,
+        journalRef: "Nat. Neurosci. 2024 • PRX / PNAS • PLOS Comp. Biol. 2026",
+        bioMechanism: "Trong Cấu hình Tiên đoán (Song et al., Nat. Neurosci., 2024), hoạt động nơ-ron thư giãn về cấu hình đích trước rồi mới cập nhật Hebb cục bộ. Trong mạng học vật lý tương phản (Liu et al.), vật lý tự tính truyền thẳng và có thể trồi sinh nhu cầu pha phục hồi ngoại tuyến (giấc ngủ) để làm phẳng Hessian.",
+        aiState: "PCN, Equilibrium Propagation và mạch MOSFET vật lý (CLLN) quá chậm trên GPU do cần nhiều vòng lặp thư giãn trên mỗi mẫu và mới thử nghiệm ở quy mô nhỏ (≤64 nút).",
+        researchGap: "Xây dựng phép cập nhật dạng đóng hoặc xấp xỉ không cân bằng 1–2 bước cho Cấu hình Tiên đoán (mở rộng hướng PyHGF 2026) kết hợp chu kỳ ngủ ngoại tuyến để giải phóng bộ đệm khớp thần kinh và giữ phổ Hessian phẳng.",
+        targetBattlefield: "Gán tín dụng cục bộ không dùng Backpropagation, phần cứng analog/neuromorphic, giảm quên thảm họa."
+      },
+      {
+        id: 6,
+        shortName: "Trí tuệ phi-nơ-ron & Miễn dịch",
+        title: "6. Trí tuệ Phi-nơ-ron Đa tầng: Mạng Điều hòa Gen, Hình thái & Hệ Miễn dịch",
+        tags: ["continual"],
+        gpuScore: 6.4,
+        noveltyScore: 9.5,
+        evidenceScore: 15,
+        journalRef: "iScience 2025 (Levin) • Distill 2020 • Deep AIN 2026",
+        bioMechanism: "Tập hợp tế bào giải quyết vấn đề trước khi có hệ thần kinh qua đa tính toán (polycomputing), mạng điều hòa gen (GRN), tự tổ chức hình thái (NCA) và Trung tâm Mầm miễn dịch (tái nhập theo pha đột biến–chọn lọc dưới ngân sách tài nguyên cố định).",
+        aiState: "NCA dùng ~8.000 tham số tự sửa chữa cấu trúc và mở rộng sang ARC-AGI (ARC-NCA). Tiền ấn phẩm Deep AIN (2026) đề xuất 'tái tổ chức tọa độ thích ứng' thay vì đóng băng trọng số cũ.",
+        researchGap: "Tích hợp cơ chế quần thể theo pha kiểu Trung tâm Mầm và nguyên tắc tái tổ chức tọa độ (cho phép không gian ẩn tiến hóa miễn sao mẫu cũ vẫn khôi phục được khi tái nhúng) vào tầng biểu diễn sâu để tạo thành phần ngẫu nhiên phi-gradient mà Dohare & Sutton (Nature, 2024) yêu cầu.",
+        targetBattlefield: "Học liên tục không phát lại (replay-free), suy luận trừu tượng ARC-AGI, mạng tự phục hồi sau hư hại."
+      },
+      {
+        id: 7,
+        shortName: "Myelin hóa thích ứng & Độ trễ",
+        title: "7. Tính dẻo của Thời gian: Myelin hóa Thích ứng & Độ trễ Dẫn truyền Học được",
+        tags: ["gpu", "routing"],
+        gpuScore: 7.2,
+        noveltyScore: 8.0,
+        evidenceScore: 15,
+        journalRef: "Front. Neurosci. 2023 • IEEE TASLP 2025 • Preprint 2026",
+        bioMechanism: "Myelin hóa thích ứng điều chỉnh vận tốc dẫn truyền dọc sợi trục theo hoạt động thần kinh để đồng bộ hóa thời điểm xung đến, biến trục thời gian thành tham số tính toán ngang hàng với biên độ trọng số.",
+        aiState: "SRNN có độ trễ học được tăng 2,8–3% độ chính xác trên SHD/SSC và chịu cắt tỉa 80% tham số chỉ giảm 0,95% (so với 3,4% ở SNN thường). Tuy nhiên, cần ≥43% độ thưa (độ trễ sợi trục) hoặc ≥74% độ thưa (độ trễ khớp) mới hòa vốn bộ nhớ.",
+        researchGap: "Mở rộng tính dẻo độ trễ sang mô hình thời gian liên tục phi-xung (như τ-GRU hoặc biến thể CfC) và dùng 'điều biến độ trễ ephaptic' (độ trễ tập thể theo bó sợi) để loại bỏ bảng tham số độ trễ từng khớp, né ngưỡng bộ nhớ 43–74%.",
+        targetBattlefield: "Chuỗi thời gian lấy mẫu bất quy tắc, xử lý âm thanh/tín hiệu sinh học biên tài nguyên thấp."
+      }
+    ];
+
+    const protocolStepsData = [
+      {
+        step: "Bước 01",
+        title: "Bóc tách Bất biến Động lực học",
+        summary: "Tách quy luật toán học cốt lõi khỏi 'phần cứng ướt' sinh hóa.",
+        detail: "Chỉ giữ lại cơ chế trực tiếp tạo ra lợi thế biểu diễn hoặc tối ưu hóa (ví dụ: tương tác hai thang thời gian sinh tích bậc bốn của tế bào hình sao, tách bộ nhớ sinh/suy luận, hoặc trường liên tục đồng bộ hóa). Cắt bỏ toàn bộ chi tiết hóa học chỉ phục vụ duy trì tế bào sống."
+      },
+      {
+        step: "Bước 02",
+        title: "Cú nhảy Tương thích Phần cứng",
+        summary: "Chuyển vòng lặp chậm sang dạng đóng, FFT hoặc thưa theo khối.",
+        detail: "Nếu cơ chế đòi hỏi vòng lặp thư giãn dài (PCN/EP), bộ giải ODE tuần tự (LTC) hay độ thưa phi cấu trúc (SNN), hãy tìm phép xấp xỉ dạng đóng (như CfC), toán tử miền tần số O(N log N), hoặc thưa theo khối trên tensor GPU. Nếu nhắm tới phần cứng neuromorphic, phải đo bằng chuẩn NeuroBench (Nat. Comm., 2025)."
+      },
+      {
+        step: "Bước 03",
+        title: "Chứng minh Tính mới Cấp Toán tử",
+        summary: "Chứng minh MLP lớn hơn hay Transformer chuẩn không thể tái tạo.",
+        detail: "Trả lời dứt khoát tại sao không thể dùng MLP kèm chính quy hóa để đạt kết quả tương tự—thông qua bằng chứng định tính như ổn định tuyệt đối qua hạt giống ở bài toán siêu chiều (DendriCL), bảo toàn độ dẻo qua 5.000 tác vụ (Continual Backprop) hoặc tự phục hồi cấu trúc (NCA)."
+      },
+      {
+        step: "Bước 04",
+        title: "Thiết lập Đóng góp Hai chiều",
+        summary: "Vừa giải điểm mù AI, vừa đưa ra dự đoán sinh học kiểm chứng được.",
+        detail: "Tỷ lệ thuyết phục hội đồng Nature, Science hoặc PNAS tăng đột biến khi mô hình đóng vai trò lý thuyết chuẩn tắc giải thích dữ liệu thần kinh thực và đề xuất một can thiệp có thể bác bỏ trong phòng thí nghiệm (như dự đoán tắt Ca²⁺ tế bào hình sao của Kozachkov et al.)."
+      }
+    ];
+
+    const candidatesData = [
+      {
+        name: "Ứng viên 1: Mạng Đa Chất Nền Nhánh Gai – Tế Bào Hình Sao có Cổng Chuyển Hóa",
+        badge: "Khả thi GPU cao nhất • Nhắm Nature / Nature Machine Intelligence",
+        components: "Hợp nhất: Khoảng trống #1 (Astrocyte & Metabolic Gating) + #3 (Active Dendrites) + #4 (Dual-Substrate Memory)",
+        novelty: "Toán tử đóng mở tính dẻo theo chuyển hóa (Metabolic Plasticity Gating): khi một cụm nhánh gai tích lũy 'nợ chuyển hóa' vượt ngưỡng, tầng tế bào hình sao giảm mạnh độ dẻo cụm đó để chống quên và chuyển hướng học/tái khởi tạo cục bộ sang nhánh dự phòng để chống mất độ dẻo.",
+        layers: [
+          {
+            timescale: "Thang nhanh (t ~ ms)",
+            icon: "🌿",
+            title: "Tầng Nhánh Gai Thưa Có Cấu Trúc (Basal & Apical Dendrites)",
+            desc: "Nhánh gốc tích hợp đầu vào truyền thẳng; nhánh đỉnh nhận ngữ cảnh hồi tiếp. Chạy bằng nhân tensor theo khối trên PyTorch/JAX."
+          },
+          {
+            timescale: "Thang trung (t ~ giây/phút)",
+            icon: "🧬",
+            title: "Tầng Bộ Đệm Khớp Thần Kinh & Nội Bào (Synaptic Cache / Generative State)",
+            desc: "Lưu thay đổi tạm thời với chi phí thấp và tách dữ kiện định lượng khỏi trọng số suy luận nhanh trước khi quyết định củng cố."
+          },
+          {
+            timescale: "Thang chậm (t ~ giờ)",
+            icon: "✨",
+            title: "Mặt Phẳng Tế Bào Hình Sao Bậc Thấp (Low-Rank Astrocyte Sheet)",
+            desc: "Tích phân hoạt động nhóm khớp thần kinh tạo tương tác bậc bốn T_ijkl và biến 'ngân sách năng lượng / nợ chuyển hóa' điều tiết tính dẻo."
+          }
+        ],
+        benchmarks: "Continual ImageNet (≥5.000 tác vụ), Split CIFAR-100/EMNIST không replay, Super-dimensional ICL."
+      },
+      {
+        name: "Ứng viên 2: Mạng Truyền Thông Kép Có Dây Thưa + Trường Ephaptic & Thụ Thể",
+        badge: "Hướng Hậu-Transformer • Nhắm Nature Communications / PNAS",
+        components: "Hợp nhất: Khoảng trống #2 (Ephaptic + Neuropeptide GPCR) + #7 (Ephaptic Delay Modulation)",
+        novelty: "Thay thế ma trận chú ý dày đặc O(N²) bằng xương sống khớp thần kinh cực thưa O(N) cộng sinh với hai kênh phi-khớp thần kinh: Trường điện ngoại bào O(N log N) và Kênh phát quảng bá định tuyến bằng hồ sơ thụ thể GPCR học được.",
+        layers: [
+          {
+            timescale: "Kênh Có Dây O(N)",
+            icon: "🕸️",
+            title: "Xương Sống Khớp Thần Kinh Cực Thưa (Small-World Sparse Backbone)",
+            desc: "Xử lý đặc trưng cục bộ tốc độ cao với chi phí tuyến tính; độ trễ dẫn truyền được điều biến tập thể theo cường độ bó sợi (né ngưỡng bộ nhớ 43–74%)."
+          },
+          {
+            timescale: "Kênh Trường O(N log N)",
+            icon: "⚡",
+            title: "Lớp Trường Điện Ngoại Bào (Ephaptic Field Layer via FFT)",
+            desc: "Chiếu hoạt động quần thể thành trường liên tục V_e(z, t) giải bằng khuếch tán/FFT, tác động ngược khóa pha và dịch chuyển ngưỡng nơ-ron (nhân quả vòng lặp)."
+          },
+          {
+            timescale: "Kênh Không Dây O(M·N)",
+            icon: "📡",
+            title: "Kênh Neuropeptide Định Tuyến Thụ Thể (M ≪ N Hub Broadcast)",
+            desc: "Tập nhỏ nút trục phát M tín hiệu điều biến toàn cục; mỗi nút giải mã qua véc-tơ ái lực GPCR để đổi chế độ hành vi tức thì không cần sửa trọng số."
+          }
+        ],
+        benchmarks: "Chuỗi dài nhiều nhiễu (psMNIST, nsCIFAR-10), Chuyển đổi đa tác vụ zero-shot, Điều khiển hiện thân OOD."
+      },
+      {
+        name: "Ứng viên 3: Mạng Tự Tổ Chức Tiên Đoán Dạng Đóng + Trưởng Thành Ái Lực Theo Pha",
+        badge: "Đột phá Ngoài Backpropagation • Nhắm Nature / Science (Physical & Neuromorphic AI)",
+        components: "Hợp nhất: Khoảng trống #5 (Closed-Form Prospective Config & Sleep) + #6 (Germinal Center & Coordinate Reorg)",
+        novelty: "Từ bỏ huấn luyện tĩnh bằng SGD: kết hợp cập nhật Cấu hình Tiên đoán 1–2 bước (không cần vòng lặp thư giãn chậm) với tiến hóa quần thể theo pha kiểu Trung tâm Mầm miễn dịch và pha ngủ ngoại tuyến làm phẳng Hessian.",
+        layers: [
+          {
+            timescale: "Pha Suy luận & Cập nhật Nhanh",
+            icon: "🎯",
+            title: "Cấu Hình Tiên Đoán Dạng Đóng / Không Cân Bằng 1 Bước",
+            desc: "Dịch chuyển trạng thái hoạt động về mục tiêu trước khi cập nhật Hebb cục bộ, loại bỏ khóa cập nhật tuần tự của backpropagation."
+          },
+          {
+            timescale: "Pha Tiến Hóa Quần Thể",
+            icon: "🛡️",
+            title: "Trưởng Thành Ái Lực Theo Pha & Tái Tổ Chức Tọa Độ",
+            desc: "Nhân bản–đột biến chọn lọc dưới ngân sách cố định; cho phép không gian ẩn tiến hóa miễn sao mẫu cũ vẫn khôi phục được khi tái nhúng (Deep AIN)."
+          },
+          {
+            timescale: "Pha Phục Hồi Ngoại Tuyến",
+            icon: "🌙",
+            title: "Chu Kỳ Ngủ Củng Cố & Làm Phẳng Ma Trận Hessian",
+            desc: "Giải phóng bộ đệm tạm thời sang trí nhớ dài hạn và duy trì phổ Hessian phẳng để chống sụp đổ độ dẻo trong học vật lý liên tục."
+          }
+        ],
+        benchmarks: "Physical AI / Lái xe tự hành OOD (Active Inference baseline), ARC-AGI suy luận cấu trúc, chuẩn năng lượng NeuroBench."
+      }
+    ];
+
+    let radarChartInstance = null;
+    let scatterChartInstance = null;
+    let memoryChartInstance = null;
+    let selectedGapId = 1;
+    let currentFilter = 'all';
+
+    function wrapLabel(str, maxLen = 16) {
+      if (str.length <= maxLen) return str;
+      const words = str.split(' ');
+      const lines = [];
+      let currentLine = '';
+      words.forEach(word => {
+        if ((currentLine + ' ' + word).trim().length <= maxLen) {
+          currentLine = (currentLine + ' ' + word).trim();
+        } else {
+          if (currentLine) lines.push(currentLine);
+          currentLine = word;
+        }
+      });
+      if (currentLine) lines.push(currentLine);
+      return lines;
+    }
+
+    function switchSection(sectionKey) {
+      const targetEl = document.getElementById('sec-' + sectionKey);
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      document.querySelectorAll('.nav-btn').forEach(btn => {
+        btn.classList.remove('nav-pill-active');
+        btn.classList.add('text-slate-700');
+      });
+      const activeBtn = document.getElementById('nav-' + sectionKey);
+      if (activeBtn) {
+        activeBtn.classList.add('nav-pill-active');
+        activeBtn.classList.remove('text-slate-700');
+      }
+    }
+
+    function selectBottleneck(index) {
+      const item = bottlenecksData[index];
+      const detailBox = document.getElementById('bottleneck-detail');
+      detailBox.innerHTML = `
+        <div class="font-bold text-teal-900">${item.title}</div>
+        <div><span class="font-semibold text-slate-900">Bằng chứng thực nghiệm:</span> ${item.evidence}</div>
+        <div><span class="font-semibold text-amber-800">Hướng mở kiến trúc:</span> ${item.implication}</div>
+      `;
+      document.querySelectorAll('.bn-btn').forEach((btn, idx) => {
+        if (idx === index) {
+          btn.className = 'bn-btn text-left p-2.5 rounded-xl border border-teal-700 bg-teal-50/70 transition cursor-pointer';
+        } else {
+          btn.className = 'bn-btn text-left p-2.5 rounded-xl border border-[#E7E2D8] bg-white hover:bg-slate-50 transition cursor-pointer';
+        }
+      });
+    }
+
+    function initRadarChart() {
+      const ctx = document.getElementById('radarLandscapeChart').getContext('2d');
+      const labels = [
+        'Mở rộng tĩnh trên GPU',
+        'Bảo toàn độ dẻo suốt đời',
+        'Chống quên thảm họa',
+        'Hiệu quả định tuyến ngữ cảnh',
+        'Tiết kiệm năng lượng & Cục bộ'
+      ].map(l => wrapLabel(l, 18));
+
+      radarChartInstance = new Chart(ctx, {
+        type: 'radar',
+        data: {
+          labels: labels,
+          datasets: [
+            {
+              label: 'MLP / Transformer Chuẩn',
+              data: [9.8, 2.5, 3.0, 4.0, 2.8],
+              backgroundColor: 'rgba(180, 83, 9, 0.14)',
+              borderColor: '#B45309',
+              pointBackgroundColor: '#B45309',
+              borderWidth: 2
+            },
+            {
+              label: 'Hệ Thần Kinh Sinh Học Đa Tầng',
+              data: [4.5, 9.5, 9.2, 9.0, 9.6],
+              backgroundColor: 'rgba(15, 118, 110, 0.16)',
+              borderColor: '#0F766E',
+              pointBackgroundColor: '#0F766E',
+              borderWidth: 2
+            },
+            {
+              label: 'Ứng viên 1: Nhánh gai – Astrocyte',
+              data: [8.2, 8.8, 8.7, 8.3, 7.8],
+              backgroundColor: 'rgba(67, 56, 202, 0.15)',
+              borderColor: '#4338CA',
+              pointBackgroundColor: '#4338CA',
+              borderWidth: 2,
+              borderDash: [4, 4],
+              hidden: true
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            r: {
+              min: 0,
+              max: 10,
+              ticks: { display: false, stepSize: 2 },
+              grid: { color: '#E2DCD0' },
+              angleLines: { color: '#E2DCD0' },
+              pointLabels: {
+                font: { family: "'Be Vietnam Pro', sans-serif", size: 11, weight: '500' },
+                color: '#334155'
+              }
+            }
+          },
+          plugins: {
+            legend: {
+              position: 'bottom',
+              labels: {
+                font: { family: "'Be Vietnam Pro', sans-serif", size: 11 },
+                boxWidth: 12,
+                padding: 12
+              }
+            },
+            tooltip: {
+              callbacks: {
+                title: function(items) {
+                  return items[0].label.replace(/,/g, ' ');
+                }
+              }
+            }
+          }
+        }
+      });
+    }
+
+    function toggleRadarDataset(index) {
+      if (!radarChartInstance) return;
+      const meta = radarChartInstance.getDatasetMeta(index);
+      const currentlyHidden = radarChartInstance.data.datasets[index].hidden;
+      radarChartInstance.data.datasets[index].hidden = !currentlyHidden;
+      meta.hidden = !currentlyHidden;
+      radarChartInstance.update();
+      const btn = document.getElementById('btn-radar-candidate');
+      btn.textContent = currentlyHidden ? '− Ẩn Kiến trúc Đa chất nền' : '+ Hiện Kiến trúc Đa chất nền';
+    }
+
+    function initScatterChart() {
+      const ctx = document.getElementById('gapsScatterChart').getContext('2d');
+      const points = gapsData.map(g => ({
+        x: g.gpuScore,
+        y: g.noveltyScore,
+        r: g.evidenceScore * 0.65,
+        id: g.id,
+        shortName: g.shortName
+      }));
+
+      scatterChartInstance = new Chart(ctx, {
+        type: 'bubble',
+        data: {
+          datasets: [{
+            label: '7 Khoảng trống Nghiên cứu Y sinh',
+            data: points,
+            backgroundColor: points.map(p => p.id === selectedGapId ? 'rgba(180, 83, 9, 0.85)' : 'rgba(15, 118, 110, 0.65)'),
+            borderColor: points.map(p => p.id === selectedGapId ? '#78350F' : '#0F766E'),
+            borderWidth: 2
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          onClick: (event, elements) => {
+            if (elements.length > 0) {
+              const idx = elements[0].index;
+              const clickedId = scatterChartInstance.data.datasets[0].data[idx].id;
+              selectGap(clickedId);
+            }
+          },
+          scales: {
+            x: {
+              min: 4.5,
+              max: 10,
+              title: {
+                display: true,
+                text: 'Mức độ tương thích Tensor / GPU →',
+                font: { family: "'Be Vietnam Pro', sans-serif", size: 11, weight: '600' }
+              },
+              grid: { color: '#EFECE6' }
+            },
+            y: {
+              min: 7.5,
+              max: 10,
+              title: {
+                display: true,
+                text: 'Tính mới Cấp Toán tử →',
+                font: { family: "'Be Vietnam Pro', sans-serif", size: 11, weight: '600' }
+              },
+              grid: { color: '#EFECE6' }
+            }
+          },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              callbacks: {
+                label: function(ctx) {
+                  const raw = ctx.raw;
+                  return `#${raw.id} ${raw.shortName} (GPU: ${raw.x}/10, Mới: ${raw.y}/10)`;
+                }
+              }
+            }
+          }
+        }
+      });
+    }
+
+    function renderGapsList() {
+      const listEl = document.getElementById('gaps-list');
+      const filtered = currentFilter === 'all'
+        ? gapsData
+        : gapsData.filter(g => g.tags.includes(currentFilter));
+
+      listEl.innerHTML = filtered.map(g => {
+        const isActive = g.id === selectedGapId;
+        return `
+          <button onclick="selectGap(${g.id})" class="w-full text-left p-3 rounded-xl border transition cursor-pointer ${
+            isActive
+              ? 'bg-teal-900 text-white border-teal-900 shadow-sm'
+              : 'bg-white text-slate-800 border-[#E7E2D8] hover:border-teal-600'
+          }">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-bold">${g.title}</span>
+            </div>
+            <div class="flex items-center gap-2 mt-1.5 text-[11px] ${isActive ? 'text-teal-100' : 'text-slate-500'}">
+              <span>GPU: ${g.gpuScore}/10</span>
+              <span>•</span>
+              <span>Mới: ${g.noveltyScore}/10</span>
+              <span>•</span>
+              <span class="truncate">${g.journalRef.split('•')[0]}</span>
+            </div>
+          </button>
+        `;
+      }).join('');
+    }
+
+    function filterGaps(filterKey) {
+      currentFilter = filterKey;
+      document.querySelectorAll('.gap-filter-btn').forEach(btn => {
+        if (btn.dataset.filter === filterKey) {
+          btn.className = 'gap-filter-btn px-3 py-1 rounded-lg text-xs font-medium bg-teal-800 text-white cursor-pointer';
+        } else {
+          btn.className = 'gap-filter-btn px-3 py-1 rounded-lg text-xs font-medium bg-[#F3EFE8] text-slate-700 hover:bg-teal-50 cursor-pointer';
+        }
+      });
+      const filtered = filterKey === 'all' ? gapsData : gapsData.filter(g => g.tags.includes(filterKey));
+      if (filtered.length > 0 && !filtered.some(g => g.id === selectedGapId)) {
+        selectedGapId = filtered[0].id;
+      }
+      renderGapsList();
+      renderGapInspector();
+    }
+
+    function selectGap(id) {
+      selectedGapId = id;
+      renderGapsList();
+      renderGapInspector();
+      if (scatterChartInstance) {
+        const ds = scatterChartInstance.data.datasets[0];
+        ds.backgroundColor = ds.data.map(p => p.id === selectedGapId ? 'rgba(180, 83, 9, 0.85)' : 'rgba(15, 118, 110, 0.65)');
+        ds.borderColor = ds.data.map(p => p.id === selectedGapId ? '#78350F' : '#0F766E');
+        scatterChartInstance.update();
+      }
+    }
+
+    function renderGapInspector() {
+      const gap = gapsData.find(g => g.id === selectedGapId) || gapsData[0];
+      const inspector = document.getElementById('gap-inspector');
+      inspector.innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#E7E2D8] pb-4">
+          <div>
+            <span class="text-xs font-semibold uppercase tracking-wider text-amber-700">${gap.journalRef}</span>
+            <h3 class="text-lg sm:text-xl font-bold text-slate-900 mt-1">${gap.title}</h3>
+          </div>
+          <div class="flex gap-2">
+            <span class="text-xs font-mono-code px-2.5 py-1 rounded-lg bg-teal-50 text-teal-900 border border-teal-200">
+              GPU: ${gap.gpuScore}/10
+            </span>
+            <span class="text-xs font-mono-code px-2.5 py-1 rounded-lg bg-amber-50 text-amber-900 border border-amber-200">
+              Độ mới: ${gap.noveltyScore}/10
+            </span>
+          </div>
+        </div>
+
+        <div class="space-y-4 text-sm">
+          <div class="p-4 rounded-xl bg-[#FAF8F5] border border-[#E7E2D8]">
+            <div class="text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">🔬 Cơ chế Y sinh Nền tảng (2023–2026)</div>
+            <p class="text-slate-700 leading-relaxed text-xs sm:text-sm">${gap.bioMechanism}</p>
+          </div>
+
+          <div class="p-4 rounded-xl bg-[#FAF8F5] border border-[#E7E2D8]">
+            <div class="text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">💻 Hiện trạng Mô hình hóa trong AI</div>
+            <p class="text-slate-700 leading-relaxed text-xs sm:text-sm">${gap.aiState}</p>
+          </div>
+
+          <div class="p-4 rounded-xl bg-teal-50/70 border border-teal-200">
+            <div class="text-xs font-bold uppercase tracking-wider text-teal-900 mb-1">🎯 Khoảng Trống Nghiên Cứu Thực Sự (Research Gap)</div>
+            <p class="text-slate-800 leading-relaxed text-xs sm:text-sm font-medium">${gap.researchGap}</p>
+          </div>
+
+          <div class="flex items-center gap-2 pt-1 text-xs text-slate-600">
+            <span class="font-bold text-slate-900">⚔️ Chiến trường kiểm chứng đề xuất:</span>
+            <span>${gap.targetBattlefield}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderProtocolSteps() {
+      const container = document.getElementById('protocol-steps');
+      container.innerHTML = protocolStepsData.map((s, idx) => `
+        <button onclick="selectProtocolStep(${idx})" class="proto-btn text-left p-3.5 rounded-xl border transition cursor-pointer ${
+          idx === 0 ? 'border-teal-700 bg-teal-50/80' : 'border-[#E7E2D8] bg-white hover:bg-slate-50'
+        }">
+          <div class="text-[11px] font-mono-code font-bold text-teal-800">${s.step}</div>
+          <div class="text-xs sm:text-sm font-bold text-slate-900 mt-0.5">${s.title}</div>
+          <div class="text-[11px] text-slate-600 mt-1">${s.summary}</div>
+        </button>
+      `).join('');
+      selectProtocolStep(0);
+    }
+
+    function selectProtocolStep(index) {
+      const step = protocolStepsData[index];
+      document.getElementById('protocol-step-detail').innerHTML = `
+        <span class="font-bold text-teal-900">${step.step} — ${step.title}:</span> ${step.detail}
+      `;
+      document.querySelectorAll('.proto-btn').forEach((btn, idx) => {
+        if (idx === index) {
+          btn.className = 'proto-btn text-left p-3.5 rounded-xl border border-teal-700 bg-teal-50/80 transition cursor-pointer';
+        } else {
+          btn.className = 'proto-btn text-left p-3.5 rounded-xl border border-[#E7E2D8] bg-white hover:bg-slate-50 transition cursor-pointer';
+        }
+      });
+    }
+
+    function selectCandidate(index) {
+      const cand = candidatesData[index];
+      document.querySelectorAll('.cand-btn').forEach((btn, idx) => {
+        if (idx === index) {
+          btn.className = 'cand-btn px-3.5 py-2 rounded-xl text-xs font-semibold bg-teal-800 text-white shadow-sm cursor-pointer';
+        } else {
+          btn.className = 'cand-btn px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#F3EFE8] text-slate-800 hover:bg-teal-50 cursor-pointer';
+        }
+      });
+
+      const view = document.getElementById('candidate-blueprint-view');
+      view.innerHTML = `
+        <div class="lg:col-span-5 space-y-3">
+          <div class="inline-block text-xs font-semibold px-2.5 py-1 rounded bg-amber-100 text-amber-900">
+            ${cand.badge}
+          </div>
+          <h4 class="text-lg font-bold text-slate-900 leading-snug">${cand.name}</h4>
+          <p class="text-xs font-medium text-teal-800">${cand.components}</p>
+          <div class="p-3.5 rounded-xl bg-[#FAF8F5] border border-[#E7E2D8] text-xs text-slate-700 leading-relaxed">
+            <strong class="text-slate-900">Đột phá cấp toán tử:</strong> ${cand.novelty}
+          </div>
+          <div class="p-3.5 rounded-xl bg-teal-50/60 border border-teal-200 text-xs text-slate-800">
+            <strong class="text-teal-900">Thước đo kiểm chứng trọng tâm:</strong> ${cand.benchmarks}
+          </div>
+        </div>
+
+        <div class="lg:col-span-7 space-y-2.5">
+          <div class="text-xs font-bold uppercase tracking-wider text-slate-500">Sơ đồ Cấu trúc Đa Tầng / Đa Kênh</div>
+          ${cand.layers.map((layer, i) => `
+            <div class="p-4 rounded-xl bg-[#FAF8F5] border border-[#E2DCD0] flex items-start gap-3.5">
+              <div class="w-10 h-10 rounded-lg bg-white border border-[#E7E2D8] flex items-center justify-center text-lg shrink-0">
+                ${layer.icon}
+              </div>
+              <div class="space-y-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-[11px] font-mono-code font-semibold px-2 py-0.5 rounded bg-slate-200/70 text-slate-800">${layer.timescale}</span>
+                  <h5 class="text-sm font-bold text-slate-900">${layer.title}</h5>
+                </div>
+                <p class="text-xs text-slate-600 leading-relaxed">${layer.desc}</p>
+              </div>
+            </div>
+            ${i < cand.layers.length - 1 ? '<div class="text-center text-xs text-teal-700 font-mono-code">⇅ Tương tác Hai chiều & Điều biến Chéo ⇅</div>' : ''}
+          `).join('')}
+        </div>
+      `;
+    }
+
+    function initMemoryChart() {
+      const ctx = document.getElementById('memoryTradeoffChart').getContext('2d');
+      memoryChartInstance = new Chart(ctx, {
+        type: 'bar',
+        data: {
+          labels: [
+            wrapLabel('Cơ sở Dày đặc (Không độ trễ)', 16),
+            wrapLabel('Thêm Độ trễ Sợi trục (Axonal)', 16),
+            wrapLabel('Thêm Độ trễ Khớp thần kinh', 16),
+            wrapLabel('Điều biến Độ trễ Ephaptic', 16)
+          ],
+          datasets: [{
+            label: 'Dấu chân Bộ nhớ Tương đối (%)',
+            data: [100, 88, 192, 103],
+            backgroundColor: [
+              '#64748B',
+              '#0F766E',
+              '#B45309',
+              '#4338CA'
+            ],
+            borderRadius: 6
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            y: {
+              beginAtZero: true,
+              max: 240,
+              title: {
+                display: true,
+                text: 'Bộ nhớ (% so với cơ sở dày đặc)',
+                font: { family: "'Be Vietnam Pro', sans-serif", size: 11 }
+              },
+              grid: { color: '#EFECE6' }
+            },
+            x: {
+              grid: { display: false },
+              ticks: { font: { family: "'Be Vietnam Pro', sans-serif", size: 10 } }
+            }
+          },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              callbacks: {
+                title: function(items) {
+                  return items[0].label.replace(/,/g, ' ');
+                },
+                label: function(ctx) {
+                  return `Bộ nhớ ước tính: ${ctx.raw}% (Hòa vốn ≤ 100%)`;
+                }
+              }
+            }
+          }
+        }
+      });
+    }
+
+    function updateSparsityChart(val) {
+      const sparsity = parseInt(val, 10);
+      document.getElementById('sparsity-val').textContent = sparsity + '%';
+      const keepRatio = (100 - sparsity) / 100;
+      const axonalMem = Math.round(100 * keepRatio * 1.75);
+      const synapticMem = Math.round(100 * keepRatio * 3.85);
+      const ephapticMem = Math.round(100 * keepRatio + 3);
+
+      const statusEl = document.getElementById('sparsity-status');
+      if (sparsity >= 74) {
+        statusEl.textContent = 'Hòa vốn cả Sợi trục & Khớp thần kinh';
+        statusEl.className = 'px-2 py-0.5 rounded bg-teal-100 text-teal-900';
+      } else if (sparsity >= 43) {
+        statusEl.textContent = 'Hòa vốn Độ trễ Sợi trục (≥43%)';
+        statusEl.className = 'px-2 py-0.5 rounded bg-amber-100 text-amber-900';
+      } else {
+        statusEl.textContent = 'Vượt bộ nhớ cơ sở (<43% thưa)';
+        statusEl.className = 'px-2 py-0.5 rounded bg-red-100 text-red-900';
+      }
+
+      if (memoryChartInstance) {
+        memoryChartInstance.data.datasets[0].data = [100, axonalMem, synapticMem, ephapticMem];
+        memoryChartInstance.data.datasets[0].backgroundColor = [
+          '#64748B',
+          axonalMem <= 100 ? '#0F766E' : '#B45309',
+          synapticMem <= 100 ? '#0F766E' : '#B45309',
+          '#4338CA'
+        ];
+        memoryChartInstance.update();
+      }
+    }
+
+    function updateChecklistScore() {
+      const checked = document.querySelectorAll('.val-check:checked').length;
+      const badge = document.getElementById('checklist-score');
+      badge.textContent = `${checked} / 4 Hoàn tất`;
+      if (checked === 4) {
+        badge.className = 'text-xs font-bold px-2.5 py-1 rounded-full bg-teal-800 text-white';
+      } else {
+        badge.className = 'text-xs font-bold px-2.5 py-1 rounded-full bg-teal-50 text-teal-800 border border-teal-200';
+      }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      selectBottleneck(0);
+      initRadarChart();
+      initScatterChart();
+      renderGapsList();
+      renderGapInspector();
+      renderProtocolSteps();
+      selectCandidate(0);
+      initMemoryChart();
+      updateSparsityChart(50);
+    });
+  </script>
+</body>
+</html>
