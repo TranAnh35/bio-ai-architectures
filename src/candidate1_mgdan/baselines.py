@@ -705,14 +705,26 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
         self.d_b = d_b
         self.d_in = d_in
         self.d_out = d_out
+        self.basis_rank = int(getattr(cfg, "basis_rank", 0))
+        self.is_hidden_layer = bool(getattr(cfg, "is_hidden_layer", False))
         self.d_plastic = cfg.d_plastic if (cfg.use_plastic_residual and cfg.d_plastic > 0) else 0
         self.top_k = min(cfg.top_k_branches, B)
         self._act_fn = F.relu if cfg.activation == "relu" else F.silu
 
-        self.W_slow = nn.Parameter(torch.empty(B * d_b, d_in))
+        if self.basis_rank > 0:
+            self.V_basis = nn.Parameter(torch.empty(self.basis_rank, d_in))
+            self.U_branch = nn.Parameter(torch.empty(B, d_b, self.basis_rank))
+            nn.init.uniform_(self.V_basis, -1.0 / math.sqrt(d_in), 1.0 / math.sqrt(d_in))
+            nn.init.uniform_(self.U_branch, -1.0 / math.sqrt(self.basis_rank), 1.0 / math.sqrt(self.basis_rank))
+            self.W_slow = None
+        else:
+            self.V_basis = None
+            self.U_branch = None
+            self.W_slow = nn.Parameter(torch.empty(B * d_b, d_in))
+            bound = 1.0 / math.sqrt(d_in)
+            nn.init.uniform_(self.W_slow, -bound, bound)
+
         self.bias_b = nn.Parameter(torch.zeros(B, d_b))
-        bound = 1.0 / math.sqrt(d_in)
-        nn.init.uniform_(self.W_slow, -bound, bound)
 
         self.W_soma = nn.Parameter(torch.empty(B, d_out, d_b))
         nn.init.uniform_(self.W_soma, -1.0 / math.sqrt(d_b), 1.0 / math.sqrt(d_b))
@@ -780,7 +792,12 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
             topk_weights = F.softmax(topk_vals * self.cfg.route_temp, dim=-1)
 
         idx_scatter = topk_idx.unsqueeze(-1).expand(N, self.top_k, self.d_b)
-        if self.cfg.use_sparse_gemm:
+        if self.basis_rank > 0 and self.V_basis is not None and self.U_branch is not None:
+            p = F.linear(x, self.V_basis)
+            z_all = F.linear(p, self.U_branch.reshape(self.B * self.d_b, self.basis_rank)).view(N, self.B, self.d_b)
+            z_topk = torch.gather(z_all, 1, idx_scatter) + self.bias_b[topk_idx]
+            h_topk = self._act_fn(z_topk)
+        elif self.cfg.use_sparse_gemm and self.W_slow is not None:
             with torch.no_grad():
                 active_b, inv_idx = torch.unique(topk_idx, return_inverse=True)
             b_act = active_b.shape[0]
@@ -790,12 +807,16 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
             idx_exp = inv_idx.unsqueeze(-1).expand(N, self.top_k, self.d_b)
             h_topk = self._act_fn(torch.gather(z_act, 1, idx_exp))
         else:
+            assert self.W_slow is not None
             z_b = F.linear(x, self.W_slow).view(N, self.B, self.d_b) + self.bias_b.unsqueeze(0)
             h_topk = self._act_fn(torch.gather(z_b, 1, idx_scatter))
 
         w_topk = self.W_soma[topk_idx]
         y_topk = torch.einsum("nkd,nkcd->nkc", h_topk, w_topk)
-        y_moe = (F.softplus(y_topk, beta=3.0) * topk_weights.unsqueeze(-1)).sum(dim=1)
+        if self.is_hidden_layer:
+            y_moe = (y_topk * topk_weights.unsqueeze(-1)).sum(dim=1)
+        else:
+            y_moe = (F.softplus(y_topk, beta=3.0) * topk_weights.unsqueeze(-1)).sum(dim=1)
 
         if self.plastic_fc1 is not None and self.plastic_fc2 is not None and self._bank_saturated:
             with torch.no_grad():
@@ -830,7 +851,12 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
     @torch.no_grad()
     def post_backward_gate(self) -> None:
         mask = (~self.frozen).float()
-        if self.W_slow.grad is not None:
+        if self.basis_rank > 0:
+            if self.U_branch is not None and self.U_branch.grad is not None:
+                self.U_branch.grad.mul_(mask.view(self.B, 1, 1))
+            if self.V_basis is not None and self.V_basis.grad is not None:
+                self.V_basis.grad.mul_(mask.mean())
+        elif self.W_slow is not None and self.W_slow.grad is not None:
             self.W_slow.grad.view(self.B, self.d_b, self.d_in).mul_(mask.view(self.B, 1, 1))
         if self.bias_b.grad is not None:
             self.bias_b.grad.mul_(mask.unsqueeze(1))
@@ -873,16 +899,272 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
         return self._last_h_flat
 
     def flops_per_sample(self) -> int:
-        key_flops = 2 * self.B * self.d_in
-        slow_flops = 2 * self.B * self.d_b * self.d_in
-        soma_flops = 2 * (self.top_k * self.d_b) * self.d_out
-        plastic_flops = 2 * (self.d_in * self.d_plastic + self.d_plastic * self.d_out) if self.d_plastic > 0 else 0
-        return key_flops + slow_flops + soma_flops + plastic_flops
+        key_macs = self.B * self.d_in
+        if self.basis_rank > 0:
+            dend_macs = self.basis_rank * self.d_in + self.top_k * self.d_b * self.basis_rank
+        else:
+            dend_macs = self.B * self.d_b * self.d_in
+        soma_macs = (self.top_k * self.d_b) * self.d_out
+        plastic_macs = (self.d_in * self.d_plastic + self.d_plastic * self.d_out) if self.d_plastic > 0 else 0
+        return 2 * (key_macs + dend_macs + soma_macs + plastic_macs)
 
     def effective_synops_per_sample(self, act_sparsity: float) -> float:
         key_ops = float(self.B * self.d_in)
-        dend_ops = float(self.B * self.d_b * self.d_in) * (self.top_k / float(self.B))
+        if self.basis_rank > 0:
+            dend_ops = float(self.basis_rank * self.d_in + self.top_k * self.d_b * self.basis_rank)
+        else:
+            dend_ops = float(self.B * self.d_b * self.d_in) * (self.top_k / float(self.B))
         readout_ops = float(self.top_k * self.d_b * self.d_out)
         plastic_ops = float(self.d_in * self.d_plastic + self.d_plastic * self.d_out) if self._bank_saturated else 0.0
         return key_ops + dend_ops + readout_ops + plastic_ops
+
+
+def match_deep_mlp_hidden(target_params: int, d_in: int, d_out: int, num_layers: int = 3) -> int:
+    """Exact closed-form hidden width matching a 3-layer Residual+LayerNorm MLP to target_params."""
+    assert num_layers == 3, "match_deep_mlp_hidden currently targets 3-layer residual MLPs"
+    b = float(d_in + d_out + 6)
+    disc = b * b + 4.0 * max(1.0, float(target_params - d_out))
+    return max(32, int(round((-b + math.sqrt(disc)) / 2.0)))
+
+
+class DeepDenseMLPBaseline(ContinualModelBase):
+    """3-Layer Residual + LayerNorm MLP Baseline (parameter-matched to DeepMGDANNet)."""
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        d_out: int,
+        activation: str = "silu",
+        alpha_res: float = 0.5,
+    ) -> None:
+        super().__init__()
+        self.d_in = d_in
+        self.d_hidden = d_hidden
+        self.d_out = d_out
+        self.alpha_res = alpha_res
+        self._act_fn = F.relu if activation == "relu" else F.silu
+        self.fc0 = nn.Linear(d_in, d_hidden)
+        self.norm0 = nn.LayerNorm(d_hidden)
+        self.fc1 = nn.Linear(d_hidden, d_hidden)
+        self.norm1 = nn.LayerNorm(d_hidden)
+        self.fc2 = nn.Linear(d_hidden, d_out)
+        self._last_h: Optional[torch.Tensor] = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm0(self._act_fn(self.fc0(x)))
+        h = self.norm1(h + self.alpha_res * self._act_fn(self.fc1(h)))
+        self._last_h = h.detach()
+        return self.fc2(h)
+
+    def get_last_hidden(self) -> Optional[torch.Tensor]:
+        return self._last_h
+
+    def flops_per_sample(self) -> int:
+        return 2 * (self.d_in * self.d_hidden + self.d_hidden * self.d_hidden + self.d_hidden * self.d_out)
+
+    def effective_synops_per_sample(self, act_sparsity: float) -> float:
+        d = 1.0 - act_sparsity
+        return float(self.d_in * self.d_hidden) + float(self.d_hidden * self.d_hidden + self.d_hidden * self.d_out) * d
+
+
+class DeepCBPBaseline(DeepDenseMLPBaseline):
+    """3-Layer Continual Backpropagation (Dohare et al., Nature 2024) on Residual+LayerNorm MLP."""
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        d_out: int,
+        replacement_rate: float = 5e-3,
+        maturity_threshold: int = 50,
+        activation: str = "silu",
+        alpha_res: float = 0.5,
+    ) -> None:
+        super().__init__(d_in, d_hidden, d_out, activation=activation, alpha_res=alpha_res)
+        self.replacement_rate = replacement_rate
+        self.maturity_threshold = maturity_threshold
+        self.register_buffer("ages0", torch.zeros(d_hidden))
+        self.register_buffer("util0", torch.zeros(d_hidden))
+        self.register_buffer("ages1", torch.zeros(d_hidden))
+        self.register_buffer("util1", torch.zeros(d_hidden))
+        self._last_h0: Optional[torch.Tensor] = None
+        self._last_h1: Optional[torch.Tensor] = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h0 = self.norm0(self._act_fn(self.fc0(x)))
+        h1 = self.norm1(h0 + self.alpha_res * self._act_fn(self.fc1(h0)))
+        self._last_h0 = h0.detach()
+        self._last_h1 = h1.detach()
+        self._last_h = self._last_h1
+        return self.fc2(h1)
+
+    @torch.no_grad()
+    def _replace_layer_units(
+        self,
+        h: Optional[torch.Tensor],
+        ages: torch.Tensor,
+        util: torch.Tensor,
+        in_layer: nn.Linear,
+        out_layer: nn.Linear,
+    ) -> None:
+        if h is None:
+            return
+        ages.add_(1.0)
+        act_mag = h.abs().mean(dim=0)
+        out_mag = out_layer.weight.abs().sum(dim=0)
+        in_mag = in_layer.weight.abs().sum(dim=1).clamp(min=1e-6)
+        inst_util = (act_mag * out_mag) / in_mag
+        util.mul_(0.99).add_(0.01 * inst_util)
+
+        eligible = ages >= self.maturity_threshold
+        n_eligible = int(eligible.sum().item())
+        n_replace = int(round(n_eligible * self.replacement_rate))
+        if n_replace <= 0:
+            return
+        scores = util.clone()
+        scores[~eligible] = float("inf")
+        _, idx = torch.topk(scores, k=min(n_replace, n_eligible), largest=False)
+        bound = 1.0 / math.sqrt(in_layer.in_features)
+        in_layer.weight[idx].uniform_(-bound, bound)
+        if in_layer.bias is not None:
+            in_layer.bias[idx].zero_()
+        out_layer.weight[:, idx].zero_()
+        ages[idx] = 0.0
+        util[idx] = 0.0
+
+    @torch.no_grad()
+    def post_step_update(self) -> None:
+        self._replace_layer_units(self._last_h0, self.ages0, self.util0, self.fc0, self.fc1)
+        self._replace_layer_units(self._last_h1, self.ages1, self.util1, self.fc1, self.fc2)
+
+
+class DeepOnlineEWCBaseline(DeepDenseMLPBaseline):
+    """3-Layer Online EWC (Schwarz et al., 2018) with Task-Boundary Oracle across all layers."""
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        d_out: int,
+        ewc_lambda: float = 400.0,
+        gamma: float = 0.9,
+        activation: str = "silu",
+        alpha_res: float = 0.5,
+    ) -> None:
+        super().__init__(d_in, d_hidden, d_out, activation=activation, alpha_res=alpha_res)
+        self.ewc_lambda = ewc_lambda
+        self.gamma = gamma
+        self._has_fisher = False
+        self._fisher: Dict[str, torch.Tensor] = {}
+        self._anchor: Dict[str, torch.Tensor] = {}
+
+    def compute_extra_loss(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        if not self._has_fisher:
+            return logits.new_zeros(())
+        penalty = logits.new_zeros(())
+        for name, p in self.named_parameters():
+            if name in self._fisher:
+                penalty = penalty + (self._fisher[name] * (p - self._anchor[name]).pow(2)).sum()
+        return 0.5 * self.ewc_lambda * penalty
+
+    def on_task_end(self, x_task: torch.Tensor, y_task: torch.Tensor) -> None:
+        was_training = self.training
+        self.eval()
+        self.zero_grad(set_to_none=True)
+        logits = self.forward(x_task)
+        loss = F.cross_entropy(logits, y_task)
+        loss.backward()
+        with torch.no_grad():
+            for name, p in self.named_parameters():
+                if p.grad is None:
+                    continue
+                f_cur = p.grad.detach().pow(2)
+                if name in self._fisher:
+                    self._fisher[name] = self.gamma * self._fisher[name] + f_cur
+                else:
+                    self._fisher[name] = f_cur.clone()
+                self._anchor[name] = p.detach().clone()
+            self._has_fisher = True
+        self.zero_grad(set_to_none=True)
+        self.train(was_training)
+
+    def memory_audit(self) -> Dict[str, int]:
+        base = super().memory_audit()
+        extra = 2 * base["total_trainable"]
+        base["aux_buffers"] += extra
+        base["total_footprint_elements"] += extra
+        return base
+
+
+class DeepFrozenSlotMoEBaseline(ContinualModelBase):
+    """3-Layer Step-Counter Hard-Frozen MoE (100% architecture-matched Anti-Metaphor for DeepMGDANNet)."""
+
+    def __init__(
+        self,
+        d_in: int,
+        d_model: int,
+        d_out: int,
+        num_layers: int = 3,
+        num_branches: int = 48,
+        d_branch: int = 16,
+        basis_rank: int = 64,
+        top_k_branches: int = 4,
+        freeze_steps: int = 40,
+        alpha_res: float = 0.5,
+        activation: str = "silu",
+    ) -> None:
+        super().__init__()
+        from .config import MGDANConfig
+
+        assert num_layers >= 2
+        self.num_layers = num_layers
+        self.alpha_res = alpha_res
+        self.layers = nn.ModuleList()
+        self.norms = nn.ModuleList()
+
+        for l in range(num_layers):
+            is_last = l == num_layers - 1
+            in_dim = d_in if l == 0 else d_model
+            out_dim = d_out if is_last else d_model
+            cfg_l = MGDANConfig(
+                d_in=in_dim,
+                d_hidden=num_branches * d_branch,
+                d_out=out_dim,
+                num_branches=num_branches,
+                d_plastic=0,
+                use_plastic_residual=False,
+                top_k_branches=top_k_branches,
+                basis_rank=basis_rank,
+                is_hidden_layer=not is_last,
+                activation=activation,
+            )
+            self.layers.append(FrozenSlotMoEBaseline(cfg_l, freeze_steps=freeze_steps))
+            if not is_last:
+                self.norms.append(nn.LayerNorm(d_model))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norms[0](self.layers[0](x))
+        for l in range(1, self.num_layers - 1):
+            h = self.norms[l](h + self.alpha_res * self.layers[l](h))
+        return self.layers[-1](h)
+
+    @torch.no_grad()
+    def post_backward_gate(self) -> None:
+        for layer in self.layers:
+            layer.post_backward_gate()
+
+    @torch.no_grad()
+    def post_step_update(self) -> None:
+        for layer in self.layers:
+            layer.post_step_update()
+
+    def get_last_hidden(self) -> Optional[torch.Tensor]:
+        return self.layers[-1].get_last_hidden()
+
+    def flops_per_sample(self) -> int:
+        return sum(layer.flops_per_sample() for layer in self.layers)
+
+    def effective_synops_per_sample(self, act_sparsity: float) -> float:
+        return sum(layer.effective_synops_per_sample(act_sparsity) for layer in self.layers)
 

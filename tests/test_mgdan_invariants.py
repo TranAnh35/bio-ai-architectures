@@ -489,3 +489,78 @@ def test_theorem4_excitatory_readout_no_negative_veto_and_multilayer_e2e() -> No
     assert final_loss < init_loss * 0.5, f"Loss did not decrease enough: {init_loss:.3f} -> {final_loss:.3f}"
     assert acc >= 0.85, f"Expected >= 85% accuracy on 4-class nonlinear task, got {acc*100:.1f}%"
     assert net.flops_per_sample() > 0 and net.effective_synops_per_sample(0.5) > 0
+
+
+def test_deep_baselines_parameter_match_and_mechanics() -> None:
+    """Verify 3-layer baselines match DeepMGDANNet param count (+-5%) and exact mechanics."""
+    from src.candidate1_mgdan.baselines import (
+        DeepCBPBaseline,
+        DeepDenseMLPBaseline,
+        DeepFrozenSlotMoEBaseline,
+        DeepOnlineEWCBaseline,
+        match_deep_mlp_hidden,
+    )
+
+    torch.manual_seed(0)
+    deep_mgdan = DeepMGDANNet(
+        d_in=784, d_model=128, d_out=10, num_layers=3,
+        num_branches=48, d_branch=16, basis_rank=64, top_k_branches=4,
+    )
+    target_params = deep_mgdan.memory_audit()["total_trainable"]
+    h_deep = match_deep_mlp_hidden(target_params, 784, 10, num_layers=3)
+
+    dense = DeepDenseMLPBaseline(784, h_deep, 10)
+    cbp = DeepCBPBaseline(784, h_deep, 10, replacement_rate=5e-3, maturity_threshold=5)
+    ewc = DeepOnlineEWCBaseline(784, h_deep, 10, ewc_lambda=400.0)
+    frozen_moe = DeepFrozenSlotMoEBaseline(
+        d_in=784, d_model=128, d_out=10, num_layers=3,
+        num_branches=48, d_branch=16, basis_rank=64, top_k_branches=4, freeze_steps=5,
+    )
+
+    # 1. Parameter match within +-5%
+    for name, m in [("DeepDense", dense), ("DeepCBP", cbp), ("DeepEWC", ewc), ("DeepFrozenSlotMoE", frozen_moe)]:
+        p = m.memory_audit()["total_trainable"]
+        rel_err = abs(p - target_params) / float(target_params)
+        assert rel_err <= 0.05, f"{name} param mismatch: {p} vs {target_params} ({rel_err*100:.2f}%)"
+
+    # 2. DeepFrozenSlotMoEBaseline freezes active branches at freeze_steps and zeroes their grads
+    x = torch.randn(16, 784)
+    y = torch.randint(0, 10, (16,))
+    opt_f = torch.optim.SGD(frozen_moe.parameters(), lr=1e-2)
+    for _ in range(6):
+        opt_f.zero_grad(set_to_none=True)
+        loss = F.cross_entropy(frozen_moe(x), y)
+        loss.backward()
+        frozen_moe.post_backward_gate()
+        opt_f.step()
+        frozen_moe.post_step_update()
+
+    # After 6 steps with freeze_steps=5, at least 1 branch in layer 0 must be frozen
+    assert frozen_moe.layers[0].frozen.any(), "DeepFrozenSlotMoE failed to freeze branches after freeze_steps"
+    opt_f.zero_grad(set_to_none=True)
+    F.cross_entropy(frozen_moe(x), y).backward()
+    frozen_moe.post_backward_gate()
+    for layer in frozen_moe.layers:
+        if layer.frozen.any():
+            assert layer.U_branch.grad[layer.frozen].abs().max().item() == 0.0
+            assert layer.W_soma.grad[layer.frozen].abs().max().item() == 0.0
+
+    # 3. DeepOnlineEWCBaseline: 0 penalty before on_task_end, > 0 after on_task_end + weight update
+    logits_e = ewc(x)
+    assert ewc.compute_extra_loss(x, logits_e).item() == 0.0
+    ewc.on_task_end(x, y)
+    with torch.no_grad():
+        ewc.fc0.weight.add_(0.05)
+    logits_e2 = ewc(x)
+    assert ewc.compute_extra_loss(x, logits_e2).item() > 0.0
+
+    # 4. DeepCBPBaseline: clean forward/backward/post_step_update across 3 layers
+    opt_c = torch.optim.SGD(cbp.parameters(), lr=1e-2)
+    for _ in range(8):
+        opt_c.zero_grad(set_to_none=True)
+        logits_c = cbp(x)
+        loss_c = F.cross_entropy(logits_c, y)
+        loss_c.backward()
+        opt_c.step()
+        cbp.post_step_update()
+    assert torch.isfinite(logits_c).all()

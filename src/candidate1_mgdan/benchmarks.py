@@ -30,11 +30,16 @@ from .baselines import (
     ContinualModelBase,
     ConvStem,
     CosineNCMBaseline,
+    DeepCBPBaseline,
     DeepContinualNet,
+    DeepDenseMLPBaseline,
+    DeepFrozenSlotMoEBaseline,
+    DeepOnlineEWCBaseline,
     DenseMLPBaseline,
     FrozenSlotMoEBaseline,
     LwFBaseline,
     OnlineEWCBaseline,
+    match_deep_mlp_hidden,
     match_mlp_hidden,
     train_v1_critical_period_stem,
 )
@@ -46,7 +51,18 @@ from .diagnostics import (
     compute_total_memory_kb,
     welch_t_test_pvalue,
 )
-from .mgdan_layer import MGDANLayer
+from .mgdan_layer import DeepMGDANNet, MGDANLayer
+
+
+def _layer_budget_metrics(model: ContinualModelBase) -> Dict[str, float]:
+    if hasattr(model, "get_layer_budgets"):
+        b = model.get_layer_budgets()  # type: ignore[attr-defined]
+        return {
+            "budget_l0": float(b[0]) if len(b) > 0 else 0.0,
+            "budget_l1": float(b[1]) if len(b) > 1 else 0.0,
+            "budget_l2": float(b[2]) if len(b) > 2 else 0.0,
+        }
+    return {"budget_l0": 0.0, "budget_l1": 0.0, "budget_l2": 0.0}
 
 
 def load_flat_dataset(
@@ -338,6 +354,7 @@ def eval_split_class_il(
         "act_sparsity": act_spars,
         "dormant_ratio": compute_dormant_ratio(h_cat),
         "effective_rank": compute_effective_rank(h_cat),
+        **_layer_budget_metrics(model),
     }
 
 
@@ -518,6 +535,7 @@ def eval_asymmetric_revisiting(
         "act_sparsity": act_spars,
         "dormant_ratio": compute_dormant_ratio(h_cat),
         "effective_rank": compute_effective_rank(h_cat),
+        **_layer_budget_metrics(model),
     }
 
 
@@ -597,7 +615,58 @@ def eval_plasticity_stress(
         "act_sparsity": act_spars,
         "dormant_ratio": compute_dormant_ratio(h_cat),
         "effective_rank": compute_effective_rank(h_cat),
+        **_layer_budget_metrics(model),
     }
+
+
+def build_deep_models(
+    d_in: int,
+    d_model: int,
+    d_out: int,
+    device: torch.device,
+    activation: str = "silu",
+    include_ewc: bool = True,
+    include_ncm: bool = False,
+    include_flat_tau: bool = True,
+) -> Dict[str, ContinualModelBase]:
+    deep_mgdan = DeepMGDANNet(
+        d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
+        num_branches=48, d_branch=16, basis_rank=64, top_k_branches=4,
+        tau_a_base=6.0, tau_a_growth=1.8, activation=activation,
+    ).to(device)
+    target_params = deep_mgdan.memory_audit()["total_trainable"]
+    h_deep = match_deep_mlp_hidden(target_params, d_in, d_out, num_layers=3)
+
+    models: Dict[str, ContinualModelBase] = {
+        "DeepDense_MLP": DeepDenseMLPBaseline(d_in, h_deep, d_out, activation=activation).to(device),
+        "DeepCBP_MLP": DeepCBPBaseline(
+            d_in, h_deep, d_out, replacement_rate=5e-3, maturity_threshold=50, activation=activation
+        ).to(device),
+    }
+    if include_ewc:
+        models["DeepOnline_EWC"] = DeepOnlineEWCBaseline(
+            d_in, h_deep, d_out, ewc_lambda=400.0, activation=activation
+        ).to(device)
+    if include_ncm:
+        models["Cosine_NCM"] = CosineNCMBaseline(d_in, d_out).to(device)
+    models["DeepFrozenSlot_MoE"] = DeepFrozenSlotMoEBaseline(
+        d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
+        num_branches=48, d_branch=16, basis_rank=64, top_k_branches=4,
+        freeze_steps=40, activation=activation,
+    ).to(device)
+    models["DeepMGDAN_NoMeta"] = DeepMGDANNet(
+        d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
+        num_branches=48, d_branch=16, basis_rank=64, top_k_branches=4,
+        tau_a_base=6.0, tau_a_growth=1.8, activation=activation, use_metabolic_gate=False,
+    ).to(device)
+    if include_flat_tau:
+        models["DeepMGDAN_FlatTau"] = DeepMGDANNet(
+            d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
+            num_branches=48, d_branch=16, basis_rank=64, top_k_branches=4,
+            tau_a_base=10.0, tau_a_growth=1.0, activation=activation,
+        ).to(device)
+    models["DeepMGDAN"] = deep_mgdan
+    return models
 
 
 def run_benchmark(
@@ -616,7 +685,7 @@ def run_benchmark(
     elif benchmark == "continual_bandit":
         X_tr = y_tr = X_te = y_te = None
     else:
-        ds_name = "mnist" if benchmark in ("permuted_mnist", "asymmetric_revisiting", "plasticity_stress") else "fmnist"
+        ds_name = "mnist" if benchmark in ("permuted_mnist", "asymmetric_revisiting", "plasticity_stress", "deep_asymmetric_revisiting", "deep_plasticity_stress") else "fmnist"
         X_tr, y_tr, X_te, y_te = load_flat_dataset(ds_name, data_dir, device)
 
     cfg = MGDANConfig(d_in=784, d_hidden=1024, d_out=10, num_branches=28, d_plastic=128, top_k_branches=4)
@@ -662,10 +731,10 @@ def run_benchmark(
 
         perms: List[torch.Tensor] = []
         asym_steps = [120, 15, 120, 20, 100, 15, 90, 20, 100, 15, 80, 25]
-        if benchmark in ("permuted_mnist", "plasticity_stress"):
+        if benchmark in ("permuted_mnist", "plasticity_stress", "deep_plasticity_stress"):
             g = torch.Generator(device="cpu").manual_seed(seed + 5000)
             perms = [torch.randperm(784, generator=g).to(device) for _ in range(num_tasks)]
-        elif benchmark == "asymmetric_revisiting":
+        elif benchmark in ("asymmetric_revisiting", "deep_asymmetric_revisiting"):
             g = torch.Generator(device="cpu").manual_seed(seed + 6000)
             perms = [torch.randperm(784, generator=g).to(device) for _ in range(len(asym_steps))]
 
@@ -708,6 +777,12 @@ def run_benchmark(
                 "FrozenSlot_MoE": FrozenSlotMoEBaseline(cfg_plast, freeze_steps=40).to(device),
                 "MGDAN": mgdan_p,
             }
+        elif benchmark == "deep_asymmetric_revisiting":
+            models = build_deep_models(784, 128, 10, device, activation="silu", include_ewc=True, include_ncm=False, include_flat_tau=True)
+        elif benchmark == "deep_split_fmnist":
+            models = build_deep_models(784, 128, 10, device, activation="silu", include_ewc=True, include_ncm=True, include_flat_tau=True)
+        elif benchmark == "deep_plasticity_stress":
+            models = build_deep_models(784, 128, 10, device, activation="relu", include_ewc=False, include_ncm=False, include_flat_tau=False)
         else:
             models = build_flat_models(cfg, device)
 
@@ -720,9 +795,9 @@ def run_benchmark(
             torch.manual_seed(seed + 100)
             if benchmark == "permuted_mnist":
                 res = eval_permuted_mnist(model, X_tr, y_tr, X_te, y_te, perms, steps_per_task=steps_per_task, device=device)
-            elif benchmark == "asymmetric_revisiting":
+            elif benchmark in ("asymmetric_revisiting", "deep_asymmetric_revisiting"):
                 res = eval_asymmetric_revisiting(model, X_tr, y_tr, X_te, y_te, perms, asym_steps, device=device)
-            elif benchmark == "plasticity_stress":
+            elif benchmark in ("plasticity_stress", "deep_plasticity_stress"):
                 res = eval_plasticity_stress(model, X_tr, y_tr, X_te, y_te, perms, steps_per_task=steps_per_task, device=device)
             elif benchmark == "continual_bandit":
                 res = eval_continual_bandit(model, regimes, steps_per_regime=steps_per_task, device=device)
@@ -744,22 +819,27 @@ def run_benchmark(
             completed[seed_key][name] = res
             all_runs.setdefault(name, []).append(res)
             _save_progress()
-            if benchmark == "asymmetric_revisiting":
+            if benchmark in ("asymmetric_revisiting", "deep_asymmetric_revisiting"):
                 metric_key = "all_tasks_avg"
-            elif benchmark == "plasticity_stress":
+            elif benchmark in ("plasticity_stress", "deep_plasticity_stress"):
                 metric_key = "late_plasticity"
             elif benchmark in ("permuted_mnist", "continual_bandit"):
                 metric_key = "dual_harmonic"
             else:
                 metric_key = "class_il_avg"
-            print(f"  [Seed {seed + 1}/{num_seeds}] {name:<14} -> {metric_key}={res[metric_key]*100:5.1f}% ({res['ms_per_step']:.2f} ms/step)", flush=True)
+            print(f"  [Seed {seed + 1}/{num_seeds}] {name:<18} -> {metric_key}={res[metric_key]*100:5.1f}% ({res['ms_per_step']:.2f} ms/step)", flush=True)
         print(f"  Completed seed {seed + 1}/{num_seeds}", flush=True)
 
     summary: Dict[str, Dict[str, float]] = {}
-    mgdan_key = "MGDAN_Conv" if benchmark == "split_cifar100" else "MGDAN"
-    if benchmark == "asymmetric_revisiting":
+    if benchmark == "split_cifar100":
+        mgdan_key = "MGDAN_Conv"
+    elif benchmark.startswith("deep_"):
+        mgdan_key = "DeepMGDAN"
+    else:
+        mgdan_key = "MGDAN"
+    if benchmark in ("asymmetric_revisiting", "deep_asymmetric_revisiting"):
         primary_key = "all_tasks_avg"
-    elif benchmark == "plasticity_stress":
+    elif benchmark in ("plasticity_stress", "deep_plasticity_stress"):
         primary_key = "late_plasticity"
     elif benchmark in ("permuted_mnist", "continual_bandit"):
         primary_key = "dual_harmonic"
@@ -792,7 +872,7 @@ def run_benchmark(
                 f"| {a['eff_synops_mean']/1e3:8.1f} | {a['act_sparsity_mean']*100:5.1f}% "
                 f"| {a['dormant_ratio_mean']*100:5.1f}% | {a['effective_rank_mean']:6.1f} |"
             )
-    elif benchmark == "asymmetric_revisiting":
+    elif benchmark in ("asymmetric_revisiting", "deep_asymmetric_revisiting"):
         print("\n| Model | All-Tasks Avg (95% CI) | Long-Task Acc | Short-Task Ret | Revisit Acc | p vs MGDAN | ms/step | Mem (MB) | Eff.SynOps(K) | Dormant | Eff.Rank |")
         print("| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |")
         for name, a in summary.items():
@@ -805,7 +885,7 @@ def run_benchmark(
                 f"| {a['ms_per_step_mean']:6.3f} | {a['total_mem_kb_mean']/1024.0:6.2f} "
                 f"| {a['eff_synops_mean']/1e3:8.1f} | {a['dormant_ratio_mean']*100:5.1f}% | {a['effective_rank_mean']:6.1f} |"
             )
-    elif benchmark == "plasticity_stress":
+    elif benchmark in ("plasticity_stress", "deep_plasticity_stress"):
         print("\n| Model | Early P. | Late P. (95% CI) | Drop (E-L) | Anchor Ret | All-Stream Ret | p vs MGDAN | ms/step | Mem (MB) | Eff.SynOps(K) | Dormant | Eff.Rank |")
         print("| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |")
         for name, a in summary.items():
@@ -846,6 +926,16 @@ def run_benchmark(
                 f"| {a['dormant_ratio_mean']*100:5.1f}% | {a['effective_rank_mean']:6.1f} |"
             )
 
+    if benchmark.startswith("deep_"):
+        print("\n[Per-Layer Final Metabolic Budgets (Bottom-Up Maturation Check)]")
+        for mname in ("DeepMGDAN", "DeepMGDAN_FlatTau"):
+            if mname in summary:
+                a = summary[mname]
+                print(
+                    f"  {mname:<18}: E_0={a['budget_l0_mean']:.3f}, "
+                    f"E_1={a['budget_l1_mean']:.3f}, E_2={a['budget_l2_mean']:.3f}"
+                )
+
     out_path = os.path.join("research", "candidate1_dendritic_astrocyte", f"{save_prefix}_{benchmark}.json")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
@@ -866,6 +956,9 @@ if __name__ == "__main__":
             "continual_bandit",
             "asymmetric_revisiting",
             "plasticity_stress",
+            "deep_asymmetric_revisiting",
+            "deep_split_fmnist",
+            "deep_plasticity_stress",
         ],
         required=True,
     )
