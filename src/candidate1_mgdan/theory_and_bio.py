@@ -222,78 +222,125 @@ def _load_tif_movie(path: str) -> np.ndarray:
 
 
 def validate_rupprecht2024_ca2(data_dir: str = "data/rupprecht2024") -> Dict[str, object]:
-    """Phase A4 Part 1: Correlate MGDAN slow astrocyte integration dynamics against real
-    hippocampal two-photon Ca2+ recordings (Rupprecht et al., Nature Neuroscience 2024).
+    """Phase A4 / Stage 5: Quantitative validation of MGDAN v3's embedded slow astrocyte integrator
+    `astro_ca` (tau_a = MGDANConfig().tau_a) across ALL 14/14 hippocampal two-photon Ca2+ recordings
+    (Rupprecht et al., Nature Neuroscience 2024) using the authors' pixel-wise centripetal delay map.
 
-    Distal process fluorescence (fast peripheral synaptic drive u(t)) is fed into MGDAN's
-    slow astrocyte integrator a(t+1) = (1 - 1/tau_a)*a(t) + (1/tau_a)*u(t) and compared against
-    the real somatic astrocyte Ca2+ trace with circular time-shift null control (N=1000).
+    For each 3D movie [T, H, W]:
+      1. Computes pixel-wise cross-correlation delay against the global FOV mean trace (lags -12..+12).
+      2. Separates Distal ROI (delay <= -1, early peripheral processes) and Soma ROI (delay >= +1,
+         delayed somatic compartment) among foreground pixels (>25th percentile brightness).
+      3. Feeds real Distal dF/F drive u(t) through MGDAN v3's exact slow astrocyte equation a_b(t)
+         and compares against real Soma dF/F with TWO controls:
+           (a) Circular time-shift null control (N=1000, preserving autocorrelation),
+           (b) Instantaneous unintegrated baseline r_raw (testing phase-lag alignment gain delta_r).
     """
     tif_files = sorted(f for f in os.listdir(data_dir) if f.endswith(".tif"))
-    per_rec: List[Dict[str, float]] = []
+    per_rec: List[Dict[str, object]] = []
     rng = np.random.default_rng(42)
+    tau_a = MGDANConfig().tau_a  # Exact embedded tau_a from MGDAN v3!
+    lags = np.arange(-12, 13)
 
     for fname in tif_files:
         movie = _load_tif_movie(os.path.join(data_dir, fname))  # [T, H, W]
-        T = movie.shape[0]
+        T, H, W = movie.shape
         mean_img = movie.mean(axis=0)
+        fg_mask = mean_img > np.percentile(mean_img, 25)
 
-        # Soma ROI = top 10% brightest pixels (astrocyte soma); Distal processes = 30th-70th percentile
-        p90 = np.percentile(mean_img, 90)
-        p30, p70 = np.percentile(mean_img, 30), np.percentile(mean_img, 70)
-        soma_mask = mean_img >= p90
-        distal_mask = (mean_img >= p30) & (mean_img <= p70)
+        # 1. Authors' pixel-wise centripetal delay map against global FOV reference trace
+        ref = movie.mean(axis=(1, 2))
+        ref_z = (ref - ref.mean()) / max(1e-6, ref.std())
+        pix = movie[:, fg_mask]  # [T, P]
+        pix_z = (pix - pix.mean(axis=0, keepdims=True)) / np.maximum(1e-6, pix.std(axis=0, keepdims=True))
 
-        f_soma = movie[:, soma_mask].mean(axis=1)
-        f_distal = movie[:, distal_mask].mean(axis=1)
+        # Vectorized cross-correlation across lags [-12..+12]
+        ccf_mat = np.empty((len(lags), pix_z.shape[1]), dtype=np.float64)
+        for li, lag in enumerate(lags):
+            ccf_mat[li] = (np.roll(ref_z, int(lag))[:, None] * pix_z).mean(axis=0)
+        best_lags = lags[np.argmax(ccf_mat, axis=0)]
 
-        # Compute dF/F relative to 15th percentile baseline
+        distal_idx = best_lags <= -1
+        soma_idx = best_lags >= 1
+        if int(distal_idx.sum()) >= 15 and int(soma_idx.sum()) >= 15:
+            f_distal = pix[:, distal_idx].mean(axis=1)
+            f_soma = pix[:, soma_idx].mean(axis=1)
+            roi_method = "centripetal_delay_map"
+        else:
+            p90 = np.percentile(mean_img, 90)
+            p30, p70 = np.percentile(mean_img, 30), np.percentile(mean_img, 70)
+            f_soma = movie[:, mean_img >= p90].mean(axis=1)
+            f_distal = movie[:, (mean_img >= p30) & (mean_img <= p70)].mean(axis=1)
+            roi_method = "brightness_fallback"
+
         dff_soma = (f_soma - np.percentile(f_soma, 15)) / max(1e-6, np.percentile(f_soma, 15))
         dff_distal = (f_distal - np.percentile(f_distal, 15)) / max(1e-6, np.percentile(f_distal, 15))
 
-        # Feed real distal synaptic drive u(t) through MGDAN's slow astrocyte integrator (tau_a = 10 ticks)
+        # 2. Exact MGDAN v3 embedded slow astrocyte integrator a_b(t)
         u = np.clip(dff_distal, 0.0, None)
         u_norm = u / max(1e-6, np.percentile(u, 95))
         a_mgdan = np.zeros(T, dtype=np.float64)
-        tau_a = 10.0
         for t in range(1, T):
             a_mgdan[t] = (1.0 - 1.0 / tau_a) * a_mgdan[t - 1] + (1.0 / tau_a) * u_norm[t]
 
         r_obs = _pearson_r(a_mgdan, dff_soma)
         rho_obs = _spearman_rho(a_mgdan, dff_soma)
         r_raw = _pearson_r(dff_distal, dff_soma)
+        delta_r = r_obs - r_raw
 
-        # Measure centripetal lag (cross-correlation peak lag > 0 confirms soma lags distal processes)
-        lags = range(-15, 16)
-        ccf = [_pearson_r(np.roll(dff_distal, lag), dff_soma) for lag in lags]
-        best_lag = list(lags)[int(np.argmax(ccf))]
+        ccf_roi = [_pearson_r(np.roll(dff_distal, int(lag)), dff_soma) for lag in lags]
+        best_lag = int(lags[int(np.argmax(ccf_roi))])
 
-        # Circular time-shift null control (N=1000, preserving autocorrelation!)
-        null_rs = []
-        for _ in range(1000):
-            shift = int(rng.integers(T // 10, T - T // 10))
-            null_rs.append(_pearson_r(np.roll(a_mgdan, shift), dff_soma))
+        # 3. Circular time-shift null control (N=1000, preserving autocorrelation)
+        null_rs = [
+            _pearson_r(np.roll(a_mgdan, int(rng.integers(T // 10, T - T // 10))), dff_soma)
+            for _ in range(1000)
+        ]
         null_arr = np.array(null_rs)
         p_null = float((np.sum(null_arr >= r_obs) + 1) / (len(null_arr) + 1))
 
         rec_res = {
             "file": fname,
             "num_frames": T,
+            "roi_method": roi_method,
             "pearson_r_mgdan_vs_soma": r_obs,
             "spearman_rho_mgdan_vs_soma": rho_obs,
             "r2_mgdan_vs_soma": r_obs * r_obs,
             "pearson_r_raw_distal_vs_soma": r_raw,
+            "delta_r_vs_raw": delta_r,
             "centripetal_lag_frames": float(best_lag),
             "null_mean_r": float(null_arr.mean()),
             "null_p_value": p_null,
         }
         per_rec.append(rec_res)
         print(
-            f"[Phase A4 Wet-Lab] {fname} (T={T}): MGDAN a(t) vs Real Soma Ca2+ "
-            f"r={r_obs:.3f} (R^2={r_obs**2:.3f}, rho={rho_obs:.3f}, lag={best_lag:+d} frames, null p={p_null:.4f})"
+            f"[Stage 5 Wet-Lab] {fname} ({roi_method[:11]}): r_mgdan={r_obs:.3f} vs r_raw={r_raw:.3f} "
+            f"(delta={delta_r:+.3f}, lag={best_lag:+d}, null p={p_null:.4f})",
+            flush=True,
         )
 
-    return {"recordings": per_rec}
+    r_mgdans = [float(r["pearson_r_mgdan_vs_soma"]) for r in per_rec]
+    r_raws = [float(r["pearson_r_raw_distal_vs_soma"]) for r in per_rec]
+    n_sig = sum(1 for r in per_rec if float(r["null_p_value"]) <= 0.01)
+    m_mg, s_mg, ci_mg = compute_ci95(r_mgdans)
+    m_rw, s_rw, _ = compute_ci95(r_raws)
+    agg = {
+        "num_recordings": len(per_rec),
+        "num_significant_p001": n_sig,
+        "mean_r_mgdan": m_mg,
+        "std_r_mgdan": s_mg,
+        "ci95_r_mgdan": ci_mg,
+        "mean_r_raw": m_rw,
+        "std_r_raw": s_rw,
+        "mean_delta_r": m_mg - m_rw,
+        "p_mgdan_vs_raw": welch_t_test_pvalue(r_mgdans, r_raws),
+    }
+    print(
+        f"[Stage 5 Wet-Lab Aggregate ({len(per_rec)} recordings)] "
+        f"r_mgdan={m_mg:.3f}±{s_mg:.3f} vs r_raw={m_rw:.3f}±{s_rw:.3f} "
+        f"(sig p<=0.01: {n_sig}/{len(per_rec)})",
+        flush=True,
+    )
+    return {"aggregate": agg, "recordings": per_rec}
 
 
 def run_insilico_knockouts(data_dir: str = "data", num_seeds: int = 3) -> Dict[str, object]:
