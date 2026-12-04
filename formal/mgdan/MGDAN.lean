@@ -1,5 +1,6 @@
 import MGDAN.Basic
 import MGDAN.DeepMGDAN
+import MGDAN.V5Diagnosis
 
 #print axioms MGDAN.astro_ca_in_unit_interval
 #print axioms MGDAN.confidence_mod_monotone
@@ -13,3 +14,11 @@ import MGDAN.DeepMGDAN
 #print axioms MGDAN.gated_weight_drift_after_T_steps
 #print axioms MGDAN.multilayer_end_to_end_gated_drift_bound
 #print axioms MGDAN.excitatory_readout_no_negative_veto
+#print axioms MGDAN.shared_basis_nullspace_blindness
+#print axioms MGDAN.shared_basis_freeze_starvation
+#print axioms MGDAN.finite_bank_plasticity_collapse
+#print axioms MGDAN.novelty_overflow_restores_plasticity
+#print axioms MGDAN.novelty_overflow_preserves_anchors
+#print axioms MGDAN.independent_branch_subspace_isolation
+#print axioms MGDAN.stability_triggered_spend_monotone
+#print axioms MGDAN.stability_triggered_spend_floor

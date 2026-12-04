@@ -192,9 +192,11 @@ class MGDANLayer(ContinualModelBase):
             z_b = F.linear(x, self.W_slow).view(N, self.B, self.d_b) + self.bias_b.unsqueeze(0)
             h_topk = self._act_fn(torch.gather(z_b, 1, idx_scatter))  # [N, k, d_b]
 
-        # Compute somatic/hidden projection ONLY on the top_k winning branches (B/k speedup!)
-        w_topk = self.W_soma[topk_idx]  # [N, k, C, d_b]
-        y_topk = torch.einsum("nkd,nkcd->nkc", h_topk, w_topk)  # [N, k, C]
+        # Zero-copy cuBLAS batched GEMM + gather somatic projection (ZERO 4D copy, ZERO atomic scatter-add)
+        h_scatter = torch.zeros(N, self.B, self.d_b, device=x.device, dtype=h_topk.dtype)
+        h_scatter.scatter_(1, idx_scatter, h_topk)
+        y_all = torch.bmm(h_scatter.transpose(0, 1), self.W_soma.transpose(1, 2)).transpose(0, 1)  # [N, B, C]
+        y_topk = torch.gather(y_all, 1, topk_idx.unsqueeze(-1).expand(N, self.top_k, self.d_out))  # [N, k, C]
         if (not self.cfg.is_hidden_layer) and self.cfg.use_branch_excitatory:
             y_mgdan = (F.softplus(y_topk, beta=3.0) * topk_weights.unsqueeze(-1)).sum(dim=1)
         else:
@@ -263,7 +265,7 @@ class MGDANLayer(ContinualModelBase):
             self.W_soma.grad.mul_(gamma.view(self.B, 1, 1))
 
     @torch.no_grad()
-    def post_step_update(self) -> None:
+    def post_step_update(self, stability_scale: float = 1.0) -> None:
         """Slow-stride update: competitive keys + repulsion, embedded astro_ca a_b(t), and local metabolic lock."""
         if self.snp_shrink > 0.0 or self.snp_noise > 0.0:
             for p in self.parameters():
@@ -331,7 +333,7 @@ class MGDANLayer(ContinualModelBase):
         u_hat = (self.branch_utility / (2.0 * u_mean)).clamp(0.0, 1.0)
 
         if self.cfg.use_metabolic_gate:
-            spend = self.cfg.alpha_spend * (self.astro_ca * 2.5).clamp(max=1.0) * (0.5 + 0.5 * u_hat)
+            spend = self.cfg.alpha_spend * stability_scale * (self.astro_ca * 2.5).clamp(max=1.0) * (0.5 + 0.5 * u_hat)
             if self.cfg.use_confidence_mod and self._last_branch_conf is not None:
                 spend = spend * (0.25 + 0.75 * self._last_branch_conf)
             recover = self.cfg.alpha_rec * (1.0 - self.astro_ca) * (1.0 - u_hat)
@@ -405,11 +407,17 @@ class DeepMGDANNet(ContinualModelBase):
         alpha_res: float = 0.5,
         activation: str = "silu",
         use_metabolic_gate: bool = True,
+        d_plastic: int = 0,
+        use_sparse_gemm: bool = False,
+        stability_triggered: bool = False,
+        stability_beta0: float = 0.35,
     ) -> None:
         super().__init__()
         assert num_layers >= 2, "DeepMGDANNet requires num_layers >= 2"
         self.num_layers = num_layers
         self.alpha_res = alpha_res
+        self.stability_triggered = stability_triggered
+        self.stability_beta0 = stability_beta0
         self.layers = nn.ModuleList()
         self.norms = nn.ModuleList()
 
@@ -417,19 +425,24 @@ class DeepMGDANNet(ContinualModelBase):
             is_last = l == num_layers - 1
             in_dim = d_in if l == 0 else d_model
             out_dim = d_out if is_last else d_model
-            tau_l = tau_a_base * (tau_a_growth ** l)
-            spend_l = 0.06 / (tau_a_growth ** l)
+            if stability_triggered:
+                tau_l = tau_a_base
+                spend_l = 0.06
+            else:
+                tau_l = tau_a_base * (tau_a_growth ** l)
+                spend_l = 0.06 / (tau_a_growth ** l)
             cfg_l = MGDANConfig(
                 d_in=in_dim,
-                d_hidden=num_branches * d_branch,
+                d_hidden=num_branches * d_branch + d_plastic,
                 d_out=out_dim,
                 num_branches=num_branches,
-                d_plastic=0,
-                use_plastic_residual=False,
+                d_plastic=d_plastic,
+                use_plastic_residual=(d_plastic > 0),
                 top_k_branches=top_k_branches,
                 tau_a=tau_l,
                 alpha_spend=spend_l,
                 basis_rank=basis_rank,
+                use_sparse_gemm=use_sparse_gemm,
                 is_hidden_layer=not is_last,
                 use_branch_excitatory=is_last,
                 use_metabolic_gate=use_metabolic_gate,
@@ -452,8 +465,19 @@ class DeepMGDANNet(ContinualModelBase):
 
     @torch.no_grad()
     def post_step_update(self) -> None:
-        for layer in self.layers:
-            layer.post_step_update()
+        if not self.stability_triggered:
+            for layer in self.layers:
+                layer.post_step_update()
+            return
+        # Lean 4 Theorem D6: Stability-Triggered Bottom-Up Maturation
+        prev_budgets = [float(layer.metabolic_budget.mean().item()) for layer in self.layers]
+        for l, layer in enumerate(self.layers):
+            if l == 0:
+                scale = 1.0
+            else:
+                m_prev = max(0.0, min(1.0, 1.0 - prev_budgets[l - 1]))
+                scale = self.stability_beta0 + (1.0 - self.stability_beta0) * m_prev
+            layer.post_step_update(stability_scale=scale)
 
     def get_last_hidden(self) -> Optional[torch.Tensor]:
         return self.layers[-1].get_last_hidden()

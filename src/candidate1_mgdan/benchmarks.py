@@ -628,19 +628,27 @@ def build_deep_models(
     include_ewc: bool = True,
     include_ncm: bool = False,
     include_flat_tau: bool = True,
+    basis_rank: int = 0,
+    d_plastic: int = 64,
+    use_layernorm: bool = True,
 ) -> Dict[str, ContinualModelBase]:
     deep_mgdan = DeepMGDANNet(
         d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
-        num_branches=48, d_branch=16, basis_rank=64, top_k_branches=4,
-        tau_a_base=6.0, tau_a_growth=1.8, activation=activation,
+        num_branches=48, d_branch=16, basis_rank=basis_rank, top_k_branches=4,
+        tau_a_base=8.0, tau_a_growth=1.0, activation=activation,
+        d_plastic=d_plastic, use_sparse_gemm=False,
+        stability_triggered=True, stability_beta0=0.35,
     ).to(device)
     target_params = deep_mgdan.memory_audit()["total_trainable"]
-    h_deep = match_deep_mlp_hidden(target_params, d_in, d_out, num_layers=3)
+    h_deep = match_deep_mlp_hidden(target_params, d_in, d_out, num_layers=3, use_layernorm=use_layernorm)
 
     models: Dict[str, ContinualModelBase] = {
-        "DeepDense_MLP": DeepDenseMLPBaseline(d_in, h_deep, d_out, activation=activation).to(device),
+        "DeepDense_MLP": DeepDenseMLPBaseline(
+            d_in, h_deep, d_out, activation=activation, use_layernorm=use_layernorm
+        ).to(device),
         "DeepCBP_MLP": DeepCBPBaseline(
-            d_in, h_deep, d_out, replacement_rate=5e-3, maturity_threshold=50, activation=activation
+            d_in, h_deep, d_out, replacement_rate=5e-3, maturity_threshold=50,
+            activation=activation, use_layernorm=use_layernorm,
         ).to(device),
     }
     if include_ewc:
@@ -651,19 +659,21 @@ def build_deep_models(
         models["Cosine_NCM"] = CosineNCMBaseline(d_in, d_out).to(device)
     models["DeepFrozenSlot_MoE"] = DeepFrozenSlotMoEBaseline(
         d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
-        num_branches=48, d_branch=16, basis_rank=64, top_k_branches=4,
-        freeze_steps=40, activation=activation,
+        num_branches=48, d_branch=16, basis_rank=basis_rank, top_k_branches=4,
+        freeze_steps=40, activation=activation, d_plastic=d_plastic, use_sparse_gemm=False,
     ).to(device)
     models["DeepMGDAN_NoMeta"] = DeepMGDANNet(
         d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
-        num_branches=48, d_branch=16, basis_rank=64, top_k_branches=4,
-        tau_a_base=6.0, tau_a_growth=1.8, activation=activation, use_metabolic_gate=False,
+        num_branches=48, d_branch=16, basis_rank=basis_rank, top_k_branches=4,
+        tau_a_base=8.0, tau_a_growth=1.0, activation=activation,
+        use_metabolic_gate=False, d_plastic=d_plastic, use_sparse_gemm=False,
     ).to(device)
     if include_flat_tau:
         models["DeepMGDAN_FlatTau"] = DeepMGDANNet(
             d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
-            num_branches=48, d_branch=16, basis_rank=64, top_k_branches=4,
-            tau_a_base=10.0, tau_a_growth=1.0, activation=activation,
+            num_branches=48, d_branch=16, basis_rank=basis_rank, top_k_branches=4,
+            tau_a_base=8.0, tau_a_growth=1.0, activation=activation,
+            d_plastic=d_plastic, use_sparse_gemm=False, stability_triggered=False,
         ).to(device)
     models["DeepMGDAN"] = deep_mgdan
     return models
@@ -778,11 +788,23 @@ def run_benchmark(
                 "MGDAN": mgdan_p,
             }
         elif benchmark == "deep_asymmetric_revisiting":
-            models = build_deep_models(784, 128, 10, device, activation="silu", include_ewc=True, include_ncm=False, include_flat_tau=True)
+            models = build_deep_models(
+                784, 128, 10, device, activation="silu",
+                include_ewc=True, include_ncm=True, include_flat_tau=True,
+                basis_rank=0, d_plastic=64, use_layernorm=True,
+            )
         elif benchmark == "deep_split_fmnist":
-            models = build_deep_models(784, 128, 10, device, activation="silu", include_ewc=True, include_ncm=True, include_flat_tau=True)
+            models = build_deep_models(
+                784, 128, 10, device, activation="silu",
+                include_ewc=True, include_ncm=True, include_flat_tau=True,
+                basis_rank=0, d_plastic=64, use_layernorm=True,
+            )
         elif benchmark == "deep_plasticity_stress":
-            models = build_deep_models(784, 128, 10, device, activation="relu", include_ewc=False, include_ncm=False, include_flat_tau=False)
+            models = build_deep_models(
+                784, 128, 10, device, activation="relu",
+                include_ewc=False, include_ncm=False, include_flat_tau=False,
+                basis_rank=0, d_plastic=64, use_layernorm=False,
+            )
         else:
             models = build_flat_models(cfg, device)
 

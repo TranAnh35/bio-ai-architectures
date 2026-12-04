@@ -811,8 +811,10 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
             z_b = F.linear(x, self.W_slow).view(N, self.B, self.d_b) + self.bias_b.unsqueeze(0)
             h_topk = self._act_fn(torch.gather(z_b, 1, idx_scatter))
 
-        w_topk = self.W_soma[topk_idx]
-        y_topk = torch.einsum("nkd,nkcd->nkc", h_topk, w_topk)
+        h_scatter = torch.zeros(N, self.B, self.d_b, device=x.device, dtype=h_topk.dtype)
+        h_scatter.scatter_(1, idx_scatter, h_topk)
+        y_all = torch.bmm(h_scatter.transpose(0, 1), self.W_soma.transpose(1, 2)).transpose(0, 1)
+        y_topk = torch.gather(y_all, 1, topk_idx.unsqueeze(-1).expand(N, self.top_k, self.d_out))
         if self.is_hidden_layer:
             y_moe = (y_topk * topk_weights.unsqueeze(-1)).sum(dim=1)
         else:
@@ -919,16 +921,19 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
         return key_ops + dend_ops + readout_ops + plastic_ops
 
 
-def match_deep_mlp_hidden(target_params: int, d_in: int, d_out: int, num_layers: int = 3) -> int:
-    """Exact closed-form hidden width matching a 3-layer Residual+LayerNorm MLP to target_params."""
+def match_deep_mlp_hidden(
+    target_params: int, d_in: int, d_out: int, num_layers: int = 3, use_layernorm: bool = True
+) -> int:
+    """Exact closed-form hidden width matching a 3-layer Residual MLP to target_params."""
     assert num_layers == 3, "match_deep_mlp_hidden currently targets 3-layer residual MLPs"
-    b = float(d_in + d_out + 6)
+    ln_coeff = 6 if use_layernorm else 2
+    b = float(d_in + d_out + ln_coeff)
     disc = b * b + 4.0 * max(1.0, float(target_params - d_out))
     return max(32, int(round((-b + math.sqrt(disc)) / 2.0)))
 
 
 class DeepDenseMLPBaseline(ContinualModelBase):
-    """3-Layer Residual + LayerNorm MLP Baseline (parameter-matched to DeepMGDANNet)."""
+    """3-Layer Residual MLP Baseline (optional LayerNorm, parameter-matched to DeepMGDANNet)."""
 
     def __init__(
         self,
@@ -937,17 +942,19 @@ class DeepDenseMLPBaseline(ContinualModelBase):
         d_out: int,
         activation: str = "silu",
         alpha_res: float = 0.5,
+        use_layernorm: bool = True,
     ) -> None:
         super().__init__()
         self.d_in = d_in
         self.d_hidden = d_hidden
         self.d_out = d_out
         self.alpha_res = alpha_res
+        self.use_layernorm = use_layernorm
         self._act_fn = F.relu if activation == "relu" else F.silu
         self.fc0 = nn.Linear(d_in, d_hidden)
-        self.norm0 = nn.LayerNorm(d_hidden)
+        self.norm0 = nn.LayerNorm(d_hidden) if use_layernorm else nn.Identity()
         self.fc1 = nn.Linear(d_hidden, d_hidden)
-        self.norm1 = nn.LayerNorm(d_hidden)
+        self.norm1 = nn.LayerNorm(d_hidden) if use_layernorm else nn.Identity()
         self.fc2 = nn.Linear(d_hidden, d_out)
         self._last_h: Optional[torch.Tensor] = None
 
@@ -980,8 +987,9 @@ class DeepCBPBaseline(DeepDenseMLPBaseline):
         maturity_threshold: int = 50,
         activation: str = "silu",
         alpha_res: float = 0.5,
+        use_layernorm: bool = True,
     ) -> None:
-        super().__init__(d_in, d_hidden, d_out, activation=activation, alpha_res=alpha_res)
+        super().__init__(d_in, d_hidden, d_out, activation=activation, alpha_res=alpha_res, use_layernorm=use_layernorm)
         self.replacement_rate = replacement_rate
         self.maturity_threshold = maturity_threshold
         self.register_buffer("ages0", torch.zeros(d_hidden))
@@ -1051,8 +1059,9 @@ class DeepOnlineEWCBaseline(DeepDenseMLPBaseline):
         gamma: float = 0.9,
         activation: str = "silu",
         alpha_res: float = 0.5,
+        use_layernorm: bool = True,
     ) -> None:
-        super().__init__(d_in, d_hidden, d_out, activation=activation, alpha_res=alpha_res)
+        super().__init__(d_in, d_hidden, d_out, activation=activation, alpha_res=alpha_res, use_layernorm=use_layernorm)
         self.ewc_lambda = ewc_lambda
         self.gamma = gamma
         self._has_fisher = False
@@ -1113,6 +1122,8 @@ class DeepFrozenSlotMoEBaseline(ContinualModelBase):
         freeze_steps: int = 40,
         alpha_res: float = 0.5,
         activation: str = "silu",
+        d_plastic: int = 0,
+        use_sparse_gemm: bool = False,
     ) -> None:
         super().__init__()
         from .config import MGDANConfig
@@ -1129,13 +1140,14 @@ class DeepFrozenSlotMoEBaseline(ContinualModelBase):
             out_dim = d_out if is_last else d_model
             cfg_l = MGDANConfig(
                 d_in=in_dim,
-                d_hidden=num_branches * d_branch,
+                d_hidden=num_branches * d_branch + d_plastic,
                 d_out=out_dim,
                 num_branches=num_branches,
-                d_plastic=0,
-                use_plastic_residual=False,
+                d_plastic=d_plastic,
+                use_plastic_residual=(d_plastic > 0),
                 top_k_branches=top_k_branches,
                 basis_rank=basis_rank,
+                use_sparse_gemm=use_sparse_gemm,
                 is_hidden_layer=not is_last,
                 activation=activation,
             )

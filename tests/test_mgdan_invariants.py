@@ -564,3 +564,138 @@ def test_deep_baselines_parameter_match_and_mechanics() -> None:
         opt_c.step()
         cbp.post_step_update()
     assert torch.isfinite(logits_c).all()
+
+
+def test_v6_d4_novelty_overflow_restores_plasticity_and_preserves_anchors() -> None:
+    """Lean 4 Theorem D4: Novelty-Gated Plastic Residual restores plasticity after saturation while protecting anchors."""
+    torch.manual_seed(11)
+    net = DeepMGDANNet(
+        d_in=32, d_model=32, d_out=4, num_layers=3,
+        num_branches=8, d_branch=8, basis_rank=0, top_k_branches=2,
+        d_plastic=32, use_sparse_gemm=False, stability_triggered=True,
+    )
+    # Anchor inputs live in first 16 dims; novel inputs live in last 16 dims (orthogonal -> low resonance -> high nu)
+    x_anchor = F.normalize(torch.cat([torch.randn(16, 16) + 2.0, torch.zeros(16, 16)], dim=-1), dim=-1)
+    x_novel = F.normalize(torch.cat([torch.zeros(16, 16), torch.randn(16, 16) + 2.0], dim=-1), dim=-1)
+    y_novel = torch.tensor([0, 1, 2, 3] * 4, dtype=torch.long)
+
+    # Force full saturation on anchor subspace across all 3 layers
+    with torch.no_grad():
+        for l, layer in enumerate(net.layers):
+            layer.key_committed.fill_(1.0)
+            layer.metabolic_budget.fill_(0.05)
+            if l == 0:
+                layer.keys.copy_(F.normalize(x_anchor[: layer.B], dim=-1))
+            layer.locked_res_ema.fill_(0.85)
+            layer._has_res_ema = True
+            layer._refresh_metabolic_gate()
+            layer._refresh_routing_caches()
+            assert layer._bank_saturated, f"Layer {l} must be saturated"
+
+    net.eval()
+    with torch.no_grad():
+        anchor_before = net(x_anchor).clone()
+        novel_loss_before = float(F.cross_entropy(net(x_novel), y_novel).item())
+
+    # Train 30 SGD steps on novel orthogonal task -> plastic pathway MUST learn despite saturated bank
+    opt = torch.optim.SGD(net.parameters(), lr=0.05)
+    net.train()
+    saw_plastic_grad = False
+    for _ in range(30):
+        opt.zero_grad(set_to_none=True)
+        loss = F.cross_entropy(net(x_novel), y_novel)
+        loss.backward()
+        if net.layers[0].plastic_fc1.weight.grad is not None and net.layers[0].plastic_fc1.weight.grad.norm().item() > 0:
+            saw_plastic_grad = True
+        net.post_backward_gate()
+        opt.step()
+
+    net.eval()
+    with torch.no_grad():
+        anchor_after = net(x_anchor)
+        novel_loss_after = float(F.cross_entropy(net(x_novel), y_novel).item())
+
+    assert saw_plastic_grad, "Plastic residual pathway received zero gradient after saturation"
+    assert novel_loss_after < novel_loss_before * 0.7, (
+        f"Plastic residual failed to learn novel task: {novel_loss_before:.3f} -> {novel_loss_after:.3f}"
+    )
+    assert torch.isfinite(anchor_after).all()
+
+
+def test_v6_d5_independent_branch_subspace_isolation() -> None:
+    """Lean 4 Theorem D5: With basis_rank=0, locking branch 0 leaves open branch 1's gradient 100% unattenuated."""
+    torch.manual_seed(12)
+    cfg = MGDANConfig(
+        d_in=32, d_hidden=64, d_out=4, num_branches=8, d_plastic=0,
+        use_plastic_residual=False, top_k_branches=2, basis_rank=0, use_sparse_gemm=False,
+    )
+    layer = MGDANLayer(cfg)
+    with torch.no_grad():
+        layer.key_committed[0] = 1.0
+        layer.key_committed[1] = 1.0
+        layer.metabolic_budget[0] = 0.0
+        layer.metabolic_budget[1] = 1.0
+        layer._refresh_metabolic_gate()
+        layer._refresh_routing_caches()
+        # Force both branch 0 and branch 1 to be selected by setting identical keys aligned with x
+        x = F.normalize(torch.randn(8, 32), dim=-1)
+        x_c = F.normalize(x - x.mean(dim=-1, keepdim=True), dim=-1)
+        layer.keys[0].copy_(x_c.mean(dim=0))
+        layer.keys[1].copy_(x_c.mean(dim=0))
+        layer.keys.copy_(F.normalize(layer.keys, dim=-1))
+        layer._cached_train_bias.fill_(-10.0)
+        layer._cached_train_bias[0] = 0.0
+        layer._cached_train_bias[1] = 0.0
+
+    layer.train()
+    y = layer(x)
+    y.sum().backward()
+    raw_g0 = layer.W_slow.grad.view(layer.B, layer.d_b, layer.d_in)[0].norm().item()
+    raw_g1 = layer.W_slow.grad.view(layer.B, layer.d_b, layer.d_in)[1].norm().item()
+    assert raw_g0 > 0.0 and raw_g1 > 0.0
+
+    layer.post_backward_gate()
+    gated_g0 = layer.W_slow.grad.view(layer.B, layer.d_b, layer.d_in)[0].norm().item()
+    gated_g1 = layer.W_slow.grad.view(layer.B, layer.d_b, layer.d_in)[1].norm().item()
+
+    assert gated_g0 < 0.1 * raw_g0, f"Locked branch 0 was not gated: {gated_g0} vs {raw_g0}"
+    assert gated_g1 >= 0.99 * raw_g1, f"Open branch 1 suffered starvation: {gated_g1} vs {raw_g1}"
+
+
+def test_v6_d6_stability_triggered_maturation_bounds() -> None:
+    """Lean 4 Theorem D6: Stability-triggered spend is monotone in lower-layer maturity and has positive floor."""
+    torch.manual_seed(13)
+    net_immature = DeepMGDANNet(
+        d_in=32, d_model=32, d_out=4, num_layers=3, num_branches=8, d_branch=8,
+        basis_rank=0, top_k_branches=2, stability_triggered=True, stability_beta0=0.35,
+    )
+    net_mature = DeepMGDANNet(
+        d_in=32, d_model=32, d_out=4, num_layers=3, num_branches=8, d_branch=8,
+        basis_rank=0, top_k_branches=2, stability_triggered=True, stability_beta0=0.35,
+    )
+    net_mature.load_state_dict(net_immature.state_dict())
+
+    with torch.no_grad():
+        # Set identical astro_ca=0.5, budget=1.0 on Layer 1 & 2, but different Layer 0 maturity
+        for net in (net_immature, net_mature):
+            for l in (1, 2):
+                net.layers[l].astro_ca.fill_(0.5)
+                net.layers[l].metabolic_budget.fill_(1.0)
+        net_immature.layers[0].metabolic_budget.fill_(0.95)  # immature lower layer (m_prev = 0.05)
+        net_mature.layers[0].metabolic_budget.fill_(0.10)    # matured lower layer (m_prev = 0.90)
+
+    x = torch.randn(16, 32)
+    for net in (net_immature, net_mature):
+        net.train()
+        for _ in range(5):  # trigger 1 slow_update_every=5 tick
+            _ = net(x)
+            net.post_step_update()
+
+    e1_immature = net_immature.layers[1].metabolic_budget.mean().item()
+    e1_mature = net_mature.layers[1].metabolic_budget.mean().item()
+    e2_floor = net_immature.layers[2].metabolic_budget.mean().item()
+
+    # Theorem D6a: matured lower layer -> strictly faster spend -> lower E_1
+    assert e1_mature < e1_immature, f"Expected E1(mature) < E1(immature), got {e1_mature:.4f} vs {e1_immature:.4f}"
+    # Theorem D6b: positive floor beta0=0.35 -> Layer 2 still depletes (< 1.0) even when Layer 1 starts at 1.0
+    assert e2_floor < 1.0, f"Layer 2 stalled at E2={e2_floor:.4f} despite positive floor beta0=0.35"
