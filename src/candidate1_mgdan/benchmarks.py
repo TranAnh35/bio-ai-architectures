@@ -238,7 +238,7 @@ def run_benchmark(
     ds_name = "mnist" if benchmark == "permuted_mnist" else "fmnist"
     X_tr, y_tr, X_te, y_te = load_flat_dataset(ds_name, data_dir, device)
 
-    cfg = MGDANConfig(d_in=784, d_hidden=1024, d_out=10, num_branches=32, top_k_branches=4)
+    cfg = MGDANConfig(d_in=784, d_hidden=1024, d_out=10, num_branches=28, d_plastic=128, top_k_branches=4)
     all_runs: Dict[str, List[Dict[str, float]]] = {}
 
     for seed in range(num_seeds):
