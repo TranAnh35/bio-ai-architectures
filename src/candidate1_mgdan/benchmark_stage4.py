@@ -185,10 +185,9 @@ def eval_split_fmnist(
         for _ in range(steps_per_task):
             idx = torch.randint(0, n, (batch_size,), device=device)
             optimizer.zero_grad(set_to_none=True)
-            # Boundary-free, Task-ID-free 10-way BCE-with-logits (prevents softmax bias collapse without Task-ID)
+            # Standard 10-way Cross-Entropy (100% Task-ID-free & boundary-free for all models)
             logits = model(Xt[idx])
-            targets_1hot = F.one_hot(yt[idx], num_classes=10).float()
-            loss = F.binary_cross_entropy_with_logits(logits, targets_1hot)
+            loss = F.cross_entropy(logits, yt[idx])
             loss.backward()
             model.post_backward_gate()
             optimizer.step()
