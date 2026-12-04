@@ -1,13 +1,10 @@
-"""Stage 4 Survival Benchmarks & 4-Axis Pareto Profiling on Real Image Streams.
+"""Unified Benchmark Runner for Candidate 1 (MGDAN).
 
-Two complementary Survival Benchmarks (strictly Task-ID-free, Boundary-free, Replay-free):
-1. `permuted_mnist`: Long-Horizon Permuted MNIST (100 tasks, Dohare et al. Nature 2024 regime,
-   d_in=784, H=1024) measuring Long-Horizon Plasticity + Anchor Retention simultaneously.
-2. `split_fmnist`: Replay-Free Split Fashion-MNIST (5 tasks x 2 classes = 10 classes,
-   strict 10-way Class-IL argmax, zero Task-ID, zero replay, d_in=784, H=1024).
+Supports:
+- `split_fmnist`: Strict Replay-Free Split Fashion-MNIST (5 tasks x 2 classes, 10-way Class-IL, zero Task-ID)
+- `permuted_mnist`: Long-Horizon Permuted MNIST (100-200 tasks, Plasticity + Anchor Retention, zero Task-ID)
 
-Compares MGDAN-Lean (NoCache, -VRAM/-FLOPs) and MGDAN-ShieldedCache against parameter- &
-FLOP-matched Anti-Metaphor baselines: Dense_MLP, SwiGLU_SnP, CBP_MLP, AblA_NoMeta_SnP, AblC_ScalarGate.
+Reports full 4-axis Pareto + NeuroBench Effective SynOps + Dormant % + Effective Rank + 95% CI & Welch p-value.
 """
 
 from __future__ import annotations
@@ -27,19 +24,23 @@ from .baselines import (
     CBPBaseline,
     ContinualModelBase,
     DenseMLPBaseline,
-    MGDANNet,
     SwiGLUSnPBaseline,
     match_mlp_hidden,
 )
 from .config import MGDANConfig
 from .diagnostics import (
+    compute_ci95,
     compute_dormant_ratio,
     compute_effective_rank,
     compute_total_memory_kb,
+    welch_t_test_pvalue,
 )
+from .mgdan_layer import MGDANLayer
 
 
-def load_flat_dataset(name: str, data_dir: str, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def load_flat_dataset(
+    name: str, data_dir: str, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Load MNIST or FashionMNIST directly onto GPU as flat float32 tensors [N, 784]."""
     cls = datasets.MNIST if name == "mnist" else datasets.FashionMNIST
     train_ds = cls(root=data_dir, train=True, download=True)
@@ -55,27 +56,20 @@ def load_flat_dataset(name: str, data_dir: str, device: torch.device) -> Tuple[t
     return X_tr, y_tr, X_te, y_te
 
 
-def build_stage4_models(cfg_lean: MGDANConfig, device: torch.device) -> Dict[str, ContinualModelBase]:
-    """Build MGDAN-Lean, MGDAN-ShieldedCache, and parameter-matched Anti-Metaphor baselines."""
-    mgdan_lean = MGDANNet(cfg_lean).to(device)
-    target_params = mgdan_lean.memory_audit()["total_trainable"]
+def build_models(cfg: MGDANConfig, device: torch.device) -> Dict[str, ContinualModelBase]:
+    mgdan = MGDANLayer(cfg).to(device)
+    target_params = mgdan.memory_audit()["total_trainable"]
 
-    # Match dense baselines to MGDAN-Lean trainable params (exact fair Pareto comparison!)
-    h_dense = match_mlp_hidden(target_params, cfg_lean.d_in, cfg_lean.d_out, is_swiglu=False)
-    h_swiglu = match_mlp_hidden(target_params, cfg_lean.d_in, cfg_lean.d_out, is_swiglu=True)
-
-    cfg_shielded = MGDANConfig(**{**asdict(cfg_lean), "use_fast_cache": True, "shield_fast_cache": True})
-    cfg_no_meta = MGDANConfig(**{**asdict(cfg_lean), "use_metabolic_gate": False, "use_rejuvenation": False})
-    cfg_scalar = MGDANConfig(**{**asdict(cfg_lean), "use_astrocyte_sheet": False})
+    h_dense = match_mlp_hidden(target_params, cfg.d_in, cfg.d_out, is_swiglu=False)
+    h_swiglu = match_mlp_hidden(target_params, cfg.d_in, cfg.d_out, is_swiglu=True)
+    cfg_no_meta = MGDANConfig(**{**asdict(cfg), "use_metabolic_gate": False, "use_rejuvenation": False})
 
     return {
-        "Dense_MLP": DenseMLPBaseline(cfg_lean.d_in, h_dense, cfg_lean.d_out).to(device),
-        "SwiGLU_SnP": SwiGLUSnPBaseline(cfg_lean.d_in, h_swiglu, cfg_lean.d_out, shrink=1e-3, noise_std=1e-3).to(device),
-        "CBP_MLP": CBPBaseline(cfg_lean.d_in, h_dense, cfg_lean.d_out, replacement_rate=5e-3, maturity_threshold=50).to(device),
-        "AblA_NoMeta_SnP": MGDANNet(cfg_no_meta, snp_shrink=1e-3, snp_noise=1e-3).to(device),
-        "AblC_ScalarGate": MGDANNet(cfg_scalar).to(device),
-        "MGDAN_Lean": mgdan_lean,
-        "MGDAN_Shielded": MGDANNet(cfg_shielded).to(device),
+        "Dense_MLP": DenseMLPBaseline(cfg.d_in, h_dense, cfg.d_out).to(device),
+        "SwiGLU_SnP": SwiGLUSnPBaseline(cfg.d_in, h_swiglu, cfg.d_out, shrink=1e-3, noise_std=1e-3).to(device),
+        "CBP_MLP": CBPBaseline(cfg.d_in, h_dense, cfg.d_out, replacement_rate=5e-3, maturity_threshold=50).to(device),
+        "AblA_NoMeta": MGDANLayer(cfg_no_meta, snp_shrink=1e-3, snp_noise=1e-3).to(device),
+        "MGDAN": mgdan,
     }
 
 
@@ -114,7 +108,6 @@ def eval_permuted_mnist(
             model.post_step_update()
             total_steps += 1
 
-        # Evaluate post-task plasticity on 2000 test samples
         model.eval()
         with torch.no_grad():
             preds = model(X_te[:2000][:, perm]).argmax(dim=-1)
@@ -124,7 +117,6 @@ def eval_permuted_mnist(
         torch.cuda.synchronize()
     ms_per_step = ((time.perf_counter() - t0) * 1000.0) / max(1, total_steps)
 
-    # Evaluate Anchor Retention on first 3 permuted tasks (zero replay, zero Task-ID)
     model.eval()
     anchor_accs: List[float] = []
     eval_hiddens: List[torch.Tensor] = []
@@ -137,11 +129,12 @@ def eval_permuted_mnist(
                 eval_hiddens.append(h[:512])
 
     h_cat = torch.cat(eval_hiddens, dim=0) if eval_hiddens else None
-    early_p = sum(task_accs[:5]) / 5.0
-    late_p = sum(task_accs[-10:]) / 10.0
+    early_p = sum(task_accs[:5]) / min(5, len(task_accs))
+    late_p = sum(task_accs[-10:]) / min(10, len(task_accs))
     ret = sum(anchor_accs) / len(anchor_accs)
     dual = (2.0 * late_p * ret) / max(1e-8, late_p + ret)
     mem = compute_total_memory_kb(model, optimizer)
+    act_spars = float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0
 
     return {
         "early_plasticity": early_p,
@@ -151,7 +144,8 @@ def eval_permuted_mnist(
         "ms_per_step": ms_per_step,
         "total_mem_kb": mem["total_kb"],
         "flops_per_sample": float(model.flops_per_sample()),
-        "act_sparsity": float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0,
+        "eff_synops": float(model.effective_synops_per_sample(act_spars)),
+        "act_sparsity": act_spars,
         "dormant_ratio": compute_dormant_ratio(h_cat),
         "effective_rank": compute_effective_rank(h_cat),
     }
@@ -185,7 +179,6 @@ def eval_split_fmnist(
         for _ in range(steps_per_task):
             idx = torch.randint(0, n, (batch_size,), device=device)
             optimizer.zero_grad(set_to_none=True)
-            # Standard 10-way Cross-Entropy (100% Task-ID-free & boundary-free for all models)
             logits = model(Xt[idx])
             loss = F.cross_entropy(logits, yt[idx])
             loss.backward()
@@ -198,7 +191,6 @@ def eval_split_fmnist(
         torch.cuda.synchronize()
     ms_per_step = ((time.perf_counter() - t0) * 1000.0) / max(1, total_steps)
 
-    # Strict 10-way Class-IL evaluation across all 5 tasks (ZERO Task-ID!)
     model.eval()
     per_task_acc: List[float] = []
     eval_hiddens: List[torch.Tensor] = []
@@ -216,6 +208,7 @@ def eval_split_fmnist(
     old_ret = sum(per_task_acc[:-1]) / (len(per_task_acc) - 1)
     last_acc = per_task_acc[-1]
     mem = compute_total_memory_kb(model, optimizer)
+    act_spars = float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0
 
     return {
         "class_il_avg": avg_class_il,
@@ -224,33 +217,30 @@ def eval_split_fmnist(
         "ms_per_step": ms_per_step,
         "total_mem_kb": mem["total_kb"],
         "flops_per_sample": float(model.flops_per_sample()),
-        "act_sparsity": float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0,
+        "eff_synops": float(model.effective_synops_per_sample(act_spars)),
+        "act_sparsity": act_spars,
         "dormant_ratio": compute_dormant_ratio(h_cat),
         "effective_rank": compute_effective_rank(h_cat),
     }
 
 
-def run_stage4(benchmark: str, num_seeds: int, num_tasks: int, steps_per_task: int, data_dir: str) -> None:
+def run_benchmark(
+    benchmark: str,
+    num_seeds: int,
+    num_tasks: int,
+    steps_per_task: int,
+    data_dir: str,
+    save_prefix: str = "canonical",
+) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[Stage 4 Survival Benchmark: {benchmark}] Device: {device} | Width H=1024 | Seeds: {num_seeds}")
+    print(f"[MGDAN Canonical Benchmark: {benchmark}] Device: {device} | H=1024 | Seeds: {num_seeds}")
 
     ds_name = "mnist" if benchmark == "permuted_mnist" else "fmnist"
     X_tr, y_tr, X_te, y_te = load_flat_dataset(ds_name, data_dir, device)
 
-    cfg_lean = MGDANConfig(
-        d_in=784,
-        d_hidden=1024,
-        d_out=10,
-        num_branches=32,
-        top_k_branches=4,
-        receptive_ratio=1.0,
-        cache_rank=4,
-        num_astrocytes=8,
-        slow_update_every=5,
-        use_fast_cache=False,
-    )
-
+    cfg = MGDANConfig(d_in=784, d_hidden=1024, d_out=10, num_branches=32, top_k_branches=4)
     all_runs: Dict[str, List[Dict[str, float]]] = {}
+
     for seed in range(num_seeds):
         torch.manual_seed(seed)
         if device.type == "cuda":
@@ -261,7 +251,7 @@ def run_stage4(benchmark: str, num_seeds: int, num_tasks: int, steps_per_task: i
             g = torch.Generator(device="cpu").manual_seed(seed + 5000)
             perms = [torch.randperm(784, generator=g).to(device) for _ in range(num_tasks)]
 
-        models = build_stage4_models(cfg_lean, device)
+        models = build_models(cfg, device)
         for name, model in models.items():
             torch.manual_seed(seed + 100)
             if benchmark == "permuted_mnist":
@@ -271,45 +261,52 @@ def run_stage4(benchmark: str, num_seeds: int, num_tasks: int, steps_per_task: i
             all_runs.setdefault(name, []).append(res)
 
     summary: Dict[str, Dict[str, float]] = {}
+    primary_key = "dual_harmonic" if benchmark == "permuted_mnist" else "class_il_avg"
+    mgdan_primary = [r[primary_key] for r in all_runs["MGDAN"]]
+
     for name, runs in all_runs.items():
         agg: Dict[str, float] = {}
         for k in runs[0].keys():
-            vals = torch.tensor([r[k] for r in runs], dtype=torch.float64)
-            agg[f"{k}_mean"] = float(vals.mean().item())
-            agg[f"{k}_std"] = float(vals.std(unbiased=True).item()) if len(runs) > 1 else 0.0
+            mean, std, ci95 = compute_ci95([r[k] for r in runs])
+            agg[f"{k}_mean"] = mean
+            agg[f"{k}_std"] = std
+            agg[f"{k}_ci95"] = ci95
+        agg["p_vs_mgdan"] = 1.0 if name == "MGDAN" else welch_t_test_pvalue(mgdan_primary, [r[primary_key] for r in runs])
         summary[name] = agg
 
     if benchmark == "permuted_mnist":
-        print("\n| Model | Early P. | Late P. (T=90..99) | Anchor Ret. | Dual Harmonic | ms/step | Mem (MB) | MFLOPs | Act.Spars | Dormant | Eff.Rank |")
-        print("| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |")
+        print("\n| Model | Early P. | Late P. | Anchor Ret. | Dual Harmonic | p vs MGDAN | ms/step | Mem (MB) | Eff.SynOps(K) | Act.Spars | Dormant | Eff.Rank |")
+        print("| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |")
         for name, a in summary.items():
             print(
-                f"| {name:<15} | {a['early_plasticity_mean']*100:5.1f}% "
+                f"| {name:<13} | {a['early_plasticity_mean']*100:5.1f}% "
                 f"| {a['late_plasticity_mean']*100:5.1f}±{a['late_plasticity_std']*100:3.1f}% "
                 f"| {a['anchor_retention_mean']*100:5.1f}±{a['anchor_retention_std']*100:3.1f}% "
                 f"| **{a['dual_harmonic_mean']*100:5.1f}±{a['dual_harmonic_std']*100:3.1f}%** "
+                f"| {a['p_vs_mgdan']:8.2e} "
                 f"| {a['ms_per_step_mean']:6.3f} | {a['total_mem_kb_mean']/1024.0:6.2f} "
-                f"| {a['flops_per_sample_mean']/1e6:6.3f} | {a['act_sparsity_mean']*100:5.1f}% "
+                f"| {a['eff_synops_mean']/1e3:8.1f} | {a['act_sparsity_mean']*100:5.1f}% "
                 f"| {a['dormant_ratio_mean']*100:5.1f}% | {a['effective_rank_mean']:6.1f} |"
             )
     else:
-        print("\n| Model | Class-IL Avg (10-way) | Old Tasks Ret (T0-3) | Last Task (T4) | ms/step | Mem (MB) | MFLOPs | Act.Spars | Dormant | Eff.Rank |")
-        print("| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |")
+        print("\n| Model | Class-IL Avg (10-way) | Old Tasks Ret (T0-3) | Last Task (T4) | p vs MGDAN | ms/step | Mem (MB) | Eff.SynOps(K) | Act.Spars | Dormant | Eff.Rank |")
+        print("| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |")
         for name, a in summary.items():
             print(
-                f"| {name:<15} | **{a['class_il_avg_mean']*100:5.1f}±{a['class_il_avg_std']*100:3.1f}%** "
+                f"| {name:<13} | **{a['class_il_avg_mean']*100:5.1f}±{a['class_il_avg_std']*100:3.1f}%** "
                 f"| {a['old_tasks_ret_mean']*100:5.1f}±{a['old_tasks_ret_std']*100:3.1f}% "
                 f"| {a['last_task_acc_mean']*100:5.1f}% "
+                f"| {a['p_vs_mgdan']:8.2e} "
                 f"| {a['ms_per_step_mean']:6.3f} | {a['total_mem_kb_mean']/1024.0:6.2f} "
-                f"| {a['flops_per_sample_mean']/1e6:6.3f} | {a['act_sparsity_mean']*100:5.1f}% "
+                f"| {a['eff_synops_mean']/1e3:8.1f} | {a['act_sparsity_mean']*100:5.1f}% "
                 f"| {a['dormant_ratio_mean']*100:5.1f}% | {a['effective_rank_mean']:6.1f} |"
             )
 
-    out_path = os.path.join("research", "candidate1_dendritic_astrocyte", f"stage4_{benchmark}.json")
+    out_path = os.path.join("research", "candidate1_dendritic_astrocyte", f"{save_prefix}_{benchmark}.json")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
-    print(f"\nSaved raw Stage 4 results to {out_path}")
+    print(f"\nSaved results to {out_path}")
 
 
 if __name__ == "__main__":
@@ -319,5 +316,6 @@ if __name__ == "__main__":
     parser.add_argument("--tasks", type=int, default=100)
     parser.add_argument("--steps", type=int, default=40)
     parser.add_argument("--data_dir", type=str, default="data")
+    parser.add_argument("--save_prefix", type=str, default="canonical")
     args = parser.parse_args()
-    run_stage4(args.benchmark, args.seeds, args.tasks, args.steps, args.data_dir)
+    run_benchmark(args.benchmark, args.seeds, args.tasks, args.steps, args.data_dir, args.save_prefix)

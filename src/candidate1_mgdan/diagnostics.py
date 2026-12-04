@@ -1,15 +1,17 @@
-"""Diagnostic metrics & 4-axis Pareto profiling for Bio-AI experiments.
+"""Diagnostic metrics, 4-axis Pareto profiling & statistical testing for Bio-AI experiments.
 
 Mandatory Bio-AI diagnostics:
 - Dormant unit ratio
 - Effective rank (spectral entropy of activation matrix, Roy & Vetterli 2007)
-- Total memory footprint (weights + auxiliary buffers + optimizer states)
-- Wall-clock step time (CUDA synchronized when GPU is active)
+- Total memory footprint (weights + auxiliary buffers + grads + optimizer states)
+- NeuroBench Effective SynOps (sparsity-aware synaptic operations)
+- Multi-seed statistical testing (Mean, Std, 95% CI, Welch's t-test p-value)
 """
 
 from __future__ import annotations
 
-from typing import Dict
+import math
+from typing import Dict, List, Tuple
 
 import torch
 import torch.nn as nn
@@ -58,3 +60,41 @@ def compute_total_memory_kb(model: nn.Module, optimizer: torch.optim.Optimizer) 
         "opt_and_grad_kb": (grad_bytes + opt_bytes) / 1024.0,
         "total_kb": total_bytes / 1024.0,
     }
+
+
+def compute_ci95(vals: List[float]) -> Tuple[float, float, float]:
+    """Return (mean, std, half_width_95ci) using exact Student-t critical value for small n."""
+    n = len(vals)
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    t_vals = torch.tensor(vals, dtype=torch.float64)
+    mean = float(t_vals.mean().item())
+    if n == 1:
+        return mean, 0.0, 0.0
+    std = float(t_vals.std(unbiased=True).item())
+    # Two-sided 95% t critical values for df = 1..10, fallback 1.96
+    t_crit_table = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262}
+    t_crit = t_crit_table.get(n - 1, 1.96)
+    ci95 = t_crit * std / math.sqrt(n)
+    return mean, std, ci95
+
+
+def welch_t_test_pvalue(a: List[float], b: List[float]) -> float:
+    """Two-sided Welch's t-test p-value (uses scipy.stats if available, else normal approximation)."""
+    if len(a) < 2 or len(b) < 2:
+        return 1.0
+    try:
+        from scipy import stats  # type: ignore
+
+        _, pval = stats.ttest_ind(a, b, equal_var=False)
+        return float(pval) if not math.isnan(float(pval)) else 1.0
+    except Exception:
+        ta = torch.tensor(a, dtype=torch.float64)
+        tb = torch.tensor(b, dtype=torch.float64)
+        va = float(ta.var(unbiased=True).item())
+        vb = float(tb.var(unbiased=True).item())
+        se = math.sqrt(va / len(a) + vb / len(b))
+        if se < 1e-12:
+            return 0.0 if abs(float(ta.mean() - tb.mean())) > 1e-12 else 1.0
+        t_stat = abs(float(ta.mean() - tb.mean())) / se
+        return float(math.erfc(t_stat / math.sqrt(2.0)))

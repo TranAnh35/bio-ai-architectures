@@ -1,10 +1,9 @@
-"""Parameter- and FLOP-matched models & Anti-Metaphor baselines for Stage 3 verification.
+"""Parameter- and FLOP-matched baselines & Anti-Metaphor controls for Candidate 1 (MGDAN).
 
 Models included:
-1. MGDANNet: Full Candidate 1 (or clean ablations: NoMetabolic, NoCache, ScalarGate).
-2. DenseMLPBaseline: Standard SiLU MLP + AdamW (parameter-matched).
-3. SwiGLUSnPBaseline: 2-layer SwiGLU MLP + Shrink-and-Perturb (Anti-Metaphor for dendrites + metabolic decay).
-4. CBPBaseline: Standard MLP + Continual Backpropagation (Dohare et al., Nature 2024).
+1. DenseMLPBaseline: Standard SiLU MLP + AdamW (parameter-matched).
+2. SwiGLUSnPBaseline: 2-layer SwiGLU MLP + Shrink-and-Perturb (Anti-Metaphor for dendrites + metabolic decay).
+3. CBPBaseline: Standard MLP + Continual Backpropagation (Dohare et al., Nature 2024).
 """
 
 from __future__ import annotations
@@ -16,12 +15,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .config import MGDANConfig
-from .mgdan_layer import MGDANLayer
-
 
 class ContinualModelBase(nn.Module):
-    """Unified interface for all models & Anti-Metaphor baselines."""
+    """Unified interface for MGDAN and all Anti-Metaphor / SOTA CL baselines."""
 
     def post_backward_gate(self) -> None:
         pass
@@ -37,8 +33,6 @@ class ContinualModelBase(nn.Module):
         buffers = sum(b.numel() for b in self.buffers())
         return {
             "main_weights": trainable,
-            "cache_weights": 0,
-            "astro_weights": 0,
             "aux_buffers": buffers,
             "total_trainable": trainable,
             "total_footprint_elements": trainable + buffers,
@@ -47,42 +41,9 @@ class ContinualModelBase(nn.Module):
     def flops_per_sample(self) -> int:
         raise NotImplementedError
 
-
-class MGDANNet(ContinualModelBase):
-    """MGDAN network: Input -> MGDANLayer -> LayerNorm -> Readout (or optional SnP for Ablation A)."""
-
-    def __init__(self, cfg: MGDANConfig, snp_shrink: float = 0.0, snp_noise: float = 0.0) -> None:
-        super().__init__()
-        self.cfg = cfg
-        self.snp_shrink = snp_shrink
-        self.snp_noise = snp_noise
-        self.mgdan = MGDANLayer(cfg)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.mgdan(x)
-
-    def post_backward_gate(self) -> None:
-        self.mgdan.post_backward_gate()
-
-    @torch.no_grad()
-    def post_step_update(self) -> None:
-        self.mgdan.post_step_update()
-        # Optional Shrink-and-Perturb used ONLY in Ablation A (NoMetabolic + SnP)
-        if self.snp_shrink > 0.0 or self.snp_noise > 0.0:
-            for p in self.parameters():
-                if p.ndim >= 2:
-                    p.mul_(1.0 - self.snp_shrink)
-                    if self.snp_noise > 0.0:
-                        p.add_(torch.randn_like(p) * self.snp_noise)
-
-    def get_last_hidden(self) -> Optional[torch.Tensor]:
-        return self.mgdan._last_h_flat
-
-    def memory_audit(self) -> Dict[str, int]:
-        return self.mgdan.memory_audit()
-
-    def flops_per_sample(self) -> int:
-        return self.mgdan.flops_per_sample()
+    def effective_synops_per_sample(self, act_sparsity: float) -> float:
+        """NeuroBench Effective SynOps (MACs weighted by empirical activation density)."""
+        return 0.5 * float(self.flops_per_sample()) * (1.0 - 0.5 * act_sparsity)
 
 
 class DenseMLPBaseline(ContinualModelBase):
@@ -107,6 +68,9 @@ class DenseMLPBaseline(ContinualModelBase):
 
     def flops_per_sample(self) -> int:
         return 2 * (self.d_in * self.d_hidden + self.d_hidden * self.d_out)
+
+    def effective_synops_per_sample(self, act_sparsity: float) -> float:
+        return float(self.d_in * self.d_hidden) + float(self.d_hidden * self.d_out) * (1.0 - act_sparsity)
 
 
 class SwiGLUSnPBaseline(ContinualModelBase):
@@ -148,6 +112,9 @@ class SwiGLUSnPBaseline(ContinualModelBase):
 
     def flops_per_sample(self) -> int:
         return 2 * (2 * self.d_in * self.d_hidden + self.d_hidden * self.d_out)
+
+    def effective_synops_per_sample(self, act_sparsity: float) -> float:
+        return float(2 * self.d_in * self.d_hidden) + float(self.d_hidden * self.d_out) * (1.0 - act_sparsity)
 
 
 class CBPBaseline(ContinualModelBase):
@@ -192,7 +159,6 @@ class CBPBaseline(ContinualModelBase):
         batch_mean = self._last_h.mean(dim=0)
         self.mean_act.mul_(self.decay_rate).add_((1.0 - self.decay_rate) * batch_mean)
 
-        # Contribution utility: |h - mean_act| * ||w_out||_1 / ||w_in||_1
         out_mag = self.fc2.weight.abs().sum(dim=0)
         in_mag = self.fc1.weight.abs().sum(dim=1).clamp(min=1e-6)
         inst_util = (self._last_h - self.mean_act.unsqueeze(0)).abs().mean(dim=0) * (out_mag / in_mag)
@@ -227,13 +193,14 @@ class CBPBaseline(ContinualModelBase):
     def flops_per_sample(self) -> int:
         return 2 * (self.d_in * self.d_hidden + self.d_hidden * self.d_out)
 
+    def effective_synops_per_sample(self, act_sparsity: float) -> float:
+        return float(self.d_in * self.d_hidden) + float(self.d_hidden * self.d_out) * (1.0 - act_sparsity)
+
 
 def match_mlp_hidden(target_params: int, d_in: int, d_out: int, is_swiglu: bool = False) -> int:
     """Solve hidden width H so baseline trainable params match target_params within ~1%."""
     if is_swiglu:
-        # 2 * (d_in * H + H) + (H * d_out + d_out) = H * (2*d_in + d_out + 2) + d_out
         denom = 2 * d_in + d_out + 2
     else:
-        # (d_in * H + H) + (H * d_out + d_out) = H * (d_in + d_out + 1) + d_out
         denom = d_in + d_out + 1
     return max(16, int(round((target_params - d_out) / denom)))
