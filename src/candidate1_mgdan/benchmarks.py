@@ -34,6 +34,7 @@ from .baselines import (
     LwFBaseline,
     OnlineEWCBaseline,
     match_mlp_hidden,
+    train_v1_critical_period_stem,
 )
 from .config import MGDANConfig
 from .diagnostics import (
@@ -335,13 +336,16 @@ def run_benchmark(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[MGDAN Phase A2 Benchmark: {benchmark}] Device: {device} | Seeds: {num_seeds} | Tasks: {num_tasks}")
 
-    if benchmark == "split_cifar100":
+    if benchmark in ("split_cifar100", "split_cifar100_v1"):
         X_tr, y_tr, X_te, y_te = load_cifar100_dataset(data_dir, device)
     else:
         ds_name = "mnist" if benchmark == "permuted_mnist" else "fmnist"
         X_tr, y_tr, X_te, y_te = load_flat_dataset(ds_name, data_dir, device)
 
     cfg = MGDANConfig(d_in=784, d_hidden=1024, d_out=10, num_branches=28, d_plastic=128, top_k_branches=4)
+    cfg_v1 = MGDANConfig(
+        d_in=512, d_hidden=1024, d_out=100, num_branches=64, d_plastic=128, top_k_branches=2, alpha_spend=0.015
+    )
 
     # Atomic per-(seed, model) checkpoint for crash-safe resume
     out_dir = os.path.join("research", "candidate1_dendritic_astrocyte")
@@ -377,7 +381,24 @@ def run_benchmark(
             g = torch.Generator(device="cpu").manual_seed(seed + 5000)
             perms = [torch.randperm(784, generator=g).to(device) for _ in range(num_tasks)]
 
-        models = build_cifar100_models(device) if benchmark == "split_cifar100" else build_flat_models(cfg, device)
+        if benchmark == "split_cifar100_v1":
+            # Only train V1 critical-period stem if at least 1 model in this seed is not yet completed
+            models = build_flat_models(cfg_v1, device)
+            need_run = any(name not in completed[seed_key] for name in models.keys())
+            if need_run:
+                t_v1 = time.perf_counter()
+                v1_stem = train_v1_critical_period_stem(X_tr, device, out_dim=512, epochs=15)
+                with torch.no_grad():
+                    Z_tr = torch.cat([v1_stem(X_tr[i : i + 1024]) for i in range(0, X_tr.shape[0], 1024)], dim=0)
+                    Z_te = torch.cat([v1_stem(X_te[i : i + 1024]) for i in range(0, X_te.shape[0], 1024)], dim=0)
+                print(f"  [Seed {seed + 1}/{num_seeds}] Unsupervised V1 critical-period closed in {time.perf_counter() - t_v1:.1f}s", flush=True)
+            else:
+                Z_tr, Z_te = X_tr, X_te
+        elif benchmark == "split_cifar100":
+            models = build_cifar100_models(device)
+        else:
+            models = build_flat_models(cfg, device)
+
         for name, model in models.items():
             if name in completed[seed_key]:
                 res = completed[seed_key][name]
@@ -391,6 +412,11 @@ def run_benchmark(
                 res = eval_split_class_il(
                     model, X_tr, y_tr, X_te, y_te, num_tasks=10, classes_per_task=10,
                     steps_per_task=steps_per_task, lr=1.5e-3, device=device,
+                )
+            elif benchmark == "split_cifar100_v1":
+                res = eval_split_class_il(
+                    model, Z_tr, y_tr, Z_te, y_te, num_tasks=10, classes_per_task=10,
+                    steps_per_task=steps_per_task, lr=2e-3, device=device,
                 )
             else:
                 res = eval_split_class_il(
@@ -459,7 +485,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--benchmark",
         type=str,
-        choices=["permuted_mnist", "split_fmnist", "split_cifar100"],
+        choices=["permuted_mnist", "split_fmnist", "split_cifar100", "split_cifar100_v1"],
         required=True,
     )
     parser.add_argument("--seeds", type=int, default=5)

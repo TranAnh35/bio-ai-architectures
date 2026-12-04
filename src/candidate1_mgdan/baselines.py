@@ -606,3 +606,77 @@ def match_mlp_hidden(target_params: int, d_in: int, d_out: int, is_swiglu: bool 
     else:
         denom = d_in + d_out + 1
     return max(16, int(round((target_params - d_out) / denom)))
+
+
+def _gpu_simclr_augment(x: torch.Tensor) -> torch.Tensor:
+    """Fast vectorized GPU augmentations for unsupervised V1 development (flip + 4px crop + jitter + noise)."""
+    N, C, H, W = x.shape
+    # Random horizontal flip (p=0.5)
+    flip_mask = (torch.rand(N, 1, 1, 1, device=x.device) < 0.5)
+    x = torch.where(flip_mask, torch.flip(x, dims=[-1]), x)
+    # Random 4-pixel padded crop back to HxW
+    pad = 4
+    xp = F.pad(x, (pad, pad, pad, pad), mode="reflect")
+    dy = int(torch.randint(0, 2 * pad + 1, (1,), device=x.device).item())
+    dx = int(torch.randint(0, 2 * pad + 1, (1,), device=x.device).item())
+    x = xp[:, :, dy : dy + H, dx : dx + W]
+    # Light multiplicative brightness jitter + Gaussian sensor noise
+    scale = 0.85 + 0.30 * torch.rand(N, 1, 1, 1, device=x.device)
+    return x * scale + 0.05 * torch.randn_like(x)
+
+
+def train_v1_critical_period_stem(
+    X_tr: torch.Tensor,
+    device: torch.device,
+    out_dim: int = 512,
+    epochs: int = 15,
+    batch_size: int = 256,
+    temperature: float = 0.2,
+) -> ConvStem:
+    """Biologically-grounded unsupervised V1 developmental critical period (ZERO labels, ZERO ImageNet).
+
+    Trains a fresh ConvStem via 2-view SimCLR-lite NT-Xent contrastive learning on unlabeled images,
+    then closes the critical period (eval + requires_grad_(False), modeling astrocyte PNNs/Cx30 closure).
+    """
+    stem = ConvStem(in_ch=3, out_dim=out_dim).to(device)
+    proj = nn.Sequential(
+        nn.Linear(out_dim, 256),
+        nn.SiLU(inplace=True),
+        nn.Linear(256, 128),
+    ).to(device)
+
+    params = list(stem.parameters()) + list(proj.parameters())
+    optimizer = torch.optim.AdamW(params, lr=2e-3, weight_decay=1e-4)
+    n = X_tr.shape[0]
+    steps_per_epoch = max(1, n // batch_size)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs * steps_per_epoch)
+
+    stem.train()
+    proj.train()
+    for _ in range(epochs):
+        perm = torch.randperm(n, device=device)
+        for i in range(0, n - batch_size + 1, batch_size):
+            xb = X_tr[perm[i : i + batch_size]]
+            v1 = _gpu_simclr_augment(xb)
+            v2 = _gpu_simclr_augment(xb)
+
+            z1 = F.normalize(proj(stem(v1)), dim=-1)
+            z2 = F.normalize(proj(stem(v2)), dim=-1)
+            z = torch.cat([z1, z2], dim=0)  # [2B, 128]
+            B = xb.shape[0]
+            sim = (z @ z.t()) / temperature
+            sim.fill_diagonal_(-1e9)
+            targets = torch.cat([torch.arange(B, 2 * B, device=device), torch.arange(0, B, device=device)], dim=0)
+            loss = F.cross_entropy(sim, targets)
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            scheduler.step()
+
+    # Close V1 critical period (astrocyte-mediated PNNs/Cx30 stabilization)
+    stem.eval()
+    for p in stem.parameters():
+        p.requires_grad_(False)
+    return stem
+

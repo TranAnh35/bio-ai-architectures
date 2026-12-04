@@ -1,0 +1,82 @@
+{
+  "rupprecht2024_ca2": {
+    "recordings": [
+      {
+        "file": "FOV_excerpt_recording_01.tif",
+        "num_frames": 556,
+        "pearson_r_mgdan_vs_soma": 0.42334183184737273,
+        "spearman_rho_mgdan_vs_soma": 0.3957973240021211,
+        "r2_mgdan_vs_soma": 0.1792183065918892,
+        "pearson_r_raw_distal_vs_soma": 0.2395832778506863,
+        "centripetal_lag_frames": 0.0,
+        "null_mean_r": -0.02575649017490736,
+        "null_p_value": 0.000999000999000999
+      },
+      {
+        "file": "FOV_excerpt_recording_02.tif",
+        "num_frames": 556,
+        "pearson_r_mgdan_vs_soma": 0.354492635103946,
+        "spearman_rho_mgdan_vs_soma": 0.23110165950407224,
+        "r2_mgdan_vs_soma": 0.1256650283429394,
+        "pearson_r_raw_distal_vs_soma": 0.2693504226901586,
+        "centripetal_lag_frames": 0.0,
+        "null_mean_r": -0.027396292358505728,
+        "null_p_value": 0.000999000999000999
+      }
+    ]
+  },
+  "insilico_knockouts": {
+    "split_fmnist": {
+      "Intact_MGDAN": {
+        "mean": 0.6498666942119599,
+        "std": 0.016048160827043266,
+        "ci95": 0.03986905911593538,
+        "p_vs_intact": 1.0
+      },
+      "KO1_PerisomaticBlock": {
+        "mean": 0.6078333685795466,
+        "std": 0.027587011461292398,
+        "ci95": 0.06853546662673211,
+        "p_vs_intact": 0.10092144161808796
+      },
+      "KO2_Cx43_SyncytiumKO": {
+        "mean": 0.63433336019516,
+        "std": 0.04204776142918875,
+        "ci95": 0.10446086029298203,
+        "p_vs_intact": 0.5984830066910597
+      },
+      "KO3_MEGF10_RejuvKO": {
+        "mean": 0.6343333681424458,
+        "std": 0.02752931552206074,
+        "ci95": 0.06839213040043382,
+        "p_vs_intact": 0.4566391087301757
+      }
+    },
+    "permuted_mnist_50": {
+      "Intact_MGDAN": {
+        "mean": 0.7249088748787301,
+        "std": 0.019247362428062652,
+        "ci95": 0.04781695788947582,
+        "p_vs_intact": 1.0
+      },
+      "KO1_PerisomaticBlock": {
+        "mean": 0.7162708112612761,
+        "std": 0.057022966657004875,
+        "ci95": 0.14166433481792337,
+        "p_vs_intact": 0.8230056091600144
+      },
+      "KO2_Cx43_SyncytiumKO": {
+        "mean": 0.8054543421404206,
+        "std": 0.0047335580637829205,
+        "ci95": 0.011759759159171159,
+        "p_vs_intact": 0.014341021536514878
+      },
+      "KO3_MEGF10_RejuvKO": {
+        "mean": 0.7206399261009137,
+        "std": 0.0422736220848215,
+        "ci95": 0.10502197454952734,
+        "p_vs_intact": 0.884321246578482
+      }
+    }
+  }
+}
