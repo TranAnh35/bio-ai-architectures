@@ -1,0 +1,15 @@
+import MGDAN.Basic
+import MGDAN.DeepMGDAN
+
+#print axioms MGDAN.astro_ca_in_unit_interval
+#print axioms MGDAN.confidence_mod_monotone
+#print axioms MGDAN.astro_meta_trajectory_in_unit_square
+#print axioms MGDAN.factorized_zero_sync_equiv
+#print axioms MGDAN.factorized_flops_strictly_smaller_concrete
+#print axioms MGDAN.factorized_flops_general_sufficient
+#print axioms MGDAN.multilayer_bounded_logit_drift
+#print axioms MGDAN.unit_lipschitz_linear_drift
+#print axioms MGDAN.bottom_up_stability_gain
+#print axioms MGDAN.gated_weight_drift_after_T_steps
+#print axioms MGDAN.multilayer_end_to_end_gated_drift_bound
+#print axioms MGDAN.excitatory_readout_no_negative_veto

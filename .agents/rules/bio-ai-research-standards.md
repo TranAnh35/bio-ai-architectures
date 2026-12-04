@@ -35,3 +35,7 @@ Mọi ý tưởng, thiết kế kiến trúc, code thực nghiệm (PyTorch/JAX)
 
 ## 5. Đóng góp Hai chiều (Bidirectional Scientific Value)
 - Khi đề xuất kiến trúc hoặc viết bản thảo nhắm tạp chí liên ngành (*Nature, Science, PNAS, Nature Neuroscience*), phải kèm ít nhất **1 dự đoán sinh học có thể kiểm chứng hoặc bác bỏ được** (falsifiable biological prediction) đối chiếu với dữ liệu thực (sóng $\text{Ca}^{2+}$, LFP, hồ sơ GPCR, hoặc hành vi người).
+
+## 6. Kỷ luật Chứng minh Hình thức (Lean 4) & Kiểm thử Không Khoan Nhượng
+- **Formal Verification First (Lean 4):** Mọi định lý cận trên, bất biến trạng thái, và tương đương toán tử cốt lõi phải được chứng minh kiểm máy trong `formal/<candidate>/` bằng **Lean 4** (`0 sorry`, `0 custom axiom`, `lake build` pass) **trước khi** triển khai code huấn luyện/benchmark.
+- **Non-Gamed Test Suite (`pytest`):** Mã nguồn PyTorch/JAX phải có bộ `tests/` bao quát kiểm chứng khớp 1-1 với các bất biến đã chứng minh trong Lean 4. **Cấm tuyệt đối sửa test hoặc nới lỏng điều kiện kiểm tra để ép pass** — mọi lỗi test phải được xử lý ở implementation hoặc giả thiết toán học.

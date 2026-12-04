@@ -32,6 +32,7 @@ from .baselines import (
     CosineNCMBaseline,
     DeepContinualNet,
     DenseMLPBaseline,
+    FrozenSlotMoEBaseline,
     LwFBaseline,
     OnlineEWCBaseline,
     match_mlp_hidden,
@@ -440,6 +441,165 @@ def eval_continual_bandit(
     }
 
 
+def eval_asymmetric_revisiting(
+    model: ContinualModelBase,
+    X_tr: torch.Tensor,
+    y_tr: torch.Tensor,
+    X_te: torch.Tensor,
+    y_te: torch.Tensor,
+    perms: List[torch.Tensor],
+    task_steps: List[int],
+    revisit_ids: Tuple[int, ...] = (0, 2, 4),
+    revisit_steps: int = 20,
+    batch_size: int = 128,
+    lr: float = 2e-3,
+    device: torch.device = torch.device("cuda"),
+) -> Dict[str, float]:
+    """Anti-Metaphor Stress Test: 12 asymmetric-duration Permuted MNIST tasks + revisit phase."""
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=lr, weight_decay=0.0, fused=(device.type == "cuda" and not isinstance(model, CosineNCMBaseline))
+    )
+    n_tr = X_tr.shape[0]
+    total_steps = 0
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+
+    for perm, n_steps in zip(perms, task_steps):
+        model.train()
+        for _ in range(n_steps):
+            idx = torch.randint(0, n_tr, (batch_size,), device=device)
+            _train_step(model, optimizer, X_tr[idx][:, perm], y_tr[idx])
+            total_steps += 1
+        model.on_task_end(X_tr[:512][:, perm], y_tr[:512])
+
+    # Revisit phase: re-expose earlier tasks briefly
+    for rid in revisit_ids:
+        perm = perms[rid]
+        model.train()
+        for _ in range(revisit_steps):
+            idx = torch.randint(0, n_tr, (batch_size,), device=device)
+            _train_step(model, optimizer, X_tr[idx][:, perm], y_tr[idx])
+            total_steps += 1
+        model.on_task_end(X_tr[:512][:, perm], y_tr[:512])
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    ms_per_step = ((time.perf_counter() - t0) * 1000.0) / max(1, total_steps)
+
+    model.eval()
+    per_task_accs: List[float] = []
+    eval_hiddens: List[torch.Tensor] = []
+    with torch.no_grad():
+        for perm in perms:
+            preds = model(X_te[:2000][:, perm]).argmax(dim=-1)
+            per_task_accs.append(float((preds == y_te[:2000]).float().mean().item()))
+            h = model.get_last_hidden()
+            if h is not None:
+                eval_hiddens.append(h[:128])
+
+    long_accs = [a for a, s in zip(per_task_accs, task_steps) if s >= 80]
+    short_accs = [a for a, s in zip(per_task_accs, task_steps) if s <= 25]
+    rev_accs = [per_task_accs[i] for i in revisit_ids]
+    h_cat = torch.cat(eval_hiddens, dim=0) if eval_hiddens else None
+    mem = compute_total_memory_kb(model, optimizer)
+    act_spars = float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0
+
+    return {
+        "all_tasks_avg": sum(per_task_accs) / len(per_task_accs),
+        "long_task_acc": sum(long_accs) / max(1, len(long_accs)),
+        "short_task_ret": sum(short_accs) / max(1, len(short_accs)),
+        "revisit_acc": sum(rev_accs) / max(1, len(rev_accs)),
+        "ms_per_step": ms_per_step,
+        "total_mem_kb": mem["total_kb"],
+        "flops_per_sample": float(model.flops_per_sample()),
+        "eff_synops": float(model.effective_synops_per_sample(act_spars)),
+        "act_sparsity": act_spars,
+        "dormant_ratio": compute_dormant_ratio(h_cat),
+        "effective_rank": compute_effective_rank(h_cat),
+    }
+
+
+def eval_plasticity_stress(
+    model: ContinualModelBase,
+    X_tr: torch.Tensor,
+    y_tr: torch.Tensor,
+    X_te: torch.Tensor,
+    y_te: torch.Tensor,
+    perms: List[torch.Tensor],
+    steps_per_task: int = 40,
+    batch_size: int = 128,
+    lr: float = 0.05,
+    device: torch.device = torch.device("cuda"),
+) -> Dict[str, float]:
+    """Real Loss-of-Plasticity Benchmark (Dohare et al., Nature 2024 regime: SGD + ReLU)."""
+    optimizer = torch.optim.SGD(model.parameters(), lr=lr, momentum=0.0, weight_decay=0.0)
+    n_tr = X_tr.shape[0]
+    task_accs: List[float] = []
+    total_steps = 0
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+
+    for perm in perms:
+        model.train()
+        for _ in range(steps_per_task):
+            idx = torch.randint(0, n_tr, (batch_size,), device=device)
+            _train_step(model, optimizer, X_tr[idx][:, perm], y_tr[idx])
+            total_steps += 1
+        model.eval()
+        with torch.no_grad():
+            preds = model(X_te[:2000][:, perm]).argmax(dim=-1)
+            task_accs.append(float((preds == y_te[:2000]).float().mean().item()))
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    ms_per_step = ((time.perf_counter() - t0) * 1000.0) / max(1, total_steps)
+
+    model.eval()
+    anchor_accs: List[float] = []
+    eval_hiddens: List[torch.Tensor] = []
+    with torch.no_grad():
+        for perm in perms[:3]:
+            preds = model(X_te[:2000][:, perm]).argmax(dim=-1)
+            anchor_accs.append(float((preds == y_te[:2000]).float().mean().item()))
+            h = model.get_last_hidden()
+            if h is not None:
+                eval_hiddens.append(h[:256])
+
+        n_p = len(perms)
+        probe_ids = sorted(set([int(round(i * (n_p - 1) / 7.0)) for i in range(8)]))
+        stream_accs = [
+            float((model(X_te[:2000][:, perms[i]]).argmax(dim=-1) == y_te[:2000]).float().mean().item())
+            for i in probe_ids
+        ]
+
+    h_cat = torch.cat(eval_hiddens, dim=0) if eval_hiddens else None
+    early_p = sum(task_accs[:10]) / min(10, len(task_accs))
+    late_p = sum(task_accs[-20:]) / min(20, len(task_accs))
+    ret = sum(anchor_accs) / len(anchor_accs)
+    all_stream_ret = sum(stream_accs) / len(stream_accs)
+    mem = compute_total_memory_kb(model, optimizer)
+    act_spars = float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0
+
+    return {
+        "early_plasticity": early_p,
+        "late_plasticity": late_p,
+        "plasticity_drop": early_p - late_p,
+        "anchor_retention": ret,
+        "all_stream_ret": all_stream_ret,
+        "ms_per_step": ms_per_step,
+        "total_mem_kb": mem["total_kb"],
+        "flops_per_sample": float(model.flops_per_sample()),
+        "eff_synops": float(model.effective_synops_per_sample(act_spars)),
+        "act_sparsity": act_spars,
+        "dormant_ratio": compute_dormant_ratio(h_cat),
+        "effective_rank": compute_effective_rank(h_cat),
+    }
+
+
 def run_benchmark(
     benchmark: str,
     num_seeds: int,
@@ -456,10 +616,14 @@ def run_benchmark(
     elif benchmark == "continual_bandit":
         X_tr = y_tr = X_te = y_te = None
     else:
-        ds_name = "mnist" if benchmark == "permuted_mnist" else "fmnist"
+        ds_name = "mnist" if benchmark in ("permuted_mnist", "asymmetric_revisiting", "plasticity_stress") else "fmnist"
         X_tr, y_tr, X_te, y_te = load_flat_dataset(ds_name, data_dir, device)
 
     cfg = MGDANConfig(d_in=784, d_hidden=1024, d_out=10, num_branches=28, d_plastic=128, top_k_branches=4)
+    cfg_asym = MGDANConfig(d_in=784, d_hidden=1024, d_out=10, num_branches=48, d_plastic=64, top_k_branches=4)
+    cfg_plast = MGDANConfig(
+        d_in=784, d_hidden=1024, d_out=10, num_branches=64, d_plastic=128, top_k_branches=2, activation="relu"
+    )
     cfg_v1 = MGDANConfig(
         d_in=512, d_hidden=1024, d_out=100, num_branches=64, d_plastic=128, top_k_branches=2, alpha_spend=0.015
     )
@@ -497,9 +661,13 @@ def run_benchmark(
             torch.cuda.manual_seed_all(seed)
 
         perms: List[torch.Tensor] = []
-        if benchmark == "permuted_mnist":
+        asym_steps = [120, 15, 120, 20, 100, 15, 90, 20, 100, 15, 80, 25]
+        if benchmark in ("permuted_mnist", "plasticity_stress"):
             g = torch.Generator(device="cpu").manual_seed(seed + 5000)
             perms = [torch.randperm(784, generator=g).to(device) for _ in range(num_tasks)]
+        elif benchmark == "asymmetric_revisiting":
+            g = torch.Generator(device="cpu").manual_seed(seed + 6000)
+            perms = [torch.randperm(784, generator=g).to(device) for _ in range(len(asym_steps))]
 
         if benchmark == "split_cifar100_v1":
             # Only train V1 critical-period stem if at least 1 model in this seed is not yet completed
@@ -519,6 +687,27 @@ def run_benchmark(
         elif benchmark == "continual_bandit":
             regimes = generate_continual_bandit_regimes(num_tasks, 64, 8, 1024, 256, seed, device)
             models = build_flat_models(cfg_bandit, device)
+        elif benchmark == "asymmetric_revisiting":
+            mgdan_a = MGDANLayer(cfg_asym).to(device)
+            h_dense_a = match_mlp_hidden(mgdan_a.memory_audit()["total_trainable"], 784, 10)
+            cfg_asym_nometa = MGDANConfig(**{**asdict(cfg_asym), "use_metabolic_gate": False})
+            models = {
+                "Dense_MLP": DenseMLPBaseline(784, h_dense_a, 10).to(device),
+                "CBP_MLP": CBPBaseline(784, h_dense_a, 10, replacement_rate=5e-3, maturity_threshold=50).to(device),
+                "Online_EWC": OnlineEWCBaseline(784, h_dense_a, 10, ewc_lambda=400.0).to(device),
+                "AblA_NoMeta": MGDANLayer(cfg_asym_nometa, snp_shrink=1e-3, snp_noise=1e-3).to(device),
+                "FrozenSlot_MoE": FrozenSlotMoEBaseline(cfg_asym, freeze_steps=40).to(device),
+                "MGDAN": mgdan_a,
+            }
+        elif benchmark == "plasticity_stress":
+            mgdan_p = MGDANLayer(cfg_plast).to(device)
+            h_dense_p = match_mlp_hidden(mgdan_p.memory_audit()["total_trainable"], 784, 10)
+            models = {
+                "Dense_MLP": DenseMLPBaseline(784, h_dense_p, 10, activation="relu").to(device),
+                "CBP_MLP": CBPBaseline(784, h_dense_p, 10, replacement_rate=5e-3, maturity_threshold=50, activation="relu").to(device),
+                "FrozenSlot_MoE": FrozenSlotMoEBaseline(cfg_plast, freeze_steps=40).to(device),
+                "MGDAN": mgdan_p,
+            }
         else:
             models = build_flat_models(cfg, device)
 
@@ -531,6 +720,10 @@ def run_benchmark(
             torch.manual_seed(seed + 100)
             if benchmark == "permuted_mnist":
                 res = eval_permuted_mnist(model, X_tr, y_tr, X_te, y_te, perms, steps_per_task=steps_per_task, device=device)
+            elif benchmark == "asymmetric_revisiting":
+                res = eval_asymmetric_revisiting(model, X_tr, y_tr, X_te, y_te, perms, asym_steps, device=device)
+            elif benchmark == "plasticity_stress":
+                res = eval_plasticity_stress(model, X_tr, y_tr, X_te, y_te, perms, steps_per_task=steps_per_task, device=device)
             elif benchmark == "continual_bandit":
                 res = eval_continual_bandit(model, regimes, steps_per_regime=steps_per_task, device=device)
             elif benchmark == "split_cifar100":
@@ -551,13 +744,27 @@ def run_benchmark(
             completed[seed_key][name] = res
             all_runs.setdefault(name, []).append(res)
             _save_progress()
-            metric_key = "dual_harmonic" if benchmark in ("permuted_mnist", "continual_bandit") else "class_il_avg"
-            print(f"  [Seed {seed + 1}/{num_seeds}] {name:<13} -> {metric_key}={res[metric_key]*100:5.1f}% ({res['ms_per_step']:.2f} ms/step)", flush=True)
+            if benchmark == "asymmetric_revisiting":
+                metric_key = "all_tasks_avg"
+            elif benchmark == "plasticity_stress":
+                metric_key = "late_plasticity"
+            elif benchmark in ("permuted_mnist", "continual_bandit"):
+                metric_key = "dual_harmonic"
+            else:
+                metric_key = "class_il_avg"
+            print(f"  [Seed {seed + 1}/{num_seeds}] {name:<14} -> {metric_key}={res[metric_key]*100:5.1f}% ({res['ms_per_step']:.2f} ms/step)", flush=True)
         print(f"  Completed seed {seed + 1}/{num_seeds}", flush=True)
 
     summary: Dict[str, Dict[str, float]] = {}
     mgdan_key = "MGDAN_Conv" if benchmark == "split_cifar100" else "MGDAN"
-    primary_key = "dual_harmonic" if benchmark in ("permuted_mnist", "continual_bandit") else "class_il_avg"
+    if benchmark == "asymmetric_revisiting":
+        primary_key = "all_tasks_avg"
+    elif benchmark == "plasticity_stress":
+        primary_key = "late_plasticity"
+    elif benchmark in ("permuted_mnist", "continual_bandit"):
+        primary_key = "dual_harmonic"
+    else:
+        primary_key = "class_il_avg"
     mgdan_primary = [r[primary_key] for r in all_runs[mgdan_key]]
 
     for name, runs in all_runs.items():
@@ -584,6 +791,33 @@ def run_benchmark(
                 f"| {a['ms_per_step_mean']:6.3f} | {a['total_mem_kb_mean']/1024.0:6.2f} "
                 f"| {a['eff_synops_mean']/1e3:8.1f} | {a['act_sparsity_mean']*100:5.1f}% "
                 f"| {a['dormant_ratio_mean']*100:5.1f}% | {a['effective_rank_mean']:6.1f} |"
+            )
+    elif benchmark == "asymmetric_revisiting":
+        print("\n| Model | All-Tasks Avg (95% CI) | Long-Task Acc | Short-Task Ret | Revisit Acc | p vs MGDAN | ms/step | Mem (MB) | Eff.SynOps(K) | Dormant | Eff.Rank |")
+        print("| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |")
+        for name, a in summary.items():
+            print(
+                f"| {name:<14} | **{a['all_tasks_avg_mean']*100:5.1f}±{a['all_tasks_avg_ci95']*100:3.1f}%** "
+                f"| {a['long_task_acc_mean']*100:5.1f}±{a['long_task_acc_std']*100:3.1f}% "
+                f"| {a['short_task_ret_mean']*100:5.1f}±{a['short_task_ret_std']*100:3.1f}% "
+                f"| {a['revisit_acc_mean']*100:5.1f}% "
+                f"| {a['p_vs_mgdan']:8.2e} "
+                f"| {a['ms_per_step_mean']:6.3f} | {a['total_mem_kb_mean']/1024.0:6.2f} "
+                f"| {a['eff_synops_mean']/1e3:8.1f} | {a['dormant_ratio_mean']*100:5.1f}% | {a['effective_rank_mean']:6.1f} |"
+            )
+    elif benchmark == "plasticity_stress":
+        print("\n| Model | Early P. | Late P. (95% CI) | Drop (E-L) | Anchor Ret | All-Stream Ret | p vs MGDAN | ms/step | Mem (MB) | Eff.SynOps(K) | Dormant | Eff.Rank |")
+        print("| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |")
+        for name, a in summary.items():
+            print(
+                f"| {name:<14} | {a['early_plasticity_mean']*100:5.1f}% "
+                f"| **{a['late_plasticity_mean']*100:5.1f}±{a['late_plasticity_ci95']*100:3.1f}%** "
+                f"| {a['plasticity_drop_mean']*100:+5.1f}% "
+                f"| {a['anchor_retention_mean']*100:5.1f}% "
+                f"| {a['all_stream_ret_mean']*100:5.1f}% "
+                f"| {a['p_vs_mgdan']:8.2e} "
+                f"| {a['ms_per_step_mean']:6.3f} | {a['total_mem_kb_mean']/1024.0:6.2f} "
+                f"| {a['eff_synops_mean']/1e3:8.1f} | {a['dormant_ratio_mean']*100:5.1f}% | {a['effective_rank_mean']:6.1f} |"
             )
     elif benchmark == "continual_bandit":
         print("\n| Model | Online Adapt | Zero-Shot Regime Recall | Dual Harmonic (95% CI) | p vs MGDAN | ms/step | Mem (KB) | Eff.SynOps(K) | Act.Spars | Dormant | Eff.Rank |")
@@ -624,7 +858,15 @@ if __name__ == "__main__":
     parser.add_argument(
         "--benchmark",
         type=str,
-        choices=["permuted_mnist", "split_fmnist", "split_cifar100", "split_cifar100_v1", "continual_bandit"],
+        choices=[
+            "permuted_mnist",
+            "split_fmnist",
+            "split_cifar100",
+            "split_cifar100_v1",
+            "continual_bandit",
+            "asymmetric_revisiting",
+            "plasticity_stress",
+        ],
         required=True,
     )
     parser.add_argument("--seeds", type=int, default=5)

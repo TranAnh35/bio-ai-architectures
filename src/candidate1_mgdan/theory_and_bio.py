@@ -275,16 +275,19 @@ def validate_rupprecht2024_ca2(data_dir: str = "data/rupprecht2024") -> Dict[str
         dff_soma = (f_soma - np.percentile(f_soma, 15)) / max(1e-6, np.percentile(f_soma, 15))
         dff_distal = (f_distal - np.percentile(f_distal, 15)) / max(1e-6, np.percentile(f_distal, 15))
 
-        # 2. Exact MGDAN v3 embedded slow astrocyte integrator a_b(t)
+        # 2. Exact MGDAN v3/v4 embedded slow astrocyte integrator a_b(t) (tau_a = 10) vs fast EMA control (tau = 2)
         u = np.clip(dff_distal, 0.0, None)
         u_norm = u / max(1e-6, np.percentile(u, 95))
         a_mgdan = np.zeros(T, dtype=np.float64)
+        a_fast = np.zeros(T, dtype=np.float64)
         for t in range(1, T):
             a_mgdan[t] = (1.0 - 1.0 / tau_a) * a_mgdan[t - 1] + (1.0 / tau_a) * u_norm[t]
+            a_fast[t] = 0.5 * a_fast[t - 1] + 0.5 * u_norm[t]
 
         r_obs = _pearson_r(a_mgdan, dff_soma)
         rho_obs = _spearman_rho(a_mgdan, dff_soma)
         r_raw = _pearson_r(dff_distal, dff_soma)
+        r_fast = _pearson_r(a_fast, dff_soma)
         delta_r = r_obs - r_raw
 
         ccf_roi = [_pearson_r(np.roll(dff_distal, int(lag)), dff_soma) for lag in lags]
@@ -306,6 +309,7 @@ def validate_rupprecht2024_ca2(data_dir: str = "data/rupprecht2024") -> Dict[str
             "spearman_rho_mgdan_vs_soma": rho_obs,
             "r2_mgdan_vs_soma": r_obs * r_obs,
             "pearson_r_raw_distal_vs_soma": r_raw,
+            "pearson_r_fast_ema_tau2": r_fast,
             "delta_r_vs_raw": delta_r,
             "centripetal_lag_frames": float(best_lag),
             "null_mean_r": float(null_arr.mean()),
@@ -320,24 +324,43 @@ def validate_rupprecht2024_ca2(data_dir: str = "data/rupprecht2024") -> Dict[str
 
     r_mgdans = [float(r["pearson_r_mgdan_vs_soma"]) for r in per_rec]
     r_raws = [float(r["pearson_r_raw_distal_vs_soma"]) for r in per_rec]
+    r_fasts = [float(r["pearson_r_fast_ema_tau2"]) for r in per_rec]
     n_sig = sum(1 for r in per_rec if float(r["null_p_value"]) <= 0.01)
+    n_imp = sum(1 for a, b in zip(r_mgdans, r_raws) if a > b)
     m_mg, s_mg, ci_mg = compute_ci95(r_mgdans)
     m_rw, s_rw, _ = compute_ci95(r_raws)
+    m_fs, s_fs, _ = compute_ci95(r_fasts)
+
+    p_wilcoxon = 1.0
+    p_paired_t = 1.0
+    try:
+        from scipy import stats  # type: ignore
+
+        p_wilcoxon = float(stats.wilcoxon(r_mgdans, r_raws, alternative="two-sided").pvalue)
+        p_paired_t = float(stats.ttest_rel(r_mgdans, r_raws).pvalue)
+    except Exception:
+        pass
+
     agg = {
         "num_recordings": len(per_rec),
         "num_significant_p001": n_sig,
+        "num_improved_vs_raw": n_imp,
         "mean_r_mgdan": m_mg,
         "std_r_mgdan": s_mg,
         "ci95_r_mgdan": ci_mg,
         "mean_r_raw": m_rw,
         "std_r_raw": s_rw,
+        "mean_r_fast_ema_tau2": m_fs,
+        "std_r_fast_ema_tau2": s_fs,
         "mean_delta_r": m_mg - m_rw,
-        "p_mgdan_vs_raw": welch_t_test_pvalue(r_mgdans, r_raws),
+        "p_mgdan_vs_raw_welch": welch_t_test_pvalue(r_mgdans, r_raws),
+        "p_paired_wilcoxon": p_wilcoxon,
+        "p_paired_ttest": p_paired_t,
     }
     print(
         f"[Stage 5 Wet-Lab Aggregate ({len(per_rec)} recordings)] "
-        f"r_mgdan={m_mg:.3f}±{s_mg:.3f} vs r_raw={m_rw:.3f}±{s_rw:.3f} "
-        f"(sig p<=0.01: {n_sig}/{len(per_rec)})",
+        f"r_mgdan(tau=10)={m_mg:.3f}±{s_mg:.3f} vs r_fast(tau=2)={m_fs:.3f} vs r_raw={m_rw:.3f}±{s_rw:.3f} "
+        f"(improved: {n_imp}/{len(per_rec)}, paired Wilcoxon p={p_wilcoxon:.4f}, paired t p={p_paired_t:.4f}, sig p<=0.01: {n_sig}/{len(per_rec)})",
         flush=True,
     )
     return {"aggregate": agg, "recordings": per_rec}

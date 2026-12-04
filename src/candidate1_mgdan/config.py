@@ -38,8 +38,14 @@ class MGDANConfig:
     alpha_rec: float = 0.001         # Very slow idle recovery
     eps_dormant: float = 1e-2
 
-    # Clean Anti-Metaphor ablation switch
+    # Clean Anti-Metaphor ablation switch & v4 upgrades
     use_metabolic_gate: bool = True
+    use_confidence_mod: bool = True  # Modulates metabolic spend by internal softmax certainty (0 labels/boundary)
+    use_sparse_gemm: bool = True     # Active-branch-only GPU GEMM for W_slow (legacy basis_rank=0 path)
+    activation: str = "silu"         # "silu" (default) or "relu" (for Dohare et al. Nature 2024 SGD+ReLU parity)
+    basis_rank: int = 0              # >0 enables Factorized Zero-Sync Top-k (V_basis [r, d_in] + U_branch [B, d_b, r])
+    is_hidden_layer: bool = False    # True for hidden layers l < L in DeepMGDANNet (signed readout)
+    basis_lock_mode: bool = True     # Scales V_basis.grad by gamma.mean() in post_backward_gate()
 
     @property
     def d_mgdan_hidden(self) -> int:

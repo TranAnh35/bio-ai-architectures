@@ -25,6 +25,10 @@ datasets/
 *.ckpt
 *.safetensors
 *.h5
+*_progress.json
+
+# Lean 4 build artifacts
+.lake/
 
 # OS & Editor
 .DS_Store

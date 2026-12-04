@@ -48,6 +48,7 @@ Mỗi giai đoạn kết thúc bằng một **Go/No-Go Gate**. Không chuyển s
 **Go/No-Go Gate 1:**
 - [ ] Có thể viết gọn cơ chế thành hệ phương trình toán tử tường minh.
 - [ ] Trả lời rõ ràng câu hỏi: *"Tại sao một MLP/Transformer lớn hơn + regularization không thể tái tạo đặc tính này?"*
+- [ ] Các bất biến toán học cốt lõi và định lý cận trên đã được **chứng minh kiểm máy bằng Lean 4** trong `formal/<candidate>/` (`lake build` pass, `0 sorry`, `0 custom axiom`) trước khi viết code PyTorch/JAX.
 
 ---
 
@@ -75,6 +76,7 @@ Mỗi giai đoạn kết thúc bằng một **Go/No-Go Gate**. Không chuyển s
 3. Thiết lập và chạy **Anti-Metaphor Ablation** đầu tiên theo mẫu [03_ablation_matrix.md](./resources/03_ablation_matrix.md) (ngang tham số & ngang FLOPs).
 
 **Go/No-Go Gate 3:**
+- [ ] Bộ kiểm thử bao quát `tests/` (`pytest`) pass 100% kiểm chứng khớp 1-1 giữa đặc tả Lean 4 và code PyTorch/JAX (**tuyệt đối không sửa test / nới lỏng assertion để ép pass**).
 - [ ] Toán tử chạy ổn định qua $\ge 3$ random seeds.
 - [ ] Thể hiện ưu thế rõ ràng (định lượng hoặc định tính) so với bản cắt bỏ cấu trúc sinh học (Anti-Metaphor baseline). Nếu không thắng ở đây $\rightarrow$ **DỪNG hoặc quay lại Stage 1/2**.
 

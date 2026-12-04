@@ -65,19 +65,20 @@ class ContinualModelBase(nn.Module):
 
 
 class DenseMLPBaseline(ContinualModelBase):
-    """Parameter-matched Dense SiLU MLP baseline."""
+    """Parameter-matched Dense SiLU/ReLU MLP baseline."""
 
-    def __init__(self, d_in: int, d_hidden: int, d_out: int) -> None:
+    def __init__(self, d_in: int, d_hidden: int, d_out: int, activation: str = "silu") -> None:
         super().__init__()
         self.d_in = d_in
         self.d_hidden = d_hidden
         self.d_out = d_out
+        self._act_fn = F.relu if activation == "relu" else F.silu
         self.fc1 = nn.Linear(d_in, d_hidden)
         self.fc2 = nn.Linear(d_hidden, d_out)
         self._last_h: Optional[torch.Tensor] = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = F.silu(self.fc1(x))
+        h = self._act_fn(self.fc1(x))
         self._last_h = h.detach()
         return self.fc2(h)
 
@@ -146,6 +147,7 @@ class CBPBaseline(ContinualModelBase):
         replacement_rate: float = 5e-3,
         maturity_threshold: int = 40,
         decay_rate: float = 0.99,
+        activation: str = "silu",
     ) -> None:
         super().__init__()
         self.d_in = d_in
@@ -154,6 +156,7 @@ class CBPBaseline(ContinualModelBase):
         self.replacement_rate = replacement_rate
         self.maturity_threshold = maturity_threshold
         self.decay_rate = decay_rate
+        self._act_fn = F.relu if activation == "relu" else F.silu
 
         self.fc1 = nn.Linear(d_in, d_hidden)
         self.fc2 = nn.Linear(d_hidden, d_out)
@@ -165,7 +168,7 @@ class CBPBaseline(ContinualModelBase):
         self._last_h: Optional[torch.Tensor] = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = F.silu(self.fc1(x))
+        h = self._act_fn(self.fc1(x))
         self._last_h = h.detach()
         return self.fc2(h)
 
@@ -679,4 +682,207 @@ def train_v1_critical_period_stem(
     for p in stem.parameters():
         p.requires_grad_(False)
     return stem
+
+
+class FrozenSlotMoEBaseline(ContinualModelBase):
+    """Critical Anti-Metaphor Baseline: Step-Counter Hard-Frozen Spherical K-Means MoE.
+
+    Matches MGDANLayer's EXACT dendritic geometry, cosine key routing, active-branch-only
+    sparse GEMM, Softplus excitatory readout, and novelty-gated plastic overflow,
+    WITHOUT any astro_ca, metabolic_budget, branch_utility, or confidence modulation.
+    Instead, freezes each branch permanently via a plain step counter (`branch_steps >= freeze_steps`).
+    """
+
+    def __init__(self, cfg, freeze_steps: int = 40) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.freeze_steps = freeze_steps
+        B = cfg.num_branches
+        d_b = cfg.d_branch
+        d_in = cfg.d_in
+        d_out = cfg.d_out
+        self.B = B
+        self.d_b = d_b
+        self.d_in = d_in
+        self.d_out = d_out
+        self.d_plastic = cfg.d_plastic if (cfg.use_plastic_residual and cfg.d_plastic > 0) else 0
+        self.top_k = min(cfg.top_k_branches, B)
+        self._act_fn = F.relu if cfg.activation == "relu" else F.silu
+
+        self.W_slow = nn.Parameter(torch.empty(B * d_b, d_in))
+        self.bias_b = nn.Parameter(torch.zeros(B, d_b))
+        bound = 1.0 / math.sqrt(d_in)
+        nn.init.uniform_(self.W_slow, -bound, bound)
+
+        self.W_soma = nn.Parameter(torch.empty(B, d_out, d_b))
+        nn.init.uniform_(self.W_soma, -1.0 / math.sqrt(d_b), 1.0 / math.sqrt(d_b))
+
+        if self.d_plastic > 0:
+            self.plastic_fc1 = nn.Linear(d_in, self.d_plastic)
+            self.plastic_fc2 = nn.Linear(self.d_plastic, d_out, bias=False)
+        else:
+            self.plastic_fc1 = None
+            self.plastic_fc2 = None
+
+        keys = F.normalize(torch.randn(B, d_in), dim=-1)
+        self.register_buffer("keys", keys)
+        self.register_buffer("key_committed", torch.zeros(B))
+        self.register_buffer("branch_steps", torch.zeros(B, dtype=torch.long))
+        self.register_buffer("frozen", torch.zeros(B, dtype=torch.bool))
+        self.register_buffer("locked_res_ema", torch.tensor(0.5))
+        self._has_res_ema: bool = False
+        self._bank_saturated: bool = False
+
+        self.register_buffer("_cached_train_bias", torch.zeros(B))
+        self.register_buffer("_cached_eval_bias", torch.zeros(B))
+        self._refresh_routing_caches()
+
+        self._last_x_norm: Optional[torch.Tensor] = None
+        self._last_gate: Optional[torch.Tensor] = None
+        self._last_sim: Optional[torch.Tensor] = None
+        self._last_h_flat: Optional[torch.Tensor] = None
+
+    @torch.no_grad()
+    def _refresh_routing_caches(self) -> None:
+        committed_mask = self.key_committed > 0.05
+        if committed_mask.any():
+            self._cached_eval_bias.copy_(
+                torch.where(
+                    committed_mask,
+                    torch.zeros_like(self.key_committed),
+                    torch.full_like(self.key_committed, -10.0),
+                )
+            )
+        else:
+            self._cached_eval_bias.zero_()
+
+        active_open_committed = committed_mask & (~self.frozen)
+        uncommitted = ~committed_mask
+        n_open_t = active_open_committed.sum()
+        need_t = (self.top_k - n_open_t).clamp(min=0)
+        uncomm_rank = uncommitted.long().cumsum(dim=0)
+        allowed = committed_mask | (uncommitted & (uncomm_rank <= need_t))
+
+        self._bank_saturated = bool((~uncommitted.any() & (n_open_t < self.top_k)).item())
+        divert = torch.where(self.frozen, torch.full_like(self.key_committed, -1.2), torch.zeros_like(self.key_committed))
+        disallowed = torch.where(allowed, torch.zeros_like(self.key_committed), torch.full_like(self.key_committed, -10.0))
+        self._cached_train_bias.copy_(divert + disallowed)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        N = x.shape[0]
+        with torch.no_grad():
+            x_det = x.detach()
+            x_centered = x_det - x_det.mean(dim=-1, keepdim=True)
+            x_norm = F.normalize(x_centered, dim=-1, eps=1e-6)
+            sim = F.linear(x_norm, self.keys)
+            router_logits = sim + (self._cached_train_bias if self.training else self._cached_eval_bias).unsqueeze(0)
+            topk_vals, topk_idx = torch.topk(router_logits, k=self.top_k, dim=-1)
+            topk_weights = F.softmax(topk_vals * self.cfg.route_temp, dim=-1)
+
+        idx_scatter = topk_idx.unsqueeze(-1).expand(N, self.top_k, self.d_b)
+        if self.cfg.use_sparse_gemm:
+            with torch.no_grad():
+                active_b, inv_idx = torch.unique(topk_idx, return_inverse=True)
+            b_act = active_b.shape[0]
+            w_act = self.W_slow.view(self.B, self.d_b, self.d_in)[active_b]
+            bias_act = self.bias_b[active_b]
+            z_act = F.linear(x, w_act.reshape(b_act * self.d_b, self.d_in)).view(N, b_act, self.d_b) + bias_act.unsqueeze(0)
+            idx_exp = inv_idx.unsqueeze(-1).expand(N, self.top_k, self.d_b)
+            h_topk = self._act_fn(torch.gather(z_act, 1, idx_exp))
+        else:
+            z_b = F.linear(x, self.W_slow).view(N, self.B, self.d_b) + self.bias_b.unsqueeze(0)
+            h_topk = self._act_fn(torch.gather(z_b, 1, idx_scatter))
+
+        w_topk = self.W_soma[topk_idx]
+        y_topk = torch.einsum("nkd,nkcd->nkc", h_topk, w_topk)
+        y_moe = (F.softplus(y_topk, beta=3.0) * topk_weights.unsqueeze(-1)).sum(dim=1)
+
+        if self.plastic_fc1 is not None and self.plastic_fc2 is not None and self._bank_saturated:
+            with torch.no_grad():
+                s_max = sim.max(dim=-1, keepdim=True).values
+                nu = torch.sigmoid(
+                    self.cfg.novelty_beta * (self.cfg.novelty_thresh * self.locked_res_ema - s_max)
+                )
+            h_p = self._act_fn(self.plastic_fc1(x))
+            y_p = self.plastic_fc2(h_p)
+            y = (1.0 - nu) * y_moe + nu * y_p
+        else:
+            h_p = None
+            y = y_moe
+
+        if self.training:
+            with torch.no_grad():
+                gate = torch.zeros_like(router_logits)
+                gate.scatter_(1, topk_idx, topk_weights)
+                self._last_x_norm = x_norm
+                self._last_gate = gate
+                self._last_sim = sim
+        else:
+            with torch.no_grad():
+                h_full = torch.zeros(N, self.B, self.d_b, device=x.device, dtype=h_topk.dtype)
+                h_full.scatter_(1, idx_scatter, h_topk * topk_weights.unsqueeze(-1))
+                if h_p is not None:
+                    self._last_h_flat = torch.cat([h_full.reshape(N, self.B * self.d_b), h_p], dim=-1)
+                else:
+                    self._last_h_flat = h_full.reshape(N, self.B * self.d_b)
+        return y
+
+    @torch.no_grad()
+    def post_backward_gate(self) -> None:
+        mask = (~self.frozen).float()
+        if self.W_slow.grad is not None:
+            self.W_slow.grad.view(self.B, self.d_b, self.d_in).mul_(mask.view(self.B, 1, 1))
+        if self.bias_b.grad is not None:
+            self.bias_b.grad.mul_(mask.unsqueeze(1))
+        if self.W_soma.grad is not None:
+            self.W_soma.grad.mul_(mask.view(self.B, 1, 1))
+
+    @torch.no_grad()
+    def post_step_update(self) -> None:
+        if self._last_x_norm is None or self._last_gate is None:
+            return
+        gate_sum = self._last_gate.sum(dim=0)
+        active_mask = gate_sum > 1e-4
+        if active_mask.any():
+            centroids = (self._last_gate.t() @ self._last_x_norm) / gate_sum.clamp(min=1e-6).unsqueeze(1)
+            centroids = F.normalize(centroids, dim=-1, eps=1e-6)
+            first_commit = active_mask & (self.key_committed < 0.05)
+            if first_commit.any():
+                self.keys[first_commit] = centroids[first_commit]
+                self.key_committed[first_commit] = 1.0
+            ema_mask = active_mask & (~first_commit) & (~self.frozen)
+            if ema_mask.any():
+                lr_k = self.cfg.key_ema_lr
+                updated = (1.0 - lr_k) * self.keys[ema_mask] + lr_k * centroids[ema_mask]
+                self.keys[ema_mask] = F.normalize(updated, dim=-1, eps=1e-6)
+
+        if (not self._bank_saturated) and (self._last_sim is not None) and (self.key_committed > 0.05).any():
+            matched_res = (self._last_sim * self._last_gate).sum(dim=-1).mean()
+            if not self._has_res_ema:
+                self.locked_res_ema.copy_(matched_res)
+                self._has_res_ema = True
+            else:
+                self.locked_res_ema.mul_(0.9).add_(0.1 * matched_res)
+
+        win_rate = (self._last_gate > 0).float().mean(dim=0)
+        self.branch_steps.add_((win_rate > 0.05).long())
+        self.frozen.copy_(self.branch_steps >= self.freeze_steps)
+        self._refresh_routing_caches()
+
+    def get_last_hidden(self) -> Optional[torch.Tensor]:
+        return self._last_h_flat
+
+    def flops_per_sample(self) -> int:
+        key_flops = 2 * self.B * self.d_in
+        slow_flops = 2 * self.B * self.d_b * self.d_in
+        soma_flops = 2 * (self.top_k * self.d_b) * self.d_out
+        plastic_flops = 2 * (self.d_in * self.d_plastic + self.d_plastic * self.d_out) if self.d_plastic > 0 else 0
+        return key_flops + slow_flops + soma_flops + plastic_flops
+
+    def effective_synops_per_sample(self, act_sparsity: float) -> float:
+        key_ops = float(self.B * self.d_in)
+        dend_ops = float(self.B * self.d_b * self.d_in) * (self.top_k / float(self.B))
+        readout_ops = float(self.top_k * self.d_b * self.d_out)
+        plastic_ops = float(self.d_in * self.d_plastic + self.d_plastic * self.d_out) if self._bank_saturated else 0.0
+        return key_ops + dend_ops + readout_ops + plastic_ops
 

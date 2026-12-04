@@ -1,0 +1,6 @@
+name = "mgdan"
+version = "0.1.0"
+defaultTargets = ["MGDAN"]
+
+[[lean_lib]]
+name = "MGDAN"
