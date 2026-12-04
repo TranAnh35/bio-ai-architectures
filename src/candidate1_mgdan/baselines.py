@@ -1,13 +1,19 @@
-"""Parameter- and FLOP-matched baselines & Anti-Metaphor controls for Candidate 1 (MGDAN).
+"""Parameter- and FLOP-matched baselines & SOTA Continual Learning controls for Candidate 1 (MGDAN).
 
 Models included:
-1. DenseMLPBaseline: Standard SiLU MLP + AdamW (parameter-matched).
+1. DenseMLPBaseline: Standard SiLU MLP + AdamW (lower bound).
 2. SwiGLUSnPBaseline: 2-layer SwiGLU MLP + Shrink-and-Perturb (Anti-Metaphor for dendrites + metabolic decay).
-3. CBPBaseline: Standard MLP + Continual Backpropagation (Dohare et al., Nature 2024).
+3. CBPBaseline: Continual Backpropagation (Dohare et al., Nature 2024 — SOTA Plasticity).
+4. OnlineEWCBaseline: Online Elastic Weight Consolidation (Schwarz et al., 2018 — SOTA Regularization CL).
+5. LwFBaseline: Learning without Forgetting (Li & Hoiem, 2017 — SOTA Replay-Free Distillation CL).
+6. AGMPBaseline: Astrocyte-Gated Metabolic Plasticity ANN (2026 neuron-level slow-gate CL).
+7. CosineNCMBaseline: Nearest-Class-Mean EMA Prototype Classifier (critical Anti-Metaphor for Substrate 2 keys).
+8. ConvStem & DeepContinualNet: Shared 3-block GroupNorm ConvStem for from-scratch Split CIFAR-100.
 """
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Dict, Optional
 
@@ -19,14 +25,26 @@ import torch.nn.functional as F
 class ContinualModelBase(nn.Module):
     """Unified interface for MGDAN and all Anti-Metaphor / SOTA CL baselines."""
 
+    def compute_extra_loss(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        """Optional regularization / distillation loss (used by Online EWC and LwF)."""
+        return logits.new_zeros(())
+
     def post_backward_gate(self) -> None:
         pass
 
     def post_step_update(self) -> None:
         pass
 
+    def on_task_end(self, x_task: torch.Tensor, y_task: torch.Tensor) -> None:
+        """Optional task-boundary consolidation hook (used ONLY by boundary-aware baselines like EWC/LwF;
+        MGDAN never implements or uses this oracle!)."""
+        pass
+
     def get_last_hidden(self) -> Optional[torch.Tensor]:
         return None
+
+    def get_syncytium_load(self) -> float:
+        return 0.0
 
     def memory_audit(self) -> Dict[str, int]:
         trainable = sum(p.numel() for p in self.parameters())
@@ -195,6 +213,390 @@ class CBPBaseline(ContinualModelBase):
 
     def effective_synops_per_sample(self, act_sparsity: float) -> float:
         return float(self.d_in * self.d_hidden) + float(self.d_hidden * self.d_out) * (1.0 - act_sparsity)
+
+
+class OnlineEWCBaseline(DenseMLPBaseline):
+    """Online Elastic Weight Consolidation (Schwarz et al., 2018).
+
+    Note: Receives explicit task-boundary signal via on_task_end() (stronger privilege than MGDAN),
+    and stores full diagonal Fisher + anchor weights as buffers (counted transparently in VRAM audit).
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        d_out: int,
+        ewc_lambda: float = 400.0,
+        gamma: float = 0.9,
+        fisher_samples: int = 512,
+    ) -> None:
+        super().__init__(d_in, d_hidden, d_out)
+        self.ewc_lambda = ewc_lambda
+        self.gamma = gamma
+        self.fisher_samples = fisher_samples
+        self._has_fisher: bool = False
+        for name, p in self.named_parameters():
+            safe = name.replace(".", "_")
+            self.register_buffer(f"fisher_{safe}", torch.zeros_like(p))
+            self.register_buffer(f"star_{safe}", torch.zeros_like(p))
+
+    def compute_extra_loss(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        if not self._has_fisher:
+            return logits.new_zeros(())
+        penalty = logits.new_zeros(())
+        for name, p in self.named_parameters():
+            safe = name.replace(".", "_")
+            f_buf = getattr(self, f"fisher_{safe}")
+            s_buf = getattr(self, f"star_{safe}")
+            penalty = penalty + (f_buf * (p - s_buf).pow(2)).sum()
+        return 0.5 * self.ewc_lambda * penalty
+
+    def on_task_end(self, x_task: torch.Tensor, y_task: torch.Tensor) -> None:
+        was_training = self.training
+        self.eval()
+        n = min(self.fisher_samples, x_task.shape[0])
+        idx = torch.randperm(x_task.shape[0], device=x_task.device)[:n]
+        xb, yb = x_task[idx], y_task[idx]
+
+        # Empirical Fisher diagonal estimated in mini-batches of 64
+        fisher_acc = {name: torch.zeros_like(p) for name, p in self.named_parameters()}
+        bs = 64
+        num_batches = 0
+        for i in range(0, n, bs):
+            self.zero_grad(set_to_none=True)
+            out = self.forward(xb[i : i + bs])
+            loss = F.cross_entropy(out, yb[i : i + bs])
+            loss.backward()
+            for name, p in self.named_parameters():
+                if p.grad is not None:
+                    fisher_acc[name].add_(p.grad.detach().pow(2))
+            num_batches += 1
+
+        with torch.no_grad():
+            for name, p in self.named_parameters():
+                safe = name.replace(".", "_")
+                f_buf = getattr(self, f"fisher_{safe}")
+                s_buf = getattr(self, f"star_{safe}")
+                f_new = fisher_acc[name] / max(1, num_batches)
+                if self._has_fisher:
+                    f_buf.mul_(self.gamma).add_(f_new)
+                else:
+                    f_buf.copy_(f_new)
+                s_buf.copy_(p.detach())
+        self.zero_grad(set_to_none=True)
+        self._has_fisher = True
+        self.train(was_training)
+
+
+class LwFBaseline(DenseMLPBaseline):
+    """Learning without Forgetting (Li & Hoiem, 2017) — Replay-Free Knowledge Distillation.
+
+    Note: Receives explicit task-boundary signal via on_task_end(), snapshots frozen teacher weights
+    (counted in VRAM buffers) and runs teacher forward pass every training step.
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        d_out: int,
+        kd_lambda: float = 2.0,
+        temperature: float = 2.0,
+    ) -> None:
+        super().__init__(d_in, d_hidden, d_out)
+        self.kd_lambda = kd_lambda
+        self.temperature = temperature
+        self._has_teacher: bool = False
+        # Register teacher weights as non-trainable buffers so VRAM audit captures teacher footprint accurately
+        self.register_buffer("t_fc1_w", torch.zeros_like(self.fc1.weight))
+        self.register_buffer("t_fc1_b", torch.zeros_like(self.fc1.bias))
+        self.register_buffer("t_fc2_w", torch.zeros_like(self.fc2.weight))
+        self.register_buffer("t_fc2_b", torch.zeros_like(self.fc2.bias))
+
+    def compute_extra_loss(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        if not self._has_teacher:
+            return logits.new_zeros(())
+        with torch.no_grad():
+            th = F.silu(F.linear(x, self.t_fc1_w, self.t_fc1_b))
+            t_logits = F.linear(th, self.t_fc2_w, self.t_fc2_b)
+        T = self.temperature
+        p_old = F.softmax(t_logits / T, dim=-1)
+        log_p_new = F.log_softmax(logits / T, dim=-1)
+        return self.kd_lambda * (T * T) * F.kl_div(log_p_new, p_old, reduction="batchmean")
+
+    @torch.no_grad()
+    def on_task_end(self, x_task: torch.Tensor, y_task: torch.Tensor) -> None:
+        self.t_fc1_w.copy_(self.fc1.weight)
+        self.t_fc1_b.copy_(self.fc1.bias)
+        self.t_fc2_w.copy_(self.fc2.weight)
+        self.t_fc2_b.copy_(self.fc2.bias)
+        self._has_teacher = True
+
+    def flops_per_sample(self) -> int:
+        # Student + Teacher forward during continual training
+        return 3 * (self.d_in * self.d_hidden + self.d_hidden * self.d_out)
+
+
+class AGMPBaseline(DenseMLPBaseline):
+    """Astrocyte-Gated Metabolic Plasticity ANN (neuron-level slow metabolic gate without dendritic branches
+    or Substrate 2 associative keys). Tests whether neuron-level astrocyte gating alone suffices."""
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        d_out: int,
+        alpha_g: float = 10.0,
+        alpha_spend: float = 0.03,
+        alpha_rec: float = 0.002,
+        slow_update_every: int = 5,
+    ) -> None:
+        super().__init__(d_in, d_hidden, d_out)
+        self.alpha_g = alpha_g
+        self.alpha_spend = alpha_spend
+        self.alpha_rec = alpha_rec
+        self.slow_update_every = slow_update_every
+
+        self.register_buffer("energy", torch.ones(d_hidden))
+        self.register_buffer("act_ema", torch.zeros(d_hidden))
+        self.register_buffer("_gamma", torch.ones(d_hidden))
+        self._step_int: int = 0
+
+    @torch.no_grad()
+    def post_backward_gate(self) -> None:
+        g = self._gamma
+        if self.fc1.weight.grad is not None:
+            self.fc1.weight.grad.mul_(g.unsqueeze(1))
+        if self.fc1.bias.grad is not None:
+            self.fc1.bias.grad.mul_(g)
+        if self.fc2.weight.grad is not None:
+            self.fc2.weight.grad.mul_(g.unsqueeze(0))
+
+    @torch.no_grad()
+    def post_step_update(self) -> None:
+        self._step_int += 1
+        if self._step_int % self.slow_update_every != 0 or self._last_h is None:
+            return
+        act = self._last_h.abs().mean(dim=0)
+        self.act_ema.mul_(0.9).add_(0.1 * act)
+        act_norm = (self.act_ema / self.act_ema.mean().clamp(min=1e-6)).clamp(0.0, 2.0) / 2.0
+        self.energy.sub_(self.alpha_spend * act_norm).add_(self.alpha_rec * (1.0 - act_norm)).clamp_(0.0, 1.0)
+        score = 0.6 * (self.energy - 0.5) + 0.4 * (self.energy - self.energy.mean()) - 0.05
+        self._gamma.copy_(torch.sigmoid(self.alpha_g * score))
+
+
+class CosineNCMBaseline(ContinualModelBase):
+    """Critical Anti-Metaphor Control for MGDAN Substrate 2:
+    Nearest-Class-Mean (NCM) using the EXACT same unit-norm EMA key mechanism as MGDAN,
+    but with ZERO dendritic branches, ZERO metabolic plasticity gate, and ZERO discriminative weights.
+    """
+
+    def __init__(self, d_in: int, d_out: int, ema_lr: float = 0.15, scale: float = 15.0) -> None:
+        super().__init__()
+        self.d_in = d_in
+        self.d_out = d_out
+        self.ema_lr = ema_lr
+        self.scale = scale
+        # Dummy 1-param temperature so AdamW optimizer works seamlessly without empty-param error
+        self.logit_scale = nn.Parameter(torch.tensor(scale))
+        self.register_buffer("class_keys", torch.zeros(d_out, d_in))
+        self.register_buffer("class_seen", torch.zeros(d_out))
+        self._last_h: Optional[torch.Tensor] = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_norm = F.normalize(x, dim=-1, eps=1e-6)
+        self._last_h = x_norm.detach()
+        sim = F.linear(x_norm, self.class_keys)
+        unseen_penalty = torch.where(
+            self.class_seen > 0.5,
+            torch.zeros_like(self.class_seen),
+            torch.full_like(self.class_seen, -10.0),
+        )
+        return self.logit_scale.clamp(min=1.0, max=30.0) * (sim + unseen_penalty.unsqueeze(0))
+
+    @torch.no_grad()
+    def update_prototypes(self, x: torch.Tensor, y: torch.Tensor) -> None:
+        x_norm = F.normalize(x, dim=-1, eps=1e-6)
+        for c in y.unique():
+            c_idx = int(c.item())
+            mask = y == c
+            centroid = F.normalize(x_norm[mask].mean(dim=0), dim=-1, eps=1e-6)
+            if self.class_seen[c_idx] < 0.5:
+                self.class_keys[c_idx] = centroid
+                self.class_seen[c_idx] = 1.0
+            else:
+                updated = (1.0 - self.ema_lr) * self.class_keys[c_idx] + self.ema_lr * centroid
+                self.class_keys[c_idx] = F.normalize(updated, dim=-1, eps=1e-6)
+
+    def get_last_hidden(self) -> Optional[torch.Tensor]:
+        return self._last_h
+
+    def flops_per_sample(self) -> int:
+        return 2 * self.d_in * self.d_out
+
+    def effective_synops_per_sample(self, act_sparsity: float) -> float:
+        return float(self.d_in * self.d_out)
+
+
+class ConvStem(nn.Module):
+    """Lightweight 3-block GroupNorm ConvStem for from-scratch Split CIFAR-100 (3x32x32 -> 512-D).
+    Uses GroupNorm (task- & batch-invariant) instead of BatchNorm (which suffers continual drift)."""
+
+    def __init__(self, in_ch: int = 3, out_dim: int = 512) -> None:
+        super().__init__()
+        self.out_dim = out_dim
+        self.net = nn.Sequential(
+            nn.Conv2d(in_ch, 32, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, 32),
+            nn.SiLU(inplace=True),
+            nn.MaxPool2d(2),  # 16x16
+            nn.Conv2d(32, 64, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, 64),
+            nn.SiLU(inplace=True),
+            nn.MaxPool2d(2),  # 8x8
+            nn.Conv2d(64, 128, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, 128),
+            nn.SiLU(inplace=True),
+            nn.MaxPool2d(2),  # 4x4
+            nn.AdaptiveAvgPool2d((2, 2)),  # 128 * 2 * 2 = 512
+        )
+        self.out_norm = nn.LayerNorm(out_dim, elementwise_affine=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.out_norm(self.net(x).flatten(1))
+
+    def flops_per_sample(self) -> int:
+        # Conv1: 3*32*9*32*32, Conv2: 32*64*9*16*16, Conv3: 64*128*9*8*8 (x2 for MAC->FLOP)
+        c1 = 2 * 3 * 32 * 9 * 32 * 32
+        c2 = 2 * 32 * 64 * 9 * 16 * 16
+        c3 = 2 * 64 * 128 * 9 * 8 * 8
+        return c1 + c2 + c3
+
+
+class DeepContinualNet(ContinualModelBase):
+    """Wraps a shared ConvStem + any ContinualModelBase head (MGDAN or SOTA CL baseline)
+    for from-scratch visual Class-IL (Split CIFAR-100).
+
+    For MGDAN (retrograde_stabilize=True): applies boundary-free Retrograde Astrocyte Syncytium
+    Stabilization, scaling ConvStem gradients by (1 - 0.85 * syncytium_load) to prevent
+    representation drift once upper MGDAN branches consolidate.
+    """
+
+    def __init__(
+        self,
+        stem: ConvStem,
+        head: ContinualModelBase,
+        retrograde_stabilize: bool = False,
+        ewc_stem_lambda: float = 0.0,
+        lwf_stem_lambda: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.stem = stem
+        self.head = head
+        self.retrograde_stabilize = retrograde_stabilize
+        self.ewc_stem_lambda = ewc_stem_lambda
+        self.lwf_stem_lambda = lwf_stem_lambda
+        self._has_stem_ewc: bool = False
+        self._has_stem_teacher: bool = False
+
+        if ewc_stem_lambda > 0.0:
+            for name, p in self.stem.named_parameters():
+                safe = name.replace(".", "_")
+                self.register_buffer(f"s_fisher_{safe}", torch.zeros_like(p))
+                self.register_buffer(f"s_star_{safe}", torch.zeros_like(p))
+        if lwf_stem_lambda > 0.0:
+            self._teacher_copy: Optional[nn.Module] = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        z = self.stem(x)
+        return self.head(z)
+
+    def compute_extra_loss(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        z = self.stem(x) if (isinstance(self.head, LwFBaseline) and self.head._has_teacher) else None
+        loss = self.head.compute_extra_loss(z if z is not None else x, logits) if not self.lwf_stem_lambda else logits.new_zeros(())
+        if self.ewc_stem_lambda > 0.0 and self._has_stem_ewc:
+            pen = logits.new_zeros(())
+            for name, p in self.stem.named_parameters():
+                safe = name.replace(".", "_")
+                pen = pen + (getattr(self, f"s_fisher_{safe}") * (p - getattr(self, f"s_star_{safe}")).pow(2)).sum()
+            loss = loss + 0.5 * self.ewc_stem_lambda * pen
+        if self.lwf_stem_lambda > 0.0 and self._has_stem_teacher and self._teacher_copy is not None:
+            with torch.no_grad():
+                t_logits = self._teacher_copy(x)
+            T = 2.0
+            p_old = F.softmax(t_logits / T, dim=-1)
+            log_p_new = F.log_softmax(logits / T, dim=-1)
+            loss = loss + self.lwf_stem_lambda * (T * T) * F.kl_div(log_p_new, p_old, reduction="batchmean")
+        return loss
+
+    @torch.no_grad()
+    def post_backward_gate(self) -> None:
+        self.head.post_backward_gate()
+        if self.retrograde_stabilize:
+            load = self.head.get_syncytium_load()
+            if load > 0.20:
+                stem_scale = max(0.25, 1.0 - 0.85 * (load - 0.20))
+                for p in self.stem.parameters():
+                    if p.grad is not None:
+                        p.grad.mul_(stem_scale)
+
+    def post_step_update(self) -> None:
+        self.head.post_step_update()
+
+    def on_task_end(self, x_task: torch.Tensor, y_task: torch.Tensor) -> None:
+        if self.lwf_stem_lambda > 0.0:
+            # Full-network LwF teacher snapshot (counted in parameters/buffers via _teacher_copy)
+            self._teacher_copy = copy.deepcopy(nn.Sequential(self.stem, self.head)).eval()
+            for p in self._teacher_copy.parameters():
+                p.requires_grad_(False)
+            self._has_stem_teacher = True
+            return
+
+        if self.ewc_stem_lambda > 0.0:
+            was_training = self.training
+            self.eval()
+            n = min(512, x_task.shape[0])
+            idx = torch.randperm(x_task.shape[0], device=x_task.device)[:n]
+            xb, yb = x_task[idx], y_task[idx]
+            f_acc = {name: torch.zeros_like(p) for name, p in self.stem.named_parameters()}
+            num_b = 0
+            for i in range(0, n, 64):
+                self.zero_grad(set_to_none=True)
+                loss = F.cross_entropy(self.forward(xb[i : i + 64]), yb[i : i + 64])
+                loss.backward()
+                for name, p in self.stem.named_parameters():
+                    if p.grad is not None:
+                        f_acc[name].add_(p.grad.detach().pow(2))
+                num_b += 1
+            with torch.no_grad():
+                for name, p in self.stem.named_parameters():
+                    safe = name.replace(".", "_")
+                    fb = getattr(self, f"s_fisher_{safe}")
+                    sb = getattr(self, f"s_star_{safe}")
+                    f_new = f_acc[name] / max(1, num_b)
+                    if self._has_stem_ewc:
+                        fb.mul_(0.9).add_(f_new)
+                    else:
+                        fb.copy_(f_new)
+                    sb.copy_(p.detach())
+            self.zero_grad(set_to_none=True)
+            self._has_stem_ewc = True
+            self.train(was_training)
+
+        with torch.no_grad():
+            z_task = self.stem(x_task[:512])
+        self.head.on_task_end(z_task, y_task[:512])
+
+    def get_last_hidden(self) -> Optional[torch.Tensor]:
+        return self.head.get_last_hidden()
+
+    def flops_per_sample(self) -> int:
+        base = self.stem.flops_per_sample() + self.head.flops_per_sample()
+        return int(1.5 * base) if self.lwf_stem_lambda > 0.0 else base
+
+    def effective_synops_per_sample(self, act_sparsity: float) -> float:
+        return 0.5 * float(self.stem.flops_per_sample()) + self.head.effective_synops_per_sample(act_sparsity)
 
 
 def match_mlp_hidden(target_params: int, d_in: int, d_out: int, is_swiglu: bool = False) -> int:

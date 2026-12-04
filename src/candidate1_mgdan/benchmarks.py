@@ -1,10 +1,13 @@
-"""Unified Benchmark Runner for Candidate 1 (MGDAN).
+"""Unified 5-Seed SOTA Benchmark Runner for Candidate 1 (MGDAN).
 
-Supports:
-- `split_fmnist`: Strict Replay-Free Split Fashion-MNIST (5 tasks x 2 classes, 10-way Class-IL, zero Task-ID)
-- `permuted_mnist`: Long-Horizon Permuted MNIST (100-200 tasks, Plasticity + Anchor Retention, zero Task-ID)
+Supports 3 Survival Benchmarks:
+1. `split_fmnist`: Strict Replay-Free Split Fashion-MNIST (5 tasks x 2 classes, 10-way Class-IL, raw pixels)
+2. `split_cifar100`: Strict Replay-Free Split CIFAR-100 From Scratch (10 tasks x 10 classes, 100-way Class-IL,
+   ConvStem + Head, ZERO pretrained weights, ZERO replay, ZERO Task-ID)
+3. `permuted_mnist`: Long-Horizon Permuted MNIST (100-200 tasks, Plasticity + Anchor Retention, zero Task-ID)
 
-Reports full 4-axis Pareto + NeuroBench Effective SynOps + Dormant % + Effective Rank + 95% CI & Welch p-value.
+Compares MGDAN against parameter- & FLOP-matched SOTA CL & Anti-Metaphor baselines:
+Dense, CBP (Nature 2024), Online_EWC, LwF, AGMP_ANN, Cosine_NCM (Substrate-2 Anti-Metaphor), AblA_NoMeta.
 """
 
 from __future__ import annotations
@@ -21,10 +24,15 @@ import torch.nn.functional as F
 from torchvision import datasets
 
 from .baselines import (
+    AGMPBaseline,
     CBPBaseline,
     ContinualModelBase,
+    ConvStem,
+    CosineNCMBaseline,
+    DeepContinualNet,
     DenseMLPBaseline,
-    SwiGLUSnPBaseline,
+    LwFBaseline,
+    OnlineEWCBaseline,
     match_mlp_hidden,
 )
 from .config import MGDANConfig
@@ -56,21 +64,110 @@ def load_flat_dataset(
     return X_tr, y_tr, X_te, y_te
 
 
-def build_models(cfg: MGDANConfig, device: torch.device) -> Dict[str, ContinualModelBase]:
+def load_cifar100_dataset(
+    data_dir: str, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Load CIFAR-100 directly onto GPU as float32 NCHW tensors [N, 3, 32, 32] (fits in ~600 MB VRAM)."""
+    train_ds = datasets.CIFAR100(root=data_dir, train=True, download=True)
+    test_ds = datasets.CIFAR100(root=data_dir, train=False, download=True)
+
+    X_tr = torch.from_numpy(train_ds.data).permute(0, 3, 1, 2).float() / 255.0
+    X_te = torch.from_numpy(test_ds.data).permute(0, 3, 1, 2).float() / 255.0
+    mean = X_tr.mean(dim=(0, 2, 3), keepdim=True)
+    std = X_tr.std(dim=(0, 2, 3), keepdim=True).clamp(min=1e-6)
+    X_tr = ((X_tr - mean) / std).to(device)
+    X_te = ((X_te - mean) / std).to(device)
+    y_tr = torch.tensor(train_ds.targets, dtype=torch.long, device=device)
+    y_te = torch.tensor(test_ds.targets, dtype=torch.long, device=device)
+    return X_tr, y_tr, X_te, y_te
+
+
+def build_flat_models(cfg: MGDANConfig, device: torch.device) -> Dict[str, ContinualModelBase]:
     mgdan = MGDANLayer(cfg).to(device)
     target_params = mgdan.memory_audit()["total_trainable"]
-
     h_dense = match_mlp_hidden(target_params, cfg.d_in, cfg.d_out, is_swiglu=False)
-    h_swiglu = match_mlp_hidden(target_params, cfg.d_in, cfg.d_out, is_swiglu=True)
     cfg_no_meta = MGDANConfig(**{**asdict(cfg), "use_metabolic_gate": False, "use_rejuvenation": False})
 
     return {
         "Dense_MLP": DenseMLPBaseline(cfg.d_in, h_dense, cfg.d_out).to(device),
-        "SwiGLU_SnP": SwiGLUSnPBaseline(cfg.d_in, h_swiglu, cfg.d_out, shrink=1e-3, noise_std=1e-3).to(device),
         "CBP_MLP": CBPBaseline(cfg.d_in, h_dense, cfg.d_out, replacement_rate=5e-3, maturity_threshold=50).to(device),
+        "Online_EWC": OnlineEWCBaseline(cfg.d_in, h_dense, cfg.d_out, ewc_lambda=400.0).to(device),
+        "LwF_MLP": LwFBaseline(cfg.d_in, h_dense, cfg.d_out, kd_lambda=2.0).to(device),
+        "AGMP_ANN": AGMPBaseline(cfg.d_in, h_dense, cfg.d_out).to(device),
+        "Cosine_NCM": CosineNCMBaseline(cfg.d_in, cfg.d_out).to(device),
         "AblA_NoMeta": MGDANLayer(cfg_no_meta, snp_shrink=1e-3, snp_noise=1e-3).to(device),
         "MGDAN": mgdan,
     }
+
+
+def build_cifar100_models(device: torch.device) -> Dict[str, ContinualModelBase]:
+    """Build parameter-matched ConvStem + Head models for from-scratch Split CIFAR-100 (100 classes)."""
+    d_in, d_hidden, d_out = 512, 1024, 100
+    # 40 branches * 20 = 800 + 224 plastic = 1024 (10 consolidated slots + strong 224-D plastic residual)
+    cfg = MGDANConfig(
+        d_in=d_in,
+        d_hidden=d_hidden,
+        d_out=d_out,
+        num_branches=40,
+        d_plastic=224,
+        top_k_branches=4,
+        alpha_spend=0.025,
+    )
+    mgdan_head = MGDANLayer(cfg)
+    target_head_params = mgdan_head.memory_audit()["total_trainable"]
+    h_dense = match_mlp_hidden(target_head_params, d_in, d_out, is_swiglu=False)
+    cfg_no_meta = MGDANConfig(**{**asdict(cfg), "use_metabolic_gate": False, "use_rejuvenation": False})
+
+    return {
+        "Dense_Conv": DeepContinualNet(ConvStem(3, d_in), DenseMLPBaseline(d_in, h_dense, d_out)).to(device),
+        "CBP_Conv": DeepContinualNet(
+            ConvStem(3, d_in), CBPBaseline(d_in, h_dense, d_out, replacement_rate=5e-3, maturity_threshold=50)
+        ).to(device),
+        "Online_EWC": DeepContinualNet(
+            ConvStem(3, d_in),
+            OnlineEWCBaseline(d_in, h_dense, d_out, ewc_lambda=400.0),
+            ewc_stem_lambda=400.0,
+        ).to(device),
+        "LwF_Conv": DeepContinualNet(
+            ConvStem(3, d_in),
+            DenseMLPBaseline(d_in, h_dense, d_out),
+            lwf_stem_lambda=2.0,
+        ).to(device),
+        "AGMP_Conv": DeepContinualNet(ConvStem(3, d_in), AGMPBaseline(d_in, h_dense, d_out)).to(device),
+        "Cosine_NCM": DeepContinualNet(ConvStem(3, d_in), CosineNCMBaseline(d_in, d_out)).to(device),
+        "AblA_NoMeta": DeepContinualNet(
+            ConvStem(3, d_in), MGDANLayer(cfg_no_meta, snp_shrink=1e-3, snp_noise=1e-3)
+        ).to(device),
+        "MGDAN_Conv": DeepContinualNet(ConvStem(3, d_in), mgdan_head, retrograde_stabilize=True).to(device),
+    }
+
+
+def _train_step(
+    model: ContinualModelBase,
+    optimizer: torch.optim.Optimizer,
+    xb: torch.Tensor,
+    yb: torch.Tensor,
+) -> None:
+    if isinstance(model, CosineNCMBaseline):
+        model.update_prototypes(xb, yb)
+        return
+    if isinstance(model, DeepContinualNet) and isinstance(model.head, CosineNCMBaseline):
+        optimizer.zero_grad(set_to_none=True)
+        z = model.stem(xb)
+        model.head.update_prototypes(z.detach(), yb)
+        logits = model.head(z)
+        loss = F.cross_entropy(logits, yb)
+        loss.backward()
+        optimizer.step()
+        return
+
+    optimizer.zero_grad(set_to_none=True)
+    logits = model(xb)
+    loss = F.cross_entropy(logits, yb) + model.compute_extra_loss(xb, logits)
+    loss.backward()
+    model.post_backward_gate()
+    optimizer.step()
+    model.post_step_update()
 
 
 def eval_permuted_mnist(
@@ -100,13 +197,11 @@ def eval_permuted_mnist(
             idx = torch.randint(0, n_tr, (batch_size,), device=device)
             xb = X_tr[idx][:, perm]
             yb = y_tr[idx]
-            optimizer.zero_grad(set_to_none=True)
-            loss = F.cross_entropy(model(xb), yb)
-            loss.backward()
-            model.post_backward_gate()
-            optimizer.step()
-            model.post_step_update()
+            _train_step(model, optimizer, xb, yb)
             total_steps += 1
+
+        # Task-boundary consolidation hook (used ONLY by Online_EWC / LwF; no-op for MGDAN!)
+        model.on_task_end(X_tr[:512][:, perm], y_tr[:512])
 
         model.eval()
         with torch.no_grad():
@@ -151,41 +246,41 @@ def eval_permuted_mnist(
     }
 
 
-def eval_split_fmnist(
+def eval_split_class_il(
     model: ContinualModelBase,
     X_tr: torch.Tensor,
     y_tr: torch.Tensor,
     X_te: torch.Tensor,
     y_te: torch.Tensor,
+    num_tasks: int,
+    classes_per_task: int,
     steps_per_task: int = 120,
     batch_size: int = 128,
     lr: float = 2e-3,
     device: torch.device = torch.device("cuda"),
 ) -> Dict[str, float]:
-    """Strict Replay-Free Split Fashion-MNIST (5 tasks x 2 classes, 10-way Class-IL, zero Task-ID)."""
+    """Strict Replay-Free Class-IL evaluator (works for both Split Fashion-MNIST and Split CIFAR-100)."""
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
-    task_splits = [(0, 1), (2, 3), (4, 5), (6, 7), (8, 9)]
+    task_splits = [
+        (t * classes_per_task, (t + 1) * classes_per_task) for t in range(num_tasks)
+    ]
     total_steps = 0
 
     if device.type == "cuda":
         torch.cuda.synchronize()
     t0 = time.perf_counter()
 
-    for c0, c1 in task_splits:
-        mask = (y_tr == c0) | (y_tr == c1)
+    for c_lo, c_hi in task_splits:
+        mask = (y_tr >= c_lo) & (y_tr < c_hi)
         Xt, yt = X_tr[mask], y_tr[mask]
         n = Xt.shape[0]
         model.train()
         for _ in range(steps_per_task):
             idx = torch.randint(0, n, (batch_size,), device=device)
-            optimizer.zero_grad(set_to_none=True)
-            logits = model(Xt[idx])
-            loss = F.cross_entropy(logits, yt[idx])
-            loss.backward()
-            model.post_backward_gate()
-            optimizer.step()
-            model.post_step_update()
+            _train_step(model, optimizer, Xt[idx], yt[idx])
             total_steps += 1
+        # Task-boundary consolidation hook (used ONLY by Online_EWC / LwF; no-op for MGDAN!)
+        model.on_task_end(Xt[:512], yt[:512])
 
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -195,13 +290,18 @@ def eval_split_fmnist(
     per_task_acc: List[float] = []
     eval_hiddens: List[torch.Tensor] = []
     with torch.no_grad():
-        for c0, c1 in task_splits:
-            mask = (y_te == c0) | (y_te == c1)
-            preds = model(X_te[mask]).argmax(dim=-1)
-            per_task_acc.append(float((preds == y_te[mask]).float().mean().item()))
+        for c_lo, c_hi in task_splits:
+            mask = (y_te >= c_lo) & (y_te < c_hi)
+            X_eval, y_eval = X_te[mask], y_te[mask]
+            # Evaluate in chunks of 512 to stay well within 4 GB VRAM on CIFAR-100
+            preds_list = []
+            for i in range(0, X_eval.shape[0], 512):
+                preds_list.append(model(X_eval[i : i + 512]).argmax(dim=-1))
+            preds = torch.cat(preds_list, dim=0)
+            per_task_acc.append(float((preds == y_eval).float().mean().item()))
             h = model.get_last_hidden()
             if h is not None:
-                eval_hiddens.append(h[:256])
+                eval_hiddens.append(h[:128])
 
     h_cat = torch.cat(eval_hiddens, dim=0) if eval_hiddens else None
     avg_class_il = sum(per_task_acc) / len(per_task_acc)
@@ -230,18 +330,44 @@ def run_benchmark(
     num_tasks: int,
     steps_per_task: int,
     data_dir: str,
-    save_prefix: str = "canonical",
+    save_prefix: str = "phase_a2",
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[MGDAN Canonical Benchmark: {benchmark}] Device: {device} | H=1024 | Seeds: {num_seeds}")
+    print(f"[MGDAN Phase A2 Benchmark: {benchmark}] Device: {device} | Seeds: {num_seeds} | Tasks: {num_tasks}")
 
-    ds_name = "mnist" if benchmark == "permuted_mnist" else "fmnist"
-    X_tr, y_tr, X_te, y_te = load_flat_dataset(ds_name, data_dir, device)
+    if benchmark == "split_cifar100":
+        X_tr, y_tr, X_te, y_te = load_cifar100_dataset(data_dir, device)
+    else:
+        ds_name = "mnist" if benchmark == "permuted_mnist" else "fmnist"
+        X_tr, y_tr, X_te, y_te = load_flat_dataset(ds_name, data_dir, device)
 
     cfg = MGDANConfig(d_in=784, d_hidden=1024, d_out=10, num_branches=28, d_plastic=128, top_k_branches=4)
-    all_runs: Dict[str, List[Dict[str, float]]] = {}
 
+    # Atomic per-(seed, model) checkpoint for crash-safe resume
+    out_dir = os.path.join("research", "candidate1_dendritic_astrocyte")
+    os.makedirs(out_dir, exist_ok=True)
+    ckpt_path = os.path.join(out_dir, f"{save_prefix}_{benchmark}_progress.json")
+    completed: Dict[str, Dict[str, Dict[str, float]]] = {}
+    if os.path.exists(ckpt_path):
+        try:
+            with open(ckpt_path, "r", encoding="utf-8") as f:
+                completed = json.load(f)
+            n_done = sum(len(v) for v in completed.values())
+            print(f"  [Resume] Loaded {n_done} completed (seed, model) runs from {ckpt_path}", flush=True)
+        except Exception:
+            completed = {}
+
+    def _save_progress() -> None:
+        tmp_path = ckpt_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(completed, f, indent=2)
+        os.replace(tmp_path, ckpt_path)
+
+    all_runs: Dict[str, List[Dict[str, float]]] = {}
     for seed in range(num_seeds):
+        seed_key = str(seed)
+        completed.setdefault(seed_key, {})
+
         torch.manual_seed(seed)
         if device.type == "cuda":
             torch.cuda.manual_seed_all(seed)
@@ -251,18 +377,37 @@ def run_benchmark(
             g = torch.Generator(device="cpu").manual_seed(seed + 5000)
             perms = [torch.randperm(784, generator=g).to(device) for _ in range(num_tasks)]
 
-        models = build_models(cfg, device)
+        models = build_cifar100_models(device) if benchmark == "split_cifar100" else build_flat_models(cfg, device)
         for name, model in models.items():
+            if name in completed[seed_key]:
+                res = completed[seed_key][name]
+                all_runs.setdefault(name, []).append(res)
+                continue
+
             torch.manual_seed(seed + 100)
             if benchmark == "permuted_mnist":
                 res = eval_permuted_mnist(model, X_tr, y_tr, X_te, y_te, perms, steps_per_task=steps_per_task, device=device)
+            elif benchmark == "split_cifar100":
+                res = eval_split_class_il(
+                    model, X_tr, y_tr, X_te, y_te, num_tasks=10, classes_per_task=10,
+                    steps_per_task=steps_per_task, lr=1.5e-3, device=device,
+                )
             else:
-                res = eval_split_fmnist(model, X_tr, y_tr, X_te, y_te, steps_per_task=steps_per_task, device=device)
+                res = eval_split_class_il(
+                    model, X_tr, y_tr, X_te, y_te, num_tasks=5, classes_per_task=2,
+                    steps_per_task=steps_per_task, lr=2e-3, device=device,
+                )
+            completed[seed_key][name] = res
             all_runs.setdefault(name, []).append(res)
+            _save_progress()
+            metric_key = "dual_harmonic" if benchmark == "permuted_mnist" else "class_il_avg"
+            print(f"  [Seed {seed + 1}/{num_seeds}] {name:<13} -> {metric_key}={res[metric_key]*100:5.1f}% ({res['ms_per_step']:.2f} ms/step)", flush=True)
+        print(f"  Completed seed {seed + 1}/{num_seeds}", flush=True)
 
     summary: Dict[str, Dict[str, float]] = {}
+    mgdan_key = "MGDAN_Conv" if benchmark == "split_cifar100" else "MGDAN"
     primary_key = "dual_harmonic" if benchmark == "permuted_mnist" else "class_il_avg"
-    mgdan_primary = [r[primary_key] for r in all_runs["MGDAN"]]
+    mgdan_primary = [r[primary_key] for r in all_runs[mgdan_key]]
 
     for name, runs in all_runs.items():
         agg: Dict[str, float] = {}
@@ -271,29 +416,29 @@ def run_benchmark(
             agg[f"{k}_mean"] = mean
             agg[f"{k}_std"] = std
             agg[f"{k}_ci95"] = ci95
-        agg["p_vs_mgdan"] = 1.0 if name == "MGDAN" else welch_t_test_pvalue(mgdan_primary, [r[primary_key] for r in runs])
+        agg["p_vs_mgdan"] = 1.0 if name == mgdan_key else welch_t_test_pvalue(mgdan_primary, [r[primary_key] for r in runs])
         summary[name] = agg
 
     if benchmark == "permuted_mnist":
-        print("\n| Model | Early P. | Late P. | Anchor Ret. | Dual Harmonic | p vs MGDAN | ms/step | Mem (MB) | Eff.SynOps(K) | Act.Spars | Dormant | Eff.Rank |")
+        print("\n| Model | Early P. | Late P. | Anchor Ret. | Dual Harmonic (95% CI) | p vs MGDAN | ms/step | Mem (MB) | Eff.SynOps(K) | Act.Spars | Dormant | Eff.Rank |")
         print("| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |")
         for name, a in summary.items():
             print(
                 f"| {name:<13} | {a['early_plasticity_mean']*100:5.1f}% "
                 f"| {a['late_plasticity_mean']*100:5.1f}±{a['late_plasticity_std']*100:3.1f}% "
                 f"| {a['anchor_retention_mean']*100:5.1f}±{a['anchor_retention_std']*100:3.1f}% "
-                f"| **{a['dual_harmonic_mean']*100:5.1f}±{a['dual_harmonic_std']*100:3.1f}%** "
+                f"| **{a['dual_harmonic_mean']*100:5.1f}±{a['dual_harmonic_ci95']*100:3.1f}%** "
                 f"| {a['p_vs_mgdan']:8.2e} "
                 f"| {a['ms_per_step_mean']:6.3f} | {a['total_mem_kb_mean']/1024.0:6.2f} "
                 f"| {a['eff_synops_mean']/1e3:8.1f} | {a['act_sparsity_mean']*100:5.1f}% "
                 f"| {a['dormant_ratio_mean']*100:5.1f}% | {a['effective_rank_mean']:6.1f} |"
             )
     else:
-        print("\n| Model | Class-IL Avg (10-way) | Old Tasks Ret (T0-3) | Last Task (T4) | p vs MGDAN | ms/step | Mem (MB) | Eff.SynOps(K) | Act.Spars | Dormant | Eff.Rank |")
+        print("\n| Model | Class-IL Avg (95% CI) | Old Tasks Ret | Last Task | p vs MGDAN | ms/step | Mem (MB) | Eff.SynOps(K) | Act.Spars | Dormant | Eff.Rank |")
         print("| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |")
         for name, a in summary.items():
             print(
-                f"| {name:<13} | **{a['class_il_avg_mean']*100:5.1f}±{a['class_il_avg_std']*100:3.1f}%** "
+                f"| {name:<13} | **{a['class_il_avg_mean']*100:5.1f}±{a['class_il_avg_ci95']*100:3.1f}%** "
                 f"| {a['old_tasks_ret_mean']*100:5.1f}±{a['old_tasks_ret_std']*100:3.1f}% "
                 f"| {a['last_task_acc_mean']*100:5.1f}% "
                 f"| {a['p_vs_mgdan']:8.2e} "
@@ -311,11 +456,16 @@ def run_benchmark(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--benchmark", type=str, choices=["permuted_mnist", "split_fmnist"], required=True)
-    parser.add_argument("--seeds", type=int, default=3)
-    parser.add_argument("--tasks", type=int, default=100)
-    parser.add_argument("--steps", type=int, default=40)
+    parser.add_argument(
+        "--benchmark",
+        type=str,
+        choices=["permuted_mnist", "split_fmnist", "split_cifar100"],
+        required=True,
+    )
+    parser.add_argument("--seeds", type=int, default=5)
+    parser.add_argument("--tasks", type=int, default=200)
+    parser.add_argument("--steps", type=int, default=120)
     parser.add_argument("--data_dir", type=str, default="data")
-    parser.add_argument("--save_prefix", type=str, default="canonical")
+    parser.add_argument("--save_prefix", type=str, default="phase_a2")
     args = parser.parse_args()
     run_benchmark(args.benchmark, args.seeds, args.tasks, args.steps, args.data_dir, args.save_prefix)

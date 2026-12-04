@@ -55,12 +55,10 @@ class MGDANLayer(ContinualModelBase):
         nn.init.uniform_(self.W_slow, -bound, bound)
 
         # Per-branch somatic readout W_soma in R^{B x C x d_b}, bias-free.
-        # Initialized positive to avoid initial dead-ReLU, then unconstrained in sign for intrabranch discriminability.
+        # Zero-mean symmetric init scaled by 1/sqrt(d_b) (since sum(gate) == 1) cancels
+        # unseen-class gradient sum in expectation while Softplus(y_b) preserves 0% cross-task veto.
         self.W_soma = nn.Parameter(torch.empty(B, d_out, d_b))
-        if cfg.use_branch_excitatory:
-            nn.init.uniform_(self.W_soma, 0.0, 1.0 / math.sqrt(B * d_b))
-        else:
-            nn.init.uniform_(self.W_soma, -1.0 / math.sqrt(B * d_b), 1.0 / math.sqrt(B * d_b))
+        nn.init.uniform_(self.W_soma, -1.0 / math.sqrt(d_b), 1.0 / math.sqrt(d_b))
 
         # === Novelty-Gated Plastic Residual Pathway (parameter-matched inside H) ===
         if self.d_plastic > 0:
@@ -86,6 +84,7 @@ class MGDANLayer(ContinualModelBase):
         self.register_buffer("locked_res_ema", torch.tensor(0.5))
         self._has_res_ema: bool = False
         self._bank_saturated: bool = False
+        self._syncytium_load: float = 0.0
 
         # Precomputed zero-sync routing biases (refreshed strictly at slow-stride ticks!)
         self.register_buffer("_cached_gamma", torch.ones(B))
@@ -139,8 +138,9 @@ class MGDANLayer(ContinualModelBase):
         uncomm_rank = uncommitted.long().cumsum(dim=0)
         allowed = committed_mask | (uncommitted & (uncomm_rank <= need_t))
 
-        # Single scalar check at slow-stride tick for post-saturation plastic residual
+        # Single scalar check at slow-stride tick for post-saturation plastic residual & retrograde stem scaling
         self._bank_saturated = bool((~uncommitted.any() & (n_open_t < self.top_k)).item())
+        self._syncytium_load = float((1.0 - E.mean()).item())
 
         refrac = self.cfg.meta_diversion * (E - 0.5)
         disallowed = torch.where(allowed, torch.zeros_like(E), torch.full_like(E, -10.0))
@@ -148,24 +148,28 @@ class MGDANLayer(ContinualModelBase):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         N = x.shape[0]
-        x_norm = F.normalize(x, dim=-1, eps=1e-6)  # [N, d_in]
 
-        # 1. Substrate 2: Scale-invariant Associative Key Resonance (ZERO CUDA sync!)
-        sim = F.linear(x_norm, self.keys)  # [N, B] in [-1, 1]
-        if self.training:
-            router_logits = sim + self._cached_train_bias.unsqueeze(0)
-        else:
-            router_logits = sim + self._cached_eval_bias.unsqueeze(0)
+        # 1. Substrate 2: Detached Scale-Invariant Associative Key Resonance (ZERO backprop into stem!)
+        # Strictly enforces Dual-Substrate Separation: routing reads x without collapsing upstream features.
+        with torch.no_grad():
+            x_det = x.detach()
+            x_centered = x_det - x_det.mean(dim=-1, keepdim=True)
+            x_norm = F.normalize(x_centered, dim=-1, eps=1e-6)  # [N, d_in]
+            sim = F.linear(x_norm, self.keys)  # [N, B] in [-1, 1]
+            if self.training:
+                router_logits = sim + self._cached_train_bias.unsqueeze(0)
+            else:
+                router_logits = sim + self._cached_eval_bias.unsqueeze(0)
 
-        # Sparse Top-k dendritic branch selection
-        topk_vals, topk_idx = torch.topk(router_logits, k=self.top_k, dim=-1)
-        topk_weights = F.softmax(topk_vals * self.cfg.route_temp, dim=-1)
-        gate = torch.zeros_like(router_logits)
-        gate.scatter_(1, topk_idx, topk_weights)  # [N, B]
+            # Sparse Top-k dendritic branch selection
+            topk_vals, topk_idx = torch.topk(router_logits, k=self.top_k, dim=-1)
+            topk_weights = F.softmax(topk_vals * self.cfg.route_temp, dim=-1)
+            gate = torch.zeros_like(router_logits)
+            gate.scatter_(1, topk_idx, topk_weights)  # [N, B]
 
         # 2. Substrate 1: Single cuBLAS GEMM + Branch-Local Excitatory Readout
         z_b = F.linear(x, self.W_slow).view(N, self.B, self.d_b) + self.bias_b.unsqueeze(0)
-        h_b = F.relu(z_b)  # [N, B, d_b]
+        h_b = F.silu(z_b)  # [N, B, d_b]
 
         # Batched GEMM per branch: [B, N, d_b] @ [B, d_b, C] -> [N, B, C]
         y_b = torch.bmm(h_b.transpose(0, 1), self.W_soma.transpose(1, 2)).transpose(0, 1)
@@ -178,10 +182,11 @@ class MGDANLayer(ContinualModelBase):
 
         # 3. Novelty-Gated Plastic Residual Pathway (active ONLY after branch bank saturates)
         if self.plastic_fc1 is not None and self.plastic_fc2 is not None and self._bank_saturated:
-            s_max = sim.max(dim=-1, keepdim=True).values  # [N, 1]
-            nu = torch.sigmoid(
-                self.cfg.novelty_beta * (self.cfg.novelty_thresh * self.locked_res_ema - s_max)
-            )
+            with torch.no_grad():
+                s_max = sim.max(dim=-1, keepdim=True).values  # [N, 1]
+                nu = torch.sigmoid(
+                    self.cfg.novelty_beta * (self.cfg.novelty_thresh * self.locked_res_ema - s_max)
+                )
             h_p = F.silu(self.plastic_fc1(x))
             y_p = self.plastic_fc2(h_p)
             y = (1.0 - nu) * y_mgdan + nu * y_p
@@ -318,6 +323,9 @@ class MGDANLayer(ContinualModelBase):
 
     def get_last_hidden(self) -> Optional[torch.Tensor]:
         return self._last_h_flat
+
+    def get_syncytium_load(self) -> float:
+        return self._syncytium_load
 
     def memory_audit(self) -> Dict[str, int]:
         main_weights = sum(p.numel() for p in self.parameters())
