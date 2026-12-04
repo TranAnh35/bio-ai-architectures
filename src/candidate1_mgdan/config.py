@@ -1,4 +1,8 @@
-"""Canonical configuration for Candidate 1 (MGDAN) and its Anti-Metaphor ablations."""
+"""Canonical configuration for MGDAN v3 (Unified Tripartite Architecture).
+
+Strictly minimal (Rule 3): removes empirically harmful Cx43 syncytium offset and weak MEGF10
+rejuvenation, and embeds the exact slow astrocyte Ca2+ integrator tau_a validated on Rupprecht 2024.
+"""
 
 from dataclasses import dataclass
 
@@ -12,34 +16,34 @@ class MGDANConfig:
 
     # Dual-substrate dendritic-astrocyte geometry
     num_branches: int = 28           # Consolidated MGDAN branches (28 * 32 = 896)
-    d_plastic: int = 128             # Novelty-gated plastic residual width (896 + 128 = 1024 total)
+    d_plastic: int = 128             # Optional post-saturation plastic residual width (0 to disable)
     top_k_branches: int = 4
     route_temp: float = 15.0         # Sharpening temperature for cosine key routing
     meta_diversion: float = 1.2      # Astrocyte metabolic refractory bias during training
-    use_branch_excitatory: bool = True   # Branch-local signed discriminability + ReLU(y_b) zero cross-task veto
-    use_plastic_residual: bool = True    # Novelty-gated plastic pathway for post-saturation continual streams
-    novelty_thresh: float = 0.65     # Fraction of locked_res_ema below which an input is deemed novel
+    use_branch_excitatory: bool = True   # Branch-local signed discriminability + Softplus(y_b) zero veto
+    use_plastic_residual: bool = True    # Novelty-gated plastic overflow for post-saturation streams
+    novelty_thresh: float = 0.65     # Fraction of locked_res_ema below which input is novel
     novelty_beta: float = 15.0       # Steepness of novelty gate sigmoid
 
-    # Slow timescale & homeostatic syncytium dynamics (boundary-free, task-ID-free)
+    # Unified slow-timescale astrocyte & competitive sub-manifold key dynamics
     slow_update_every: int = 5
+    tau_a: float = 10.0              # Embedded slow astrocyte Ca2+ integrator (matches Rupprecht 2024!)
     tau_u: float = 10.0
-    key_ema_lr: float = 0.20         # Online Hebbian/EMA rate for associative keys K_b
-    alpha_g: float = 12.0            # Steepness of metabolic plasticity lock
-    delta_spare: float = -0.05       # Homeostatic offset
-    alpha_spend: float = 0.045       # Metabolic depletion rate (calibrated for ~100 steps before lock)
-    alpha_rec: float = 0.002         # Slow recovery so locked anchor branches stay protected
-    theta_rejuv: float = 0.08        # Relative utility threshold for targeted branch rejuvenation
-    rejuv_cooldown: int = 20
+    key_ema_lr: float = 0.20         # Online spherical centroid EMA rate
+    key_repulsion: float = 0.08      # Lateral orthogonality repulsion among plastic keys
+    key_rep_margin: float = 0.25     # Cosine margin above which plastic keys repel each other
+    alpha_g: float = 12.0            # Steepness of local metabolic plasticity lock
+    theta_e: float = 0.55            # Pure local metabolic lock threshold (no Cx43 E - E.mean())
+    alpha_spend: float = 0.045       # Metabolic depletion rate driven by embedded astro_ca a_b(t)
+    alpha_rec: float = 0.001         # Very slow idle recovery
     eps_dormant: float = 1e-2
 
-    # Clean Anti-Metaphor ablation switches
+    # Clean Anti-Metaphor ablation switch
     use_metabolic_gate: bool = True
-    use_rejuvenation: bool = True
 
     @property
     def d_mgdan_hidden(self) -> int:
-        d_p = self.d_plastic if self.use_plastic_residual else 0
+        d_p = self.d_plastic if (self.use_plastic_residual and self.d_plastic > 0) else 0
         rem = self.d_hidden - d_p
         assert rem > 0 and rem % self.num_branches == 0, (
             f"d_hidden - d_plastic ({rem}) must be positive and divisible by num_branches ({self.num_branches})"

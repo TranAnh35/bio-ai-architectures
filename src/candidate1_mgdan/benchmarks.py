@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import time
 from dataclasses import asdict
@@ -87,7 +88,7 @@ def build_flat_models(cfg: MGDANConfig, device: torch.device) -> Dict[str, Conti
     mgdan = MGDANLayer(cfg).to(device)
     target_params = mgdan.memory_audit()["total_trainable"]
     h_dense = match_mlp_hidden(target_params, cfg.d_in, cfg.d_out, is_swiglu=False)
-    cfg_no_meta = MGDANConfig(**{**asdict(cfg), "use_metabolic_gate": False, "use_rejuvenation": False})
+    cfg_no_meta = MGDANConfig(**{**asdict(cfg), "use_metabolic_gate": False})
 
     return {
         "Dense_MLP": DenseMLPBaseline(cfg.d_in, h_dense, cfg.d_out).to(device),
@@ -117,7 +118,7 @@ def build_cifar100_models(device: torch.device) -> Dict[str, ContinualModelBase]
     mgdan_head = MGDANLayer(cfg)
     target_head_params = mgdan_head.memory_audit()["total_trainable"]
     h_dense = match_mlp_hidden(target_head_params, d_in, d_out, is_swiglu=False)
-    cfg_no_meta = MGDANConfig(**{**asdict(cfg), "use_metabolic_gate": False, "use_rejuvenation": False})
+    cfg_no_meta = MGDANConfig(**{**asdict(cfg), "use_metabolic_gate": False})
 
     return {
         "Dense_Conv": DeepContinualNet(ConvStem(3, d_in), DenseMLPBaseline(d_in, h_dense, d_out)).to(device),
@@ -183,7 +184,9 @@ def eval_permuted_mnist(
     lr: float = 2e-3,
     device: torch.device = torch.device("cuda"),
 ) -> Dict[str, float]:
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=lr, weight_decay=0.0, fused=(device.type == "cuda" and not isinstance(model, CosineNCMBaseline))
+    )
     n_tr = X_tr.shape[0]
     task_accs: List[float] = []
     total_steps = 0
@@ -224,10 +227,19 @@ def eval_permuted_mnist(
             if h is not None:
                 eval_hiddens.append(h[:512])
 
+        # Honest All-Stream Retention across 5 evenly spaced tasks (exposes any 7-task cliff!)
+        n_p = len(perms)
+        probe_ids = sorted(set([0, n_p // 4, n_p // 2, (3 * n_p) // 4, n_p - 1]))
+        stream_accs = [
+            float((model(X_te[:2000][:, perms[i]]).argmax(dim=-1) == y_te[:2000]).float().mean().item())
+            for i in probe_ids
+        ]
+
     h_cat = torch.cat(eval_hiddens, dim=0) if eval_hiddens else None
     early_p = sum(task_accs[:5]) / min(5, len(task_accs))
     late_p = sum(task_accs[-10:]) / min(10, len(task_accs))
     ret = sum(anchor_accs) / len(anchor_accs)
+    all_stream_ret = sum(stream_accs) / len(stream_accs)
     dual = (2.0 * late_p * ret) / max(1e-8, late_p + ret)
     mem = compute_total_memory_kb(model, optimizer)
     act_spars = float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0
@@ -236,6 +248,7 @@ def eval_permuted_mnist(
         "early_plasticity": early_p,
         "late_plasticity": late_p,
         "anchor_retention": ret,
+        "all_stream_ret": all_stream_ret,
         "dual_harmonic": dual,
         "ms_per_step": ms_per_step,
         "total_mem_kb": mem["total_kb"],
@@ -261,7 +274,9 @@ def eval_split_class_il(
     device: torch.device = torch.device("cuda"),
 ) -> Dict[str, float]:
     """Strict Replay-Free Class-IL evaluator (works for both Split Fashion-MNIST and Split CIFAR-100)."""
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=lr, weight_decay=0.0, fused=(device.type == "cuda" and not isinstance(model, CosineNCMBaseline))
+    )
     task_splits = [
         (t * classes_per_task, (t + 1) * classes_per_task) for t in range(num_tasks)
     ]
@@ -325,6 +340,106 @@ def eval_split_class_il(
     }
 
 
+def generate_continual_bandit_regimes(
+    num_regimes: int,
+    d_in: int,
+    d_out: int,
+    n_train: int,
+    n_test: int,
+    seed: int,
+    device: torch.device,
+) -> List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Non-vision Continual Contextual Decision / Regime-Switching Bandit Stream.
+
+    Each regime r has a distinct context manifold center on S^{d_in-1} and a distinct
+    nonlinear 2-layer teacher policy mapping context x -> optimal action a* in {0..d_out-1}.
+    """
+    g = torch.Generator(device="cpu").manual_seed(seed + 7777)
+    regimes = []
+    centers = F.normalize(torch.randn(num_regimes, d_in, generator=g), dim=-1)
+    for r in range(num_regimes):
+        w1 = torch.randn(d_in, 48, generator=g) / math.sqrt(d_in)
+        w2 = torch.randn(48, d_out, generator=g) / math.sqrt(48)
+
+        def _sample(n: int) -> Tuple[torch.Tensor, torch.Tensor]:
+            noise = torch.randn(n, d_in, generator=g) * 0.35
+            x = centers[r].unsqueeze(0) + noise
+            x = (x - x.mean(dim=-1, keepdim=True)) / x.std(dim=-1, keepdim=True).clamp(min=1e-6)
+            y = (torch.tanh(x @ w1) @ w2).argmax(dim=-1)
+            return x.to(device), y.to(device)
+
+        Xtr, ytr = _sample(n_train)
+        Xte, yte = _sample(n_test)
+        regimes.append((Xtr, ytr, Xte, yte))
+    return regimes
+
+
+def eval_continual_bandit(
+    model: ContinualModelBase,
+    regimes: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+    steps_per_regime: int = 80,
+    batch_size: int = 128,
+    lr: float = 3e-3,
+    device: torch.device = torch.device("cuda"),
+) -> Dict[str, float]:
+    """Evaluate Online Adaptation + Zero-Shot Regime Recall across non-stationary decision regimes."""
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=lr, weight_decay=0.0, fused=(device.type == "cuda" and not isinstance(model, CosineNCMBaseline))
+    )
+    online_accs: List[float] = []
+    total_steps = 0
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+
+    for Xtr, ytr, Xte, yte in regimes:
+        n = Xtr.shape[0]
+        model.train()
+        for _ in range(steps_per_regime):
+            idx = torch.randint(0, n, (batch_size,), device=device)
+            _train_step(model, optimizer, Xtr[idx], ytr[idx])
+            total_steps += 1
+        model.on_task_end(Xtr[:512], ytr[:512])
+        model.eval()
+        with torch.no_grad():
+            online_accs.append(float((model(Xte).argmax(dim=-1) == yte).float().mean().item()))
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    ms_per_step = ((time.perf_counter() - t0) * 1000.0) / max(1, total_steps)
+
+    model.eval()
+    recall_accs: List[float] = []
+    eval_hiddens: List[torch.Tensor] = []
+    with torch.no_grad():
+        for _, _, Xte, yte in regimes:
+            recall_accs.append(float((model(Xte).argmax(dim=-1) == yte).float().mean().item()))
+            h = model.get_last_hidden()
+            if h is not None:
+                eval_hiddens.append(h[:128])
+
+    h_cat = torch.cat(eval_hiddens, dim=0) if eval_hiddens else None
+    online_p = sum(online_accs) / len(online_accs)
+    recall = sum(recall_accs) / len(recall_accs)
+    dual = (2.0 * online_p * recall) / max(1e-8, online_p + recall)
+    mem = compute_total_memory_kb(model, optimizer)
+    act_spars = float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0
+
+    return {
+        "online_adapt": online_p,
+        "regime_recall": recall,
+        "dual_harmonic": dual,
+        "ms_per_step": ms_per_step,
+        "total_mem_kb": mem["total_kb"],
+        "flops_per_sample": float(model.flops_per_sample()),
+        "eff_synops": float(model.effective_synops_per_sample(act_spars)),
+        "act_sparsity": act_spars,
+        "dormant_ratio": compute_dormant_ratio(h_cat),
+        "effective_rank": compute_effective_rank(h_cat),
+    }
+
+
 def run_benchmark(
     benchmark: str,
     num_seeds: int,
@@ -338,6 +453,8 @@ def run_benchmark(
 
     if benchmark in ("split_cifar100", "split_cifar100_v1"):
         X_tr, y_tr, X_te, y_te = load_cifar100_dataset(data_dir, device)
+    elif benchmark == "continual_bandit":
+        X_tr = y_tr = X_te = y_te = None
     else:
         ds_name = "mnist" if benchmark == "permuted_mnist" else "fmnist"
         X_tr, y_tr, X_te, y_te = load_flat_dataset(ds_name, data_dir, device)
@@ -345,6 +462,9 @@ def run_benchmark(
     cfg = MGDANConfig(d_in=784, d_hidden=1024, d_out=10, num_branches=28, d_plastic=128, top_k_branches=4)
     cfg_v1 = MGDANConfig(
         d_in=512, d_hidden=1024, d_out=100, num_branches=64, d_plastic=128, top_k_branches=2, alpha_spend=0.015
+    )
+    cfg_bandit = MGDANConfig(
+        d_in=64, d_hidden=256, d_out=8, num_branches=32, d_plastic=0, top_k_branches=2, alpha_spend=0.055, use_plastic_residual=False
     )
 
     # Atomic per-(seed, model) checkpoint for crash-safe resume
@@ -396,6 +516,9 @@ def run_benchmark(
                 Z_tr, Z_te = X_tr, X_te
         elif benchmark == "split_cifar100":
             models = build_cifar100_models(device)
+        elif benchmark == "continual_bandit":
+            regimes = generate_continual_bandit_regimes(num_tasks, 64, 8, 1024, 256, seed, device)
+            models = build_flat_models(cfg_bandit, device)
         else:
             models = build_flat_models(cfg, device)
 
@@ -408,6 +531,8 @@ def run_benchmark(
             torch.manual_seed(seed + 100)
             if benchmark == "permuted_mnist":
                 res = eval_permuted_mnist(model, X_tr, y_tr, X_te, y_te, perms, steps_per_task=steps_per_task, device=device)
+            elif benchmark == "continual_bandit":
+                res = eval_continual_bandit(model, regimes, steps_per_regime=steps_per_task, device=device)
             elif benchmark == "split_cifar100":
                 res = eval_split_class_il(
                     model, X_tr, y_tr, X_te, y_te, num_tasks=10, classes_per_task=10,
@@ -426,13 +551,13 @@ def run_benchmark(
             completed[seed_key][name] = res
             all_runs.setdefault(name, []).append(res)
             _save_progress()
-            metric_key = "dual_harmonic" if benchmark == "permuted_mnist" else "class_il_avg"
+            metric_key = "dual_harmonic" if benchmark in ("permuted_mnist", "continual_bandit") else "class_il_avg"
             print(f"  [Seed {seed + 1}/{num_seeds}] {name:<13} -> {metric_key}={res[metric_key]*100:5.1f}% ({res['ms_per_step']:.2f} ms/step)", flush=True)
         print(f"  Completed seed {seed + 1}/{num_seeds}", flush=True)
 
     summary: Dict[str, Dict[str, float]] = {}
     mgdan_key = "MGDAN_Conv" if benchmark == "split_cifar100" else "MGDAN"
-    primary_key = "dual_harmonic" if benchmark == "permuted_mnist" else "class_il_avg"
+    primary_key = "dual_harmonic" if benchmark in ("permuted_mnist", "continual_bandit") else "class_il_avg"
     mgdan_primary = [r[primary_key] for r in all_runs[mgdan_key]]
 
     for name, runs in all_runs.items():
@@ -446,16 +571,30 @@ def run_benchmark(
         summary[name] = agg
 
     if benchmark == "permuted_mnist":
-        print("\n| Model | Early P. | Late P. | Anchor Ret. | Dual Harmonic (95% CI) | p vs MGDAN | ms/step | Mem (MB) | Eff.SynOps(K) | Act.Spars | Dormant | Eff.Rank |")
-        print("| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |")
+        print("\n| Model | Early P. | Late P. | Anchor Ret. | All-Stream Ret | Dual Harmonic (95% CI) | p vs MGDAN | ms/step | Mem (MB) | Eff.SynOps(K) | Act.Spars | Dormant | Eff.Rank |")
+        print("| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |")
         for name, a in summary.items():
             print(
                 f"| {name:<13} | {a['early_plasticity_mean']*100:5.1f}% "
                 f"| {a['late_plasticity_mean']*100:5.1f}±{a['late_plasticity_std']*100:3.1f}% "
                 f"| {a['anchor_retention_mean']*100:5.1f}±{a['anchor_retention_std']*100:3.1f}% "
+                f"| {a['all_stream_ret_mean']*100:5.1f}±{a['all_stream_ret_std']*100:3.1f}% "
                 f"| **{a['dual_harmonic_mean']*100:5.1f}±{a['dual_harmonic_ci95']*100:3.1f}%** "
                 f"| {a['p_vs_mgdan']:8.2e} "
                 f"| {a['ms_per_step_mean']:6.3f} | {a['total_mem_kb_mean']/1024.0:6.2f} "
+                f"| {a['eff_synops_mean']/1e3:8.1f} | {a['act_sparsity_mean']*100:5.1f}% "
+                f"| {a['dormant_ratio_mean']*100:5.1f}% | {a['effective_rank_mean']:6.1f} |"
+            )
+    elif benchmark == "continual_bandit":
+        print("\n| Model | Online Adapt | Zero-Shot Regime Recall | Dual Harmonic (95% CI) | p vs MGDAN | ms/step | Mem (KB) | Eff.SynOps(K) | Act.Spars | Dormant | Eff.Rank |")
+        print("| :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |")
+        for name, a in summary.items():
+            print(
+                f"| {name:<13} | {a['online_adapt_mean']*100:5.1f}±{a['online_adapt_std']*100:3.1f}% "
+                f"| {a['regime_recall_mean']*100:5.1f}±{a['regime_recall_std']*100:3.1f}% "
+                f"| **{a['dual_harmonic_mean']*100:5.1f}±{a['dual_harmonic_ci95']*100:3.1f}%** "
+                f"| {a['p_vs_mgdan']:8.2e} "
+                f"| {a['ms_per_step_mean']:6.3f} | {a['total_mem_kb_mean']:6.1f} "
                 f"| {a['eff_synops_mean']/1e3:8.1f} | {a['act_sparsity_mean']*100:5.1f}% "
                 f"| {a['dormant_ratio_mean']*100:5.1f}% | {a['effective_rank_mean']:6.1f} |"
             )
@@ -485,7 +624,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--benchmark",
         type=str,
-        choices=["permuted_mnist", "split_fmnist", "split_cifar100", "split_cifar100_v1"],
+        choices=["permuted_mnist", "split_fmnist", "split_cifar100", "split_cifar100_v1", "continual_bandit"],
         required=True,
     )
     parser.add_argument("--seeds", type=int, default=5)

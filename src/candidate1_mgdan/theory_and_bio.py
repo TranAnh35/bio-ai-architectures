@@ -63,7 +63,7 @@ def verify_proposition1(data_dir: str = "data") -> Dict[str, object]:
         X_tr, y_tr, X_te, y_te = load_flat_dataset(ds_name, data_dir, device)
 
         cfg = MGDANConfig(d_in=784, d_hidden=1024, d_out=10, num_branches=28, d_plastic=128, top_k_branches=4)
-        cfg_nometa = MGDANConfig(**{**asdict(cfg), "use_metabolic_gate": False, "use_rejuvenation": False})
+        cfg_nometa = MGDANConfig(**{**asdict(cfg), "use_metabolic_gate": False})
 
         bench_res: Dict[str, List[Dict[str, float]]] = {}
         for label, m_cfg in (("MGDAN", cfg), ("AblA_NoMeta", cfg_nometa)):
@@ -317,7 +317,7 @@ def run_insilico_knockouts(data_dir: str = "data", num_seeds: int = 3) -> Dict[s
             # W_soma intentionally UNLOCKED (perisomatic metabolic block!)
 
     class _Cx43SyncytiumKOMGDAN(MGDANLayer):
-        """Knockout 2: Cx43/Cx30 gap-junction KO — removes global syncytium term (E - E.mean())."""
+        """Knockout 2: Adds global syncytium term (E - E.mean()) vs pure local MGDAN v3."""
 
         @torch.no_grad()
         def _refresh_metabolic_gate(self) -> torch.Tensor:
@@ -325,18 +325,18 @@ def run_insilico_knockouts(data_dir: str = "data", num_seeds: int = 3) -> Dict[s
                 self._cached_gamma.fill_(1.0)
                 return self._cached_gamma
             E = self.metabolic_budget
-            score = (E - 0.5) + self.cfg.delta_spare  # Pure local budget, zero syncytium coupling!
+            score = 0.6 * (E - 0.5) + 0.4 * (E - E.mean()) - 0.05
             self._cached_gamma.copy_(torch.sigmoid(self.cfg.alpha_g * score))
             return self._cached_gamma
 
     base_cfg = MGDANConfig(d_in=784, d_hidden=1024, d_out=10, num_branches=28, d_plastic=128, top_k_branches=4)
-    megf10_cfg = MGDANConfig(**{**asdict(base_cfg), "use_rejuvenation": False})
+    no_rep_cfg = MGDANConfig(**{**asdict(base_cfg), "key_repulsion": 0.0})
 
     variants = {
         "Intact_MGDAN": lambda: MGDANLayer(base_cfg).to(device),
         "KO1_PerisomaticBlock": lambda: _PerisomaticBlockMGDAN(base_cfg).to(device),
-        "KO2_Cx43_SyncytiumKO": lambda: _Cx43SyncytiumKOMGDAN(base_cfg).to(device),
-        "KO3_MEGF10_RejuvKO": lambda: MGDANLayer(megf10_cfg).to(device),
+        "KO2_GlobalSyncytium": lambda: _Cx43SyncytiumKOMGDAN(base_cfg).to(device),
+        "KO3_NoKeyRepulsion": lambda: MGDANLayer(no_rep_cfg).to(device),
     }
 
     out: Dict[str, Dict[str, Dict[str, float]]] = {"split_fmnist": {}, "permuted_mnist_50": {}}
