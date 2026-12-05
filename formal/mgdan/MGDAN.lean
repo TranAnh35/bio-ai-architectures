@@ -3,6 +3,7 @@ import MGDAN.DeepMGDAN
 import MGDAN.V5Diagnosis
 import MGDAN.V6AuditAndV7
 import MGDAN.ScaffoldingAndUnusedBio
+import MGDAN.ClassILCollapseAndFix
 
 #print axioms MGDAN.astro_ca_in_unit_interval
 #print axioms MGDAN.confidence_mod_monotone
@@ -35,3 +36,7 @@ import MGDAN.ScaffoldingAndUnusedBio
 #print axioms MGDAN.column_local_maturation_zero_cross_task_leak
 #print axioms MGDAN.top_down_certainty_prevents_premature_hidden_lock
 #print axioms MGDAN.top_down_certainty_full_consolidation_at_mastery
+#print axioms MGDAN.positive_cone_routing_collapse
+#print axioms MGDAN.homeostatic_centering_strictly_improves_margin
+#print axioms MGDAN.warmup_estimate_beats_raw_positive_cone
+#print axioms MGDAN.frozen_origin_zero_drift_bound

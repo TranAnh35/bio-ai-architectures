@@ -878,3 +878,64 @@ def test_v8_u2_top_down_certainty_broadcast_prevents_premature_hidden_lock() -> 
     e0_low = net_low.layers[0].metabolic_budget.mean().item()
     e0_high = net_high.layers[0].metabolic_budget.mean().item()
     assert e0_high < e0_low, f"High top-down certainty should deplete hidden layer faster than low: {e0_high:.4f} vs {e0_low:.4f}"
+
+
+def test_v9_c2_homeostatic_centering_improves_positive_cone_margin() -> None:
+    """Lean 4 Theorems C1-C3: Online Homeostatic Population Centering breaks Positive-Cone Routing Collapse."""
+    torch.manual_seed(42)
+    g = torch.Generator().manual_seed(42)
+    # Positive-cone features in R_+^128 with strong shared population background mu_pop >> delta
+    mu_pop = F.relu(torch.randn(1, 128, generator=g)) * 3.0
+    tasks = [
+        F.relu(mu_pop + 0.6 * torch.randn(1, 128, generator=g) + 0.15 * torch.randn(32, 128, generator=g))
+        for _ in range(4)
+    ]
+
+    def _mean_key_cos(use_pop: bool) -> float:
+        torch.manual_seed(7)
+        net = DeepMGDANNet(
+            d_in=128, d_model=64, d_out=8, num_layers=2,
+            num_branches=16, d_branch=8, basis_rank=0, top_k_branches=2,
+            context_anchored_routing=True, use_bio_divnorm=True,
+            use_pop_centering=use_pop, pop_warmup_steps=10,
+        )
+        net.train()
+        for xt in tasks:
+            for _ in range(15):
+                _ = net(xt)
+                net.post_step_update()
+        comm = net.layers[0].key_committed > 0.5
+        kc = net.layers[0].keys[comm]
+        assert kc.shape[0] >= 2
+        gram = kc @ kc.t()
+        off = gram[~torch.eye(kc.shape[0], dtype=torch.bool)]
+        return float(off.mean().item())
+
+    cos_raw = _mean_key_cos(False)
+    cos_pop = _mean_key_cos(True)
+    assert cos_pop < cos_raw - 0.10, (
+        f"Homeostatic population centering failed to reduce positive-cone key overlap: raw={cos_raw:.3f}, pop={cos_pop:.3f}"
+    )
+
+
+def test_v9_c3_frozen_origin_zero_drift_after_warmup() -> None:
+    """Lean 4 Theorem C4: Once warmup finishes, pop_mean is strictly frozen (0.0 origin drift across later tasks)."""
+    torch.manual_seed(99)
+    net = DeepMGDANNet(
+        d_in=64, d_model=32, d_out=4, num_layers=2,
+        num_branches=8, d_branch=8, basis_rank=0, top_k_branches=2,
+        context_anchored_routing=True, use_pop_centering=True, pop_warmup_steps=5,
+    )
+    net.train()
+    x1 = torch.full((16, 64), 2.0) + 0.1 * torch.randn(16, 64)
+    for _ in range(5):
+        _ = net(x1)
+    origin_after_warmup = net.layers[0].pop_mean.clone()
+    assert origin_after_warmup.abs().mean().item() > 1.0, "pop_mean failed to adapt during warmup"
+
+    # Shift to a completely different distribution after warmup -> origin MUST remain identically frozen
+    x2 = torch.full((16, 64), -50.0)
+    for _ in range(10):
+        _ = net(x2)
+    drift = (net.layers[0].pop_mean - origin_after_warmup).abs().max().item()
+    assert drift == 0.0, f"Expected exact 0.0 post-warmup origin drift, got {drift}"

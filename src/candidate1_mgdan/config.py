@@ -46,6 +46,8 @@ class MGDANConfig:
     basis_rank: int = 0              # >0 enables Factorized Zero-Sync Top-k (V_basis [r, d_in] + U_branch [B, d_b, r])
     is_hidden_layer: bool = False    # True for hidden layers l < L in DeepMGDANNet (signed readout)
     basis_lock_mode: bool = True     # Scales V_basis.grad by gamma.mean() in post_backward_gate()
+    use_pop_centering: bool = False  # Frozen-Origin Homeostatic Population Centering (Lean 4 Theorems C1-C4)
+    pop_warmup_steps: int = 20       # Online warmup steps before freezing population origin mu_hat
 
     @property
     def d_mgdan_hidden(self) -> int:

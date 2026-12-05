@@ -90,6 +90,11 @@ class MGDANLayer(ContinualModelBase):
 
         # Self-calibrating resonance baseline for novelty gating (O(1))
         self.register_buffer("locked_res_ema", torch.tensor(0.5))
+        if cfg.use_pop_centering:
+            self.register_buffer("pop_mean", torch.zeros(d_in))
+        else:
+            self.register_buffer("pop_mean", None)
+        self._pop_steps_int: int = 0
         self._has_res_ema: bool = False
         self._bank_saturated: bool = False
         self._syncytium_load: float = 0.0
@@ -167,7 +172,15 @@ class MGDANLayer(ContinualModelBase):
         if external_routing is None:
             with torch.no_grad():
                 x_det = x.detach()
-                x_centered = x_det - x_det.mean(dim=-1, keepdim=True)
+                if self.cfg.use_pop_centering and self.pop_mean is not None:
+                    # Lean 4 Theorems C2-C4: Frozen-Origin Homeostatic Population Centering
+                    if self.training and self._pop_steps_int < self.cfg.pop_warmup_steps:
+                        batch_mean = x_det.mean(dim=0)
+                        self._pop_steps_int += 1
+                        self.pop_mean.add_((batch_mean - self.pop_mean) / float(self._pop_steps_int))
+                    x_centered = x_det - self.pop_mean.unsqueeze(0)
+                else:
+                    x_centered = x_det - x_det.mean(dim=-1, keepdim=True)
                 x_norm = F.normalize(x_centered, dim=-1, eps=1e-6)  # [N, d_in]
                 sim = F.linear(x_norm, self.keys)  # [N, B] in [-1, 1]
                 if self.training:
@@ -455,6 +468,8 @@ class DeepMGDANNet(ContinualModelBase):
         use_bio_divnorm: bool = False,
         column_local_maturation: bool = False,
         top_down_certainty: bool = False,
+        use_pop_centering: bool = False,
+        pop_warmup_steps: int = 20,
     ) -> None:
         super().__init__()
         assert num_layers >= 2, "DeepMGDANNet requires num_layers >= 2"
@@ -467,6 +482,8 @@ class DeepMGDANNet(ContinualModelBase):
         self.use_bio_divnorm = use_bio_divnorm
         self.column_local_maturation = column_local_maturation
         self.top_down_certainty = top_down_certainty
+        self.use_pop_centering = use_pop_centering
+        self.pop_warmup_steps = pop_warmup_steps
         self.layers = nn.ModuleList()
         self.norms = nn.ModuleList()
 
@@ -496,6 +513,8 @@ class DeepMGDANNet(ContinualModelBase):
                 use_branch_excitatory=is_last,
                 use_metabolic_gate=use_metabolic_gate,
                 activation=activation,
+                use_pop_centering=(use_pop_centering and (l == 0 or not context_anchored_routing)),
+                pop_warmup_steps=pop_warmup_steps,
             )
             self.layers.append(MGDANLayer(cfg_l))
             if not is_last:

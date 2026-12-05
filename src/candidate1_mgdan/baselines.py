@@ -1138,6 +1138,8 @@ class DeepFrozenSlotMoEBaseline(ContinualModelBase):
         use_sparse_gemm: bool = False,
         context_anchored_routing: bool = False,
         use_bio_divnorm: bool = False,
+        use_pop_centering: bool = False,
+        pop_warmup_steps: int = 20,
     ) -> None:
         super().__init__()
         from .config import MGDANConfig
@@ -1148,6 +1150,8 @@ class DeepFrozenSlotMoEBaseline(ContinualModelBase):
         self.alpha_res = alpha_res
         self.context_anchored_routing = context_anchored_routing
         self.use_bio_divnorm = use_bio_divnorm
+        self.use_pop_centering = use_pop_centering
+        self.pop_warmup_steps = pop_warmup_steps
         self.layers = nn.ModuleList()
         self.norms = nn.ModuleList()
 
@@ -1167,6 +1171,8 @@ class DeepFrozenSlotMoEBaseline(ContinualModelBase):
                 use_sparse_gemm=use_sparse_gemm,
                 is_hidden_layer=not is_last,
                 activation=activation,
+                use_pop_centering=(use_pop_centering and (l == 0 or not context_anchored_routing)),
+                pop_warmup_steps=pop_warmup_steps,
             )
             self.layers.append(FrozenSlotMoEBaseline(cfg_l, freeze_steps=freeze_steps))
             if not is_last:

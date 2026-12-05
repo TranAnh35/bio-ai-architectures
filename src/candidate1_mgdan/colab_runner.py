@@ -346,6 +346,7 @@ def run_suite_split_cifar100_resnet18(
             stability_triggered=True, stability_beta0=0.35,
             context_anchored_routing=True, committed_only_maturation=True,
             use_bio_divnorm=True, column_local_maturation=True, top_down_certainty=False,
+            use_pop_centering=True,
         ).to(device)
         h_deep = match_deep_mlp_hidden(mgdan.memory_audit()["total_trainable"], 512, 100, num_layers=3)
         models = {
@@ -357,6 +358,7 @@ def run_suite_split_cifar100_resnet18(
                 512, 256, 100, num_layers=3, num_branches=40, d_branch=16, basis_rank=0,
                 top_k_branches=4, freeze_steps=40, alpha_res=0.5, d_plastic=64,
                 use_sparse_gemm=False, context_anchored_routing=True, use_bio_divnorm=True,
+                use_pop_centering=True,
             ).to(device),
             "DeepMGDAN": mgdan,
         }
@@ -445,6 +447,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--mode", choices=["smoke", "full"], default="smoke")
     parser.add_argument("--drive_root", type=str, default="/content/drive/MyDrive/BioAI_MGDAN_v8")
     parser.add_argument("--suites", nargs="+", default=list(ALL_SUITES), choices=list(ALL_SUITES))
+    parser.add_argument("--force", action="store_true", help="Delete existing progress JSON for selected suites before running")
     args = parser.parse_args(argv)
 
     dirs = {
@@ -465,6 +468,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     md_lines = [f"# MGDAN v8 Colab Benchmark Report (`mode={args.mode}`, GPU: `{gpu_name}`)\n"]
 
     for suite in args.suites:
+        if args.force:
+            ckpt = os.path.join(dirs["logs"], f"{args.mode}_{suite}_progress.json")
+            if os.path.exists(ckpt):
+                os.remove(ckpt)
+                logger.log(f"[force] Removed previous progress checkpoint: {ckpt}")
         t0 = time.perf_counter()
         logger.log(f"--- Starting suite: {suite} ---")
         if suite == "asymmetric_revisiting":
