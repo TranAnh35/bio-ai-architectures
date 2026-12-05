@@ -1137,14 +1137,17 @@ class DeepFrozenSlotMoEBaseline(ContinualModelBase):
         d_plastic: int = 0,
         use_sparse_gemm: bool = False,
         context_anchored_routing: bool = False,
+        use_bio_divnorm: bool = False,
     ) -> None:
         super().__init__()
         from .config import MGDANConfig
+        from .mgdan_layer import BioDivisiveNorm
 
         assert num_layers >= 2
         self.num_layers = num_layers
         self.alpha_res = alpha_res
         self.context_anchored_routing = context_anchored_routing
+        self.use_bio_divnorm = use_bio_divnorm
         self.layers = nn.ModuleList()
         self.norms = nn.ModuleList()
 
@@ -1167,13 +1170,17 @@ class DeepFrozenSlotMoEBaseline(ContinualModelBase):
             )
             self.layers.append(FrozenSlotMoEBaseline(cfg_l, freeze_steps=freeze_steps))
             if not is_last:
-                self.norms.append(nn.LayerNorm(d_model))
+                self.norms.append(BioDivisiveNorm(d_model) if use_bio_divnorm else nn.LayerNorm(d_model))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.norms[0](self.layers[0](x))
         ext_route = self.layers[0]._last_routing if self.context_anchored_routing else None
         for l in range(1, self.num_layers - 1):
-            h = self.norms[l](h + self.alpha_res * self.layers[l](h, external_routing=ext_route))
+            out_l = self.layers[l](h, external_routing=ext_route)
+            if self.alpha_res != 0.0:
+                h = self.norms[l](h + self.alpha_res * out_l)
+            else:
+                h = self.norms[l](out_l)
         return self.layers[-1](h, external_routing=ext_route)
 
     @torch.no_grad()

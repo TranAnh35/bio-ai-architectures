@@ -18,7 +18,7 @@ Stage 1–2 Redesigned Operator (100% bio-code consistency, zero ad-hoc patches)
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -278,7 +278,11 @@ class MGDANLayer(ContinualModelBase):
             self.W_soma.grad.mul_(gamma.view(self.B, 1, 1))
 
     @torch.no_grad()
-    def post_step_update(self, stability_scale: float = 1.0) -> None:
+    def post_step_update(
+        self,
+        stability_scale: Union[float, torch.Tensor] = 1.0,
+        top_down_conf: Optional[torch.Tensor] = None,
+    ) -> None:
         """Slow-stride update: competitive keys + repulsion, embedded astro_ca a_b(t), and local metabolic lock."""
         if self.snp_shrink > 0.0 or self.snp_noise > 0.0:
             for p in self.parameters():
@@ -352,8 +356,9 @@ class MGDANLayer(ContinualModelBase):
 
         if self.cfg.use_metabolic_gate:
             spend = self.cfg.alpha_spend * stability_scale * (self.astro_ca * 2.5).clamp(max=1.0) * (0.5 + 0.5 * u_hat)
-            if self.cfg.use_confidence_mod and self._last_branch_conf is not None:
-                spend = spend * (0.25 + 0.75 * self._last_branch_conf)
+            conf_use = self._last_branch_conf if self._last_branch_conf is not None else top_down_conf
+            if self.cfg.use_confidence_mod and conf_use is not None:
+                spend = spend * (0.25 + 0.75 * conf_use)
             recover = self.cfg.alpha_rec * (1.0 - self.astro_ca) * (1.0 - u_hat)
             self.metabolic_budget.sub_(spend).add_(recover).clamp_(0.0, 1.0)
             self._refresh_metabolic_gate()
@@ -400,6 +405,22 @@ class MGDANLayer(ContinualModelBase):
         return key_ops + dend_ops + readout_ops + plastic_ops
 
 
+class BioDivisiveNorm(nn.Module):
+    """Biologically grounded Divisive Normalization (Carandini & Heeger, Nat. Rev. Neurosci. 2012).
+
+    Parameter-free inhibitory interneuron gain control enforcing bounded L2 norm sqrt(d_model)
+    (Lean 4 Theorem S3: preserves linear-in-depth drift without ML LayerNorm).
+    """
+
+    def __init__(self, d_model: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.scale = math.sqrt(d_model)
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return (x / (x.norm(dim=-1, keepdim=True) + self.eps)) * self.scale
+
+
 class DeepMGDANNet(ContinualModelBase):
     """Deep Hierarchical L-Layer MGDAN Network (matched 1-to-1 to Lean 4 Theorem 3).
 
@@ -431,6 +452,9 @@ class DeepMGDANNet(ContinualModelBase):
         stability_beta0: float = 0.35,
         context_anchored_routing: bool = False,
         committed_only_maturation: bool = False,
+        use_bio_divnorm: bool = False,
+        column_local_maturation: bool = False,
+        top_down_certainty: bool = False,
     ) -> None:
         super().__init__()
         assert num_layers >= 2, "DeepMGDANNet requires num_layers >= 2"
@@ -440,6 +464,9 @@ class DeepMGDANNet(ContinualModelBase):
         self.stability_beta0 = stability_beta0
         self.context_anchored_routing = context_anchored_routing
         self.committed_only_maturation = committed_only_maturation
+        self.use_bio_divnorm = use_bio_divnorm
+        self.column_local_maturation = column_local_maturation
+        self.top_down_certainty = top_down_certainty
         self.layers = nn.ModuleList()
         self.norms = nn.ModuleList()
 
@@ -472,13 +499,17 @@ class DeepMGDANNet(ContinualModelBase):
             )
             self.layers.append(MGDANLayer(cfg_l))
             if not is_last:
-                self.norms.append(nn.LayerNorm(d_model))
+                self.norms.append(BioDivisiveNorm(d_model) if use_bio_divnorm else nn.LayerNorm(d_model))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.norms[0](self.layers[0](x))
         ext_route = self.layers[0]._last_routing if self.context_anchored_routing else None
         for l in range(1, self.num_layers - 1):
-            h = self.norms[l](h + self.alpha_res * self.layers[l](h, external_routing=ext_route))
+            out_l = self.layers[l](h, external_routing=ext_route)
+            if self.alpha_res != 0.0:
+                h = self.norms[l](h + self.alpha_res * out_l)
+            else:
+                h = self.norms[l](out_l)
         return self.layers[-1](h, external_routing=ext_route)
 
     @torch.no_grad()
@@ -488,26 +519,33 @@ class DeepMGDANNet(ContinualModelBase):
 
     @torch.no_grad()
     def post_step_update(self) -> None:
+        top_conf = self.layers[-1]._last_branch_conf if self.top_down_certainty else None
         if not self.stability_triggered:
-            for layer in self.layers:
-                layer.post_step_update()
+            for l, layer in enumerate(self.layers):
+                td = top_conf if l < self.num_layers - 1 else None
+                layer.post_step_update(top_down_conf=td)
             return
-        # Lean 4 Theorems D6 & A4: Stability-Triggered Bottom-Up Maturation (optional Committed-Only)
-        prev_budgets: List[float] = []
+        # Lean 4 Theorems D6, A4 & U1: Stability-Triggered Bottom-Up Maturation
+        prev_budgets_vec = [layer.metabolic_budget.clone() for layer in self.layers]
+        prev_budgets_scalar: List[float] = []
         for layer in self.layers:
             if self.committed_only_maturation:
                 comm_mask = layer.key_committed > 0.5
                 e_val = float(layer.metabolic_budget[comm_mask].mean().item()) if comm_mask.any() else 1.0
             else:
                 e_val = float(layer.metabolic_budget.mean().item())
-            prev_budgets.append(e_val)
+            prev_budgets_scalar.append(e_val)
         for l, layer in enumerate(self.layers):
+            td = top_conf if l < self.num_layers - 1 else None
             if l == 0:
-                scale = 1.0
+                scale: Union[float, torch.Tensor] = 1.0
+            elif self.column_local_maturation:
+                m_prev_b = (1.0 - prev_budgets_vec[l - 1]).clamp(0.0, 1.0)
+                scale = self.stability_beta0 + (1.0 - self.stability_beta0) * m_prev_b
             else:
-                m_prev = max(0.0, min(1.0, 1.0 - prev_budgets[l - 1]))
+                m_prev = max(0.0, min(1.0, 1.0 - prev_budgets_scalar[l - 1]))
                 scale = self.stability_beta0 + (1.0 - self.stability_beta0) * m_prev
-            layer.post_step_update(stability_scale=scale)
+            layer.post_step_update(stability_scale=scale, top_down_conf=td)
 
     def get_last_hidden(self) -> Optional[torch.Tensor]:
         return self.layers[-1].get_last_hidden()

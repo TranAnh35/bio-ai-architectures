@@ -635,10 +635,11 @@ def build_deep_models(
     deep_mgdan = DeepMGDANNet(
         d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
         num_branches=48, d_branch=16, basis_rank=basis_rank, top_k_branches=4,
-        tau_a_base=8.0, tau_a_growth=1.0, activation=activation,
+        tau_a_base=8.0, tau_a_growth=1.0, alpha_res=0.5, activation=activation,
         d_plastic=d_plastic, use_sparse_gemm=False,
         stability_triggered=True, stability_beta0=0.35,
         context_anchored_routing=True, committed_only_maturation=True,
+        use_bio_divnorm=True, column_local_maturation=True, top_down_certainty=False,
     ).to(device)
     target_params = deep_mgdan.memory_audit()["total_trainable"]
     h_deep = match_deep_mlp_hidden(target_params, d_in, d_out, num_layers=3, use_layernorm=use_layernorm)
@@ -661,23 +662,24 @@ def build_deep_models(
     models["DeepFrozenSlot_MoE"] = DeepFrozenSlotMoEBaseline(
         d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
         num_branches=48, d_branch=16, basis_rank=basis_rank, top_k_branches=4,
-        freeze_steps=40, activation=activation, d_plastic=d_plastic, use_sparse_gemm=False,
-        context_anchored_routing=True,
+        freeze_steps=40, alpha_res=0.5, activation=activation,
+        d_plastic=d_plastic, use_sparse_gemm=False,
+        context_anchored_routing=True, use_bio_divnorm=True,
     ).to(device)
     models["DeepMGDAN_NoMeta"] = DeepMGDANNet(
         d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
         num_branches=48, d_branch=16, basis_rank=basis_rank, top_k_branches=4,
-        tau_a_base=8.0, tau_a_growth=1.0, activation=activation,
+        tau_a_base=8.0, tau_a_growth=1.0, alpha_res=0.5, activation=activation,
         use_metabolic_gate=False, d_plastic=d_plastic, use_sparse_gemm=False,
-        context_anchored_routing=True,
+        context_anchored_routing=True, use_bio_divnorm=True,
     ).to(device)
     if include_flat_tau:
         models["DeepMGDAN_FlatTau"] = DeepMGDANNet(
             d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
             num_branches=48, d_branch=16, basis_rank=basis_rank, top_k_branches=4,
-            tau_a_base=8.0, tau_a_growth=1.0, activation=activation,
+            tau_a_base=8.0, tau_a_growth=1.0, alpha_res=0.5, activation=activation,
             d_plastic=d_plastic, use_sparse_gemm=False, stability_triggered=False,
-            context_anchored_routing=True,
+            context_anchored_routing=True, use_bio_divnorm=True,
         ).to(device)
     models["DeepMGDAN"] = deep_mgdan
     return models

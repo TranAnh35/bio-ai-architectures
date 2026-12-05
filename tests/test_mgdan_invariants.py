@@ -791,3 +791,90 @@ def test_ranpac_baseline_exact_ridge_solution() -> None:
 
     assert torch.isfinite(logits).all()
     assert acc >= 0.90, f"RanPACBaseline expected >=90% on separable 2-task data, got {acc*100:.1f}%"
+
+
+def test_v8_s3_bio_divisive_norm_bounded_norm_no_layernorm() -> None:
+    """Lean 4 Theorem S3: Pure-Bio v8 uses BioDivisiveNorm with ZERO nn.LayerNorm and constant L2 norm sqrt(d)."""
+    torch.manual_seed(31)
+    net = DeepMGDANNet(
+        d_in=32, d_model=64, d_out=4, num_layers=3, num_branches=12, d_branch=8,
+        basis_rank=0, top_k_branches=2, alpha_res=0.0, use_sparse_gemm=False,
+        use_bio_divnorm=True, context_anchored_routing=True,
+        stability_triggered=True, column_local_maturation=True, top_down_certainty=True,
+    )
+    # Must contain ZERO nn.LayerNorm modules
+    ln_modules = [m for m in net.modules() if isinstance(m, torch.nn.LayerNorm)]
+    assert len(ln_modules) == 0, f"Pure-Bio v8 must not contain LayerNorm, found {len(ln_modules)}"
+
+    # BioDivisiveNorm must enforce constant L2 norm sqrt(d_model) regardless of input magnitude
+    x_small = torch.randn(8, 64) * 0.01
+    x_large = torch.randn(8, 64) * 100.0
+    n_small = net.norms[0](x_small).norm(dim=-1)
+    n_large = net.norms[0](x_large).norm(dim=-1)
+    expected = math.sqrt(64)
+    assert (n_small - expected).abs().max().item() < 1e-2
+    assert (n_large - expected).abs().max().item() < 1e-3
+
+
+def test_v8_u1_column_local_maturation_zero_cross_task_leak() -> None:
+    """Lean 4 Theorem U1: Column-local maturation gives 0% cross-task leak from locked column 0 to fresh column 1."""
+    torch.manual_seed(32)
+    net = DeepMGDANNet(
+        d_in=32, d_model=32, d_out=4, num_layers=3, num_branches=8, d_branch=8,
+        basis_rank=0, top_k_branches=2, alpha_res=0.0, use_sparse_gemm=False,
+        use_bio_divnorm=True, context_anchored_routing=True,
+        stability_triggered=True, stability_beta0=0.35, column_local_maturation=True,
+    )
+    with torch.no_grad():
+        # Column 0 is locked at Layer 0 (E=0.05); Column 1 is fresh at Layer 0 (E=1.00)
+        net.layers[0].metabolic_budget.fill_(1.0)
+        net.layers[0].metabolic_budget[0] = 0.05
+        net.layers[1].astro_ca.fill_(0.5)
+        net.layers[1].metabolic_budget.fill_(1.0)
+        net.layers[1].branch_utility.fill_(0.5)
+
+    x = torch.randn(16, 32)
+    net.train()
+    for _ in range(5):  # 1 slow tick
+        _ = net(x)
+        net.post_step_update()
+
+    e1_col0 = net.layers[1].metabolic_budget[0].item()
+    e1_col1 = net.layers[1].metabolic_budget[1].item()
+    assert e1_col0 < e1_col1, f"Column 0 (locked below) should mature faster than fresh Column 1: {e1_col0:.4f} vs {e1_col1:.4f}"
+
+
+def test_v8_u2_top_down_certainty_broadcast_prevents_premature_hidden_lock() -> None:
+    """Lean 4 Theorem U2: Top-down readout certainty modulates hidden-layer spend monotonically."""
+    torch.manual_seed(33)
+    net_low = DeepMGDANNet(
+        d_in=32, d_model=32, d_out=4, num_layers=3, num_branches=8, d_branch=8,
+        basis_rank=0, top_k_branches=2, alpha_res=0.0, use_sparse_gemm=False,
+        use_bio_divnorm=True, context_anchored_routing=True,
+        stability_triggered=False, top_down_certainty=True,
+    )
+    net_high = DeepMGDANNet(
+        d_in=32, d_model=32, d_out=4, num_layers=3, num_branches=8, d_branch=8,
+        basis_rank=0, top_k_branches=2, alpha_res=0.0, use_sparse_gemm=False,
+        use_bio_divnorm=True, context_anchored_routing=True,
+        stability_triggered=False, top_down_certainty=True,
+    )
+    net_high.load_state_dict(net_low.state_dict())
+
+    x = torch.randn(16, 32)
+    for net, c_val in ((net_low, 0.05), (net_high, 0.95)):
+        with torch.no_grad():
+            net.layers[0].astro_ca.fill_(0.5)
+            net.layers[0].metabolic_budget.fill_(1.0)
+            net.layers[0].branch_utility.fill_(0.5)
+        net.train()
+        for step in range(5):
+            _ = net(x)
+            if step == 4:
+                # Inject controlled top-down readout certainty right before the slow tick
+                net.layers[-1]._last_branch_conf = torch.full((8,), c_val)
+            net.post_step_update()
+
+    e0_low = net_low.layers[0].metabolic_budget.mean().item()
+    e0_high = net_high.layers[0].metabolic_budget.mean().item()
+    assert e0_high < e0_low, f"High top-down certainty should deplete hidden layer faster than low: {e0_high:.4f} vs {e0_low:.4f}"

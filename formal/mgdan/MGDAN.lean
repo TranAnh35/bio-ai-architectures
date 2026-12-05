@@ -2,6 +2,7 @@ import MGDAN.Basic
 import MGDAN.DeepMGDAN
 import MGDAN.V5Diagnosis
 import MGDAN.V6AuditAndV7
+import MGDAN.ScaffoldingAndUnusedBio
 
 #print axioms MGDAN.astro_ca_in_unit_interval
 #print axioms MGDAN.confidence_mod_monotone
@@ -27,3 +28,10 @@ import MGDAN.V6AuditAndV7
 #print axioms MGDAN.context_anchored_routing_depth_invariant
 #print axioms MGDAN.uncommitted_budget_dilution
 #print axioms MGDAN.committed_only_maturation_strictly_faster
+#print axioms MGDAN.bmm_gather_exact_equivalence
+#print axioms MGDAN.no_norm_exponential_drift_concrete
+#print axioms MGDAN.no_norm_exponential_drift_general
+#print axioms MGDAN.divisive_norm_preserves_unit_lipschitz
+#print axioms MGDAN.column_local_maturation_zero_cross_task_leak
+#print axioms MGDAN.top_down_certainty_prevents_premature_hidden_lock
+#print axioms MGDAN.top_down_certainty_full_consolidation_at_mastery
