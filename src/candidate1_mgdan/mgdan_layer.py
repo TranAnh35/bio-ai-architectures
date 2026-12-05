@@ -18,7 +18,7 @@ Stage 1–2 Redesigned Operator (100% bio-code consistency, zero ad-hoc patches)
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -108,6 +108,7 @@ class MGDANLayer(ContinualModelBase):
         self._last_h_b_abs: Optional[torch.Tensor] = None
         self._last_h_flat: Optional[torch.Tensor] = None
         self._last_branch_conf: Optional[torch.Tensor] = None
+        self._last_routing: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]] = None
 
     @torch.no_grad()
     def _refresh_metabolic_gate(self) -> torch.Tensor:
@@ -155,22 +156,34 @@ class MGDANLayer(ContinualModelBase):
         disallowed = torch.where(allowed, torch.zeros_like(E), torch.full_like(E, -10.0))
         self._cached_train_bias.copy_(refrac + disallowed)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        external_routing: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]] = None,
+    ) -> torch.Tensor:
         N = x.shape[0]
 
-        # 1. Substrate 2: Detached Scale-Invariant Associative Key Resonance (ZERO backprop, ZERO CUDA sync)
-        with torch.no_grad():
-            x_det = x.detach()
-            x_centered = x_det - x_det.mean(dim=-1, keepdim=True)
-            x_norm = F.normalize(x_centered, dim=-1, eps=1e-6)  # [N, d_in]
-            sim = F.linear(x_norm, self.keys)  # [N, B] in [-1, 1]
-            if self.training:
-                router_logits = sim + self._cached_train_bias.unsqueeze(0)
-            else:
-                router_logits = sim + self._cached_eval_bias.unsqueeze(0)
+        # 1. Substrate 2: Detached Scale-Invariant Associative Key Resonance (or Context-Anchored External Routing)
+        if external_routing is None:
+            with torch.no_grad():
+                x_det = x.detach()
+                x_centered = x_det - x_det.mean(dim=-1, keepdim=True)
+                x_norm = F.normalize(x_centered, dim=-1, eps=1e-6)  # [N, d_in]
+                sim = F.linear(x_norm, self.keys)  # [N, B] in [-1, 1]
+                if self.training:
+                    router_logits = sim + self._cached_train_bias.unsqueeze(0)
+                else:
+                    router_logits = sim + self._cached_eval_bias.unsqueeze(0)
 
-            topk_vals, topk_idx = torch.topk(router_logits, k=self.top_k, dim=-1)  # [N, k]
-            topk_weights = F.softmax(topk_vals * self.cfg.route_temp, dim=-1)       # [N, k]
+                topk_vals, topk_idx = torch.topk(router_logits, k=self.top_k, dim=-1)  # [N, k]
+                topk_weights = F.softmax(topk_vals * self.cfg.route_temp, dim=-1)       # [N, k]
+                self._last_routing = (topk_idx, topk_weights, sim, self.locked_res_ema, self._bank_saturated)
+            locked_res_use = self.locked_res_ema
+            bank_sat_use = self._bank_saturated
+        else:
+            topk_idx, topk_weights, sim, locked_res_use, bank_sat_use = external_routing
+            x_norm = None
+            self._last_routing = external_routing
 
         # 2. Substrate 1: Factorized Zero-Sync Top-k (preferred) or legacy W_slow + Top-k-Only Readout
         idx_scatter = topk_idx.unsqueeze(-1).expand(N, self.top_k, self.d_b)
@@ -203,11 +216,11 @@ class MGDANLayer(ContinualModelBase):
             y_mgdan = (y_topk * topk_weights.unsqueeze(-1)).sum(dim=1)
 
         # 3. Optional Novelty-Gated Plastic Overflow (active ONLY after branch bank saturates)
-        if self.plastic_fc1 is not None and self.plastic_fc2 is not None and self._bank_saturated:
+        if self.plastic_fc1 is not None and self.plastic_fc2 is not None and bank_sat_use:
             with torch.no_grad():
                 s_max = sim.max(dim=-1, keepdim=True).values
                 nu = torch.sigmoid(
-                    self.cfg.novelty_beta * (self.cfg.novelty_thresh * self.locked_res_ema - s_max)
+                    self.cfg.novelty_beta * (self.cfg.novelty_thresh * locked_res_use - s_max)
                 )
             h_p = self._act_fn(self.plastic_fc1(x))
             y_p = self.plastic_fc2(h_p)
@@ -219,7 +232,7 @@ class MGDANLayer(ContinualModelBase):
         # Cache stats ONLY on slow-update ticks
         if self.training and ((self._step_int + 1) % self.cfg.slow_update_every == 0):
             with torch.no_grad():
-                gate = torch.zeros_like(router_logits)
+                gate = torch.zeros(N, self.B, device=x.device, dtype=topk_weights.dtype)
                 gate.scatter_(1, topk_idx, topk_weights)
                 h_full = torch.zeros(N, self.B, self.d_b, device=x.device, dtype=h_topk.dtype)
                 h_full.scatter_(1, idx_scatter, h_topk * topk_weights.unsqueeze(-1))
@@ -277,7 +290,7 @@ class MGDANLayer(ContinualModelBase):
         self._step_int += 1
         if self._step_int % self.cfg.slow_update_every != 0:
             return
-        if self._last_x_norm is None or self._last_gate is None or self._last_h_b_abs is None:
+        if self._last_gate is None or self._last_h_b_abs is None:
             return
 
         gamma = self._refresh_metabolic_gate()  # [B]
@@ -285,30 +298,35 @@ class MGDANLayer(ContinualModelBase):
         # 1. Substrate 2 Update: Competitive Sub-Manifold Associative Keys + Lateral Orthogonality Repulsion
         gate_sum = self._last_gate.sum(dim=0)  # [B]
         active_mask = gate_sum > 1e-4
-        if active_mask.any():
-            centroids = (self._last_gate.t() @ self._last_x_norm) / gate_sum.clamp(min=1e-6).unsqueeze(1)
-            centroids = F.normalize(centroids, dim=-1, eps=1e-6)
+        if self._last_x_norm is not None:
+            if active_mask.any():
+                centroids = (self._last_gate.t() @ self._last_x_norm) / gate_sum.clamp(min=1e-6).unsqueeze(1)
+                centroids = F.normalize(centroids, dim=-1, eps=1e-6)
 
-            first_commit = active_mask & (self.key_committed < 0.05)
-            if first_commit.any():
-                self.keys[first_commit] = centroids[first_commit]
-                self.key_committed[first_commit] = 1.0
+                first_commit = active_mask & (self.key_committed < 0.05)
+                if first_commit.any():
+                    self.keys[first_commit] = centroids[first_commit]
+                    self.key_committed[first_commit] = 1.0
 
-            ema_mask = active_mask & (~first_commit)
-            if ema_mask.any():
-                lr_k = (self.cfg.key_ema_lr * gamma[ema_mask]).unsqueeze(1)
-                updated = (1.0 - lr_k) * self.keys[ema_mask] + lr_k * centroids[ema_mask]
-                self.keys[ema_mask] = F.normalize(updated, dim=-1, eps=1e-6)
+                ema_mask = active_mask & (~first_commit)
+                if ema_mask.any():
+                    lr_k = (self.cfg.key_ema_lr * gamma[ema_mask]).unsqueeze(1)
+                    updated = (1.0 - lr_k) * self.keys[ema_mask] + lr_k * centroids[ema_mask]
+                    self.keys[ema_mask] = F.normalize(updated, dim=-1, eps=1e-6)
 
-        # Lateral orthogonality repulsion (moves ONLY plastic committed keys, keeping locked keys frozen!)
-        if self.cfg.key_repulsion > 0.0 and (self.key_committed > 0.5).sum() > 1:
-            gram = self.keys @ self.keys.t()  # [B, B]
-            gram.fill_diagonal_(0.0)
-            excess = F.relu(gram - self.cfg.key_rep_margin) * self.key_committed.unsqueeze(0)
-            rep_force = excess @ self.keys  # [B, d_in]
-            step_rep = (self.cfg.key_repulsion * gamma * self.key_committed).unsqueeze(1)
-            self.keys.sub_(step_rep * rep_force)
-            self.keys.copy_(F.normalize(self.keys, dim=-1, eps=1e-6))
+            # Lateral orthogonality repulsion (moves ONLY plastic committed keys, keeping locked keys frozen!)
+            if self.cfg.key_repulsion > 0.0 and (self.key_committed > 0.5).sum() > 1:
+                gram = self.keys @ self.keys.t()  # [B, B]
+                gram.fill_diagonal_(0.0)
+                excess = F.relu(gram - self.cfg.key_rep_margin) * self.key_committed.unsqueeze(0)
+                rep_force = excess @ self.keys  # [B, d_in]
+                step_rep = (self.cfg.key_repulsion * gamma * self.key_committed).unsqueeze(1)
+                self.keys.sub_(step_rep * rep_force)
+                self.keys.copy_(F.normalize(self.keys, dim=-1, eps=1e-6))
+        else:
+            # Context-anchored upper layer: track committed micro-columns without drifting hidden keys
+            if active_mask.any():
+                self.key_committed[active_mask] = 1.0
 
         # Self-calibrating resonance baseline BEFORE bank saturates
         if (not self._bank_saturated) and (self._last_sim is not None) and (self.key_committed > 0.05).any():
@@ -411,6 +429,8 @@ class DeepMGDANNet(ContinualModelBase):
         use_sparse_gemm: bool = False,
         stability_triggered: bool = False,
         stability_beta0: float = 0.35,
+        context_anchored_routing: bool = False,
+        committed_only_maturation: bool = False,
     ) -> None:
         super().__init__()
         assert num_layers >= 2, "DeepMGDANNet requires num_layers >= 2"
@@ -418,6 +438,8 @@ class DeepMGDANNet(ContinualModelBase):
         self.alpha_res = alpha_res
         self.stability_triggered = stability_triggered
         self.stability_beta0 = stability_beta0
+        self.context_anchored_routing = context_anchored_routing
+        self.committed_only_maturation = committed_only_maturation
         self.layers = nn.ModuleList()
         self.norms = nn.ModuleList()
 
@@ -454,9 +476,10 @@ class DeepMGDANNet(ContinualModelBase):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.norms[0](self.layers[0](x))
+        ext_route = self.layers[0]._last_routing if self.context_anchored_routing else None
         for l in range(1, self.num_layers - 1):
-            h = self.norms[l](h + self.alpha_res * self.layers[l](h))
-        return self.layers[-1](h)
+            h = self.norms[l](h + self.alpha_res * self.layers[l](h, external_routing=ext_route))
+        return self.layers[-1](h, external_routing=ext_route)
 
     @torch.no_grad()
     def post_backward_gate(self) -> None:
@@ -469,8 +492,15 @@ class DeepMGDANNet(ContinualModelBase):
             for layer in self.layers:
                 layer.post_step_update()
             return
-        # Lean 4 Theorem D6: Stability-Triggered Bottom-Up Maturation
-        prev_budgets = [float(layer.metabolic_budget.mean().item()) for layer in self.layers]
+        # Lean 4 Theorems D6 & A4: Stability-Triggered Bottom-Up Maturation (optional Committed-Only)
+        prev_budgets: List[float] = []
+        for layer in self.layers:
+            if self.committed_only_maturation:
+                comm_mask = layer.key_committed > 0.5
+                e_val = float(layer.metabolic_budget[comm_mask].mean().item()) if comm_mask.any() else 1.0
+            else:
+                e_val = float(layer.metabolic_budget.mean().item())
+            prev_budgets.append(e_val)
         for l, layer in enumerate(self.layers):
             if l == 0:
                 scale = 1.0

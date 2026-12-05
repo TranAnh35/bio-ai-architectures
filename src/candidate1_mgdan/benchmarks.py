@@ -638,6 +638,7 @@ def build_deep_models(
         tau_a_base=8.0, tau_a_growth=1.0, activation=activation,
         d_plastic=d_plastic, use_sparse_gemm=False,
         stability_triggered=True, stability_beta0=0.35,
+        context_anchored_routing=True, committed_only_maturation=True,
     ).to(device)
     target_params = deep_mgdan.memory_audit()["total_trainable"]
     h_deep = match_deep_mlp_hidden(target_params, d_in, d_out, num_layers=3, use_layernorm=use_layernorm)
@@ -661,12 +662,14 @@ def build_deep_models(
         d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
         num_branches=48, d_branch=16, basis_rank=basis_rank, top_k_branches=4,
         freeze_steps=40, activation=activation, d_plastic=d_plastic, use_sparse_gemm=False,
+        context_anchored_routing=True,
     ).to(device)
     models["DeepMGDAN_NoMeta"] = DeepMGDANNet(
         d_in=d_in, d_model=d_model, d_out=d_out, num_layers=3,
         num_branches=48, d_branch=16, basis_rank=basis_rank, top_k_branches=4,
         tau_a_base=8.0, tau_a_growth=1.0, activation=activation,
         use_metabolic_gate=False, d_plastic=d_plastic, use_sparse_gemm=False,
+        context_anchored_routing=True,
     ).to(device)
     if include_flat_tau:
         models["DeepMGDAN_FlatTau"] = DeepMGDANNet(
@@ -674,6 +677,7 @@ def build_deep_models(
             num_branches=48, d_branch=16, basis_rank=basis_rank, top_k_branches=4,
             tau_a_base=8.0, tau_a_growth=1.0, activation=activation,
             d_plastic=d_plastic, use_sparse_gemm=False, stability_triggered=False,
+            context_anchored_routing=True,
         ).to(device)
     models["DeepMGDAN"] = deep_mgdan
     return models

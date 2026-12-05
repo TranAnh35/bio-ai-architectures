@@ -699,3 +699,95 @@ def test_v6_d6_stability_triggered_maturation_bounds() -> None:
     assert e1_mature < e1_immature, f"Expected E1(mature) < E1(immature), got {e1_mature:.4f} vs {e1_immature:.4f}"
     # Theorem D6b: positive floor beta0=0.35 -> Layer 2 still depletes (< 1.0) even when Layer 1 starts at 1.0
     assert e2_floor < 1.0, f"Layer 2 stalled at E2={e2_floor:.4f} despite positive floor beta0=0.35"
+
+
+def test_v7_a2_context_anchored_routing_consistency_and_grad_isolation() -> None:
+    """Lean 4 Theorem A2: Context-anchored routing broadcasts identical topk_idx across all layers with exact 0.0 inactive grads."""
+    torch.manual_seed(21)
+    net = DeepMGDANNet(
+        d_in=32, d_model=32, d_out=4, num_layers=3, num_branches=12, d_branch=8,
+        basis_rank=0, top_k_branches=2, use_sparse_gemm=False,
+        context_anchored_routing=True, committed_only_maturation=True, stability_triggered=True,
+    )
+    x = torch.randn(16, 32)
+    net.train()
+    y = net(x)
+    y.sum().backward()
+
+    # All 3 layers must receive the exact same topk_idx from Layer 0
+    idx0 = net.layers[0]._last_routing[0]
+    for l in (1, 2):
+        assert torch.equal(net.layers[l]._last_routing[0], idx0), f"Layer {l} routing diverged from Layer 0"
+
+    # Inactive branches across ALL 3 layers must have EXACT 0.0 gradient
+    active_set = set(idx0.flatten().tolist())
+    inactive = [b for b in range(12) if b not in active_set]
+    assert len(inactive) > 0
+    for l, layer in enumerate(net.layers):
+        g_slow = layer.W_slow.grad.view(layer.B, layer.d_b, layer.d_in)[inactive]
+        g_soma = layer.W_soma.grad[inactive]
+        assert g_slow.abs().max().item() == 0.0, f"Layer {l} inactive W_slow grad non-zero"
+        assert g_soma.abs().max().item() == 0.0, f"Layer {l} inactive W_soma grad non-zero"
+
+
+def test_v7_a4_committed_only_maturation_no_dilution() -> None:
+    """Lean 4 Theorems A3 & A4: Committed-only maturation eliminates uncommitted-branch dilution."""
+    torch.manual_seed(22)
+    net_diluted = DeepMGDANNet(
+        d_in=32, d_model=32, d_out=4, num_layers=3, num_branches=48, d_branch=8,
+        basis_rank=0, top_k_branches=4, use_sparse_gemm=False,
+        stability_triggered=True, stability_beta0=0.35,
+        context_anchored_routing=True, committed_only_maturation=False,
+    )
+    net_comm = DeepMGDANNet(
+        d_in=32, d_model=32, d_out=4, num_layers=3, num_branches=48, d_branch=8,
+        basis_rank=0, top_k_branches=4, use_sparse_gemm=False,
+        stability_triggered=True, stability_beta0=0.35,
+        context_anchored_routing=True, committed_only_maturation=True,
+    )
+    net_comm.load_state_dict(net_diluted.state_dict())
+
+    with torch.no_grad():
+        for net in (net_diluted, net_comm):
+            # 4 committed branches at E=0.10, 44 uncommitted branches at E=1.00
+            net.layers[0].key_committed[:4] = 1.0
+            net.layers[0].metabolic_budget[:4] = 0.10
+            net.layers[0].metabolic_budget[4:] = 1.00
+            net.layers[1].astro_ca.fill_(0.5)
+            net.layers[1].metabolic_budget.fill_(1.0)
+
+    x = torch.randn(16, 32)
+    for net in (net_diluted, net_comm):
+        net.train()
+        for _ in range(5):  # 1 slow tick
+            _ = net(x)
+            net.post_step_update()
+
+    e1_diluted = net_diluted.layers[1].metabolic_budget.mean().item()
+    e1_comm = net_comm.layers[1].metabolic_budget.mean().item()
+    assert e1_comm < e1_diluted, f"Committed-only maturation did not beat diluted: {e1_comm:.4f} vs {e1_diluted:.4f}"
+
+
+def test_ranpac_baseline_exact_ridge_solution() -> None:
+    """Verify RanPACBaseline incremental Gram/prototype ridge regression learns 2 sequential tasks without forgetting."""
+    from src.candidate1_mgdan.baselines import RanPACBaseline
+
+    torch.manual_seed(23)
+    ranpac = RanPACBaseline(d_in=32, d_out=4, d_proj=256, ridge_lambda=1.0)
+    centers = F.normalize(torch.randn(4, 32), dim=-1) * 3.0
+    X0 = torch.cat([centers[0] + 0.3 * torch.randn(64, 32), centers[1] + 0.3 * torch.randn(64, 32)], dim=0)
+    y0 = torch.cat([torch.zeros(64, dtype=torch.long), torch.ones(64, dtype=torch.long)])
+    X1 = torch.cat([centers[2] + 0.3 * torch.randn(64, 32), centers[3] + 0.3 * torch.randn(64, 32)], dim=0)
+    y1 = torch.cat([torch.full((64,), 2, dtype=torch.long), torch.full((64,), 3, dtype=torch.long)])
+
+    ranpac.on_task_end(X0, y0)
+    ranpac.on_task_end(X1, y1)
+    ranpac.eval()
+    with torch.no_grad():
+        X_all = torch.cat([X0, X1], dim=0)
+        y_all = torch.cat([y0, y1], dim=0)
+        logits = ranpac(X_all)
+        acc = float((logits.argmax(dim=-1) == y_all).float().mean().item())
+
+    assert torch.isfinite(logits).all()
+    assert acc >= 0.90, f"RanPACBaseline expected >=90% on separable 2-task data, got {acc*100:.1f}%"

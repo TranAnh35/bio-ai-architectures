@@ -753,6 +753,7 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
         self._last_gate: Optional[torch.Tensor] = None
         self._last_sim: Optional[torch.Tensor] = None
         self._last_h_flat: Optional[torch.Tensor] = None
+        self._last_routing = None
 
     @torch.no_grad()
     def _refresh_routing_caches(self) -> None:
@@ -780,16 +781,24 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
         disallowed = torch.where(allowed, torch.zeros_like(self.key_committed), torch.full_like(self.key_committed, -10.0))
         self._cached_train_bias.copy_(divert + disallowed)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, external_routing=None) -> torch.Tensor:
         N = x.shape[0]
-        with torch.no_grad():
-            x_det = x.detach()
-            x_centered = x_det - x_det.mean(dim=-1, keepdim=True)
-            x_norm = F.normalize(x_centered, dim=-1, eps=1e-6)
-            sim = F.linear(x_norm, self.keys)
-            router_logits = sim + (self._cached_train_bias if self.training else self._cached_eval_bias).unsqueeze(0)
-            topk_vals, topk_idx = torch.topk(router_logits, k=self.top_k, dim=-1)
-            topk_weights = F.softmax(topk_vals * self.cfg.route_temp, dim=-1)
+        if external_routing is None:
+            with torch.no_grad():
+                x_det = x.detach()
+                x_centered = x_det - x_det.mean(dim=-1, keepdim=True)
+                x_norm = F.normalize(x_centered, dim=-1, eps=1e-6)
+                sim = F.linear(x_norm, self.keys)
+                router_logits = sim + (self._cached_train_bias if self.training else self._cached_eval_bias).unsqueeze(0)
+                topk_vals, topk_idx = torch.topk(router_logits, k=self.top_k, dim=-1)
+                topk_weights = F.softmax(topk_vals * self.cfg.route_temp, dim=-1)
+                self._last_routing = (topk_idx, topk_weights, sim, self.locked_res_ema, self._bank_saturated)
+            locked_res_use = self.locked_res_ema
+            bank_sat_use = self._bank_saturated
+        else:
+            topk_idx, topk_weights, sim, locked_res_use, bank_sat_use = external_routing
+            x_norm = None
+            self._last_routing = external_routing
 
         idx_scatter = topk_idx.unsqueeze(-1).expand(N, self.top_k, self.d_b)
         if self.basis_rank > 0 and self.V_basis is not None and self.U_branch is not None:
@@ -820,11 +829,11 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
         else:
             y_moe = (F.softplus(y_topk, beta=3.0) * topk_weights.unsqueeze(-1)).sum(dim=1)
 
-        if self.plastic_fc1 is not None and self.plastic_fc2 is not None and self._bank_saturated:
+        if self.plastic_fc1 is not None and self.plastic_fc2 is not None and bank_sat_use:
             with torch.no_grad():
                 s_max = sim.max(dim=-1, keepdim=True).values
                 nu = torch.sigmoid(
-                    self.cfg.novelty_beta * (self.cfg.novelty_thresh * self.locked_res_ema - s_max)
+                    self.cfg.novelty_beta * (self.cfg.novelty_thresh * locked_res_use - s_max)
                 )
             h_p = self._act_fn(self.plastic_fc1(x))
             y_p = self.plastic_fc2(h_p)
@@ -835,7 +844,7 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
 
         if self.training:
             with torch.no_grad():
-                gate = torch.zeros_like(router_logits)
+                gate = torch.zeros(N, self.B, device=x.device, dtype=topk_weights.dtype)
                 gate.scatter_(1, topk_idx, topk_weights)
                 self._last_x_norm = x_norm
                 self._last_gate = gate
@@ -867,22 +876,25 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
 
     @torch.no_grad()
     def post_step_update(self) -> None:
-        if self._last_x_norm is None or self._last_gate is None:
+        if self._last_gate is None:
             return
         gate_sum = self._last_gate.sum(dim=0)
         active_mask = gate_sum > 1e-4
-        if active_mask.any():
-            centroids = (self._last_gate.t() @ self._last_x_norm) / gate_sum.clamp(min=1e-6).unsqueeze(1)
-            centroids = F.normalize(centroids, dim=-1, eps=1e-6)
-            first_commit = active_mask & (self.key_committed < 0.05)
-            if first_commit.any():
-                self.keys[first_commit] = centroids[first_commit]
-                self.key_committed[first_commit] = 1.0
-            ema_mask = active_mask & (~first_commit) & (~self.frozen)
-            if ema_mask.any():
-                lr_k = self.cfg.key_ema_lr
-                updated = (1.0 - lr_k) * self.keys[ema_mask] + lr_k * centroids[ema_mask]
-                self.keys[ema_mask] = F.normalize(updated, dim=-1, eps=1e-6)
+        if self._last_x_norm is not None:
+            if active_mask.any():
+                centroids = (self._last_gate.t() @ self._last_x_norm) / gate_sum.clamp(min=1e-6).unsqueeze(1)
+                centroids = F.normalize(centroids, dim=-1, eps=1e-6)
+                first_commit = active_mask & (self.key_committed < 0.05)
+                if first_commit.any():
+                    self.keys[first_commit] = centroids[first_commit]
+                    self.key_committed[first_commit] = 1.0
+                ema_mask = active_mask & (~first_commit) & (~self.frozen)
+                if ema_mask.any():
+                    lr_k = self.cfg.key_ema_lr
+                    updated = (1.0 - lr_k) * self.keys[ema_mask] + lr_k * centroids[ema_mask]
+                    self.keys[ema_mask] = F.normalize(updated, dim=-1, eps=1e-6)
+        elif active_mask.any():
+            self.key_committed[active_mask] = 1.0
 
         if (not self._bank_saturated) and (self._last_sim is not None) and (self.key_committed > 0.05).any():
             matched_res = (self._last_sim * self._last_gate).sum(dim=-1).mean()
@@ -1124,6 +1136,7 @@ class DeepFrozenSlotMoEBaseline(ContinualModelBase):
         activation: str = "silu",
         d_plastic: int = 0,
         use_sparse_gemm: bool = False,
+        context_anchored_routing: bool = False,
     ) -> None:
         super().__init__()
         from .config import MGDANConfig
@@ -1131,6 +1144,7 @@ class DeepFrozenSlotMoEBaseline(ContinualModelBase):
         assert num_layers >= 2
         self.num_layers = num_layers
         self.alpha_res = alpha_res
+        self.context_anchored_routing = context_anchored_routing
         self.layers = nn.ModuleList()
         self.norms = nn.ModuleList()
 
@@ -1157,9 +1171,10 @@ class DeepFrozenSlotMoEBaseline(ContinualModelBase):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.norms[0](self.layers[0](x))
+        ext_route = self.layers[0]._last_routing if self.context_anchored_routing else None
         for l in range(1, self.num_layers - 1):
-            h = self.norms[l](h + self.alpha_res * self.layers[l](h))
-        return self.layers[-1](h)
+            h = self.norms[l](h + self.alpha_res * self.layers[l](h, external_routing=ext_route))
+        return self.layers[-1](h, external_routing=ext_route)
 
     @torch.no_grad()
     def post_backward_gate(self) -> None:
@@ -1179,4 +1194,56 @@ class DeepFrozenSlotMoEBaseline(ContinualModelBase):
 
     def effective_synops_per_sample(self, act_sparsity: float) -> float:
         return sum(layer.effective_synops_per_sample(act_sparsity) for layer in self.layers)
+
+
+class RanPACBaseline(ContinualModelBase):
+    """RanPAC (McDonnell et al., NeurIPS 2023): SOTA Replay-Free Analytic Ridge CL Baseline.
+
+    Frozen random projection W_rand + ReLU followed by incremental Gram matrix G = H^T H
+    and class prototype matrix C = H^T Y, solved analytically via W_out = (G + lambda*I)^{-1} C.
+    """
+
+    def __init__(self, d_in: int, d_out: int, d_proj: int = 2048, ridge_lambda: float = 10.0) -> None:
+        super().__init__()
+        self.d_in = d_in
+        self.d_out = d_out
+        self.d_proj = d_proj
+        self.ridge_lambda = ridge_lambda
+        # Dummy parameter so standard torch.optim.AdamW(model.parameters()) works seamlessly
+        self._dummy = nn.Parameter(torch.zeros(1))
+        w_rand = torch.randn(d_proj, d_in) / math.sqrt(d_in)
+        self.register_buffer("W_rand", w_rand)
+        self.register_buffer("G", torch.zeros(d_proj, d_proj))
+        self.register_buffer("C", torch.zeros(d_proj, d_out))
+        self.register_buffer("W_out", torch.zeros(d_proj, d_out))
+        self._last_h: Optional[torch.Tensor] = None
+
+    @torch.no_grad()
+    def _project(self, x: torch.Tensor) -> torch.Tensor:
+        return F.relu(F.linear(x, self.W_rand))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            h = self._project(x)
+            self._last_h = h
+            logits = h @ self.W_out
+        return logits + 0.0 * self._dummy
+
+    @torch.no_grad()
+    def on_task_end(self, x_task: torch.Tensor, y_task: torch.Tensor) -> None:
+        h = self._project(x_task)
+        y_oh = F.one_hot(y_task.long(), num_classes=self.d_out).float()
+        self.G.add_(h.t() @ h)
+        self.C.add_(h.t() @ y_oh)
+        reg = self.G + self.ridge_lambda * torch.eye(self.d_proj, device=self.G.device, dtype=self.G.dtype)
+        self.W_out.copy_(torch.linalg.solve(reg, self.C))
+
+    def get_last_hidden(self) -> Optional[torch.Tensor]:
+        return self._last_h
+
+    def flops_per_sample(self) -> int:
+        return 2 * (self.d_in * self.d_proj + self.d_proj * self.d_out)
+
+    def effective_synops_per_sample(self, act_sparsity: float) -> float:
+        return float(self.d_in * self.d_proj) + float(self.d_proj * self.d_out) * (1.0 - act_sparsity)
 

@@ -1,6 +1,7 @@
 import MGDAN.Basic
 import MGDAN.DeepMGDAN
 import MGDAN.V5Diagnosis
+import MGDAN.V6AuditAndV7
 
 #print axioms MGDAN.astro_ca_in_unit_interval
 #print axioms MGDAN.confidence_mod_monotone
@@ -22,3 +23,7 @@ import MGDAN.V5Diagnosis
 #print axioms MGDAN.independent_branch_subspace_isolation
 #print axioms MGDAN.stability_triggered_spend_monotone
 #print axioms MGDAN.stability_triggered_spend_floor
+#print axioms MGDAN.multiplicative_routing_decay
+#print axioms MGDAN.context_anchored_routing_depth_invariant
+#print axioms MGDAN.uncommitted_budget_dilution
+#print axioms MGDAN.committed_only_maturation_strictly_faster
