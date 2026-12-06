@@ -1,0 +1,119 @@
+"""Zero-Trust Benchmark Protocol Contracts (Spec 03 & 04)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_no_randint_or_hardcoded_slices_in_protocols() -> None:
+    """AST/source contract: protocols.py must NEVER use torch.randint, [:512], or [:2000]."""
+    proto_path = REPO_ROOT / "src" / "candidate1_mgdan" / "protocols.py"
+    assert proto_path.is_file(), f"Missing canonical protocols.py: {proto_path}"
+    src = proto_path.read_text(encoding="utf-8")
+    for forbidden in ("torch.randint", "[:512]", "[:2000]"):
+        assert forbidden not in src, f"Forbidden shortcut '{forbidden}' found in protocols.py"
+
+
+def test_full_epoch_coverage_exact() -> None:
+    """Every training sample 0..N-1 must be seen exactly `epochs` times (no randint subsampling)."""
+    from src.candidate1_mgdan.models_native import DenseMLP
+    from src.candidate1_mgdan.protocols import eval_static_iid
+
+    torch.manual_seed(602)
+    N_tr, N_te, epochs = 100, 40, 3
+    X_tr, y_tr = torch.randn(N_tr, 16), torch.randint(0, 4, (N_tr,))
+    X_te, y_te = torch.randn(N_te, 16), torch.randint(0, 4, (N_te,))
+    model = DenseMLP(16, 32, 4, num_layers=2)
+    res = eval_static_iid(model, X_tr, y_tr, X_te, y_te, epochs=epochs, batch_size=32, lr=1e-2, device=torch.device("cpu"))
+    stamp = res["audit_stamp"]
+    assert stamp.train_samples_seen == epochs * N_tr
+    assert stamp.train_dataset_size == N_tr
+    assert stamp.data_coverage_ok is True
+
+
+def test_on_task_end_receives_100_percent_task_data() -> None:
+    """on_task_end MUST receive 100% of task training samples (catches Xt[:512] truncation)."""
+    from src.candidate1_mgdan.models_native import ContinualModelBase
+    from src.candidate1_mgdan.protocols import eval_split_class_il
+
+    class _SpyModel(ContinualModelBase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(8, 4)
+            self.seen_on_task_end: list[int] = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc(x)
+
+        def on_task_end(self, x_task: torch.Tensor, y_task: torch.Tensor) -> None:
+            self.seen_on_task_end.append(int(x_task.shape[0]))
+
+        def flops_per_sample(self) -> int:
+            return 64
+
+    torch.manual_seed(603)
+    # 700 samples per task (> 512!)
+    X_tr = torch.randn(1400, 8)
+    y_tr = torch.cat([torch.randint(0, 2, (700,)), torch.randint(2, 4, (700,))])
+    X_te = torch.randn(100, 8)
+    y_te = torch.randint(0, 4, (100,))
+    spy = _SpyModel()
+    _ = eval_split_class_il(
+        spy, X_tr, y_tr, X_te, y_te, num_tasks=2, classes_per_task=2, epochs_per_task=1,
+        batch_size=128, lr=1e-2, device=torch.device("cpu"),
+    )
+    assert spy.seen_on_task_end == [700, 700], f"on_task_end truncated data: {spy.seen_on_task_end}"
+
+
+def test_eval_uses_100_percent_test_set() -> None:
+    """Evaluation MUST score 100% of X_te (N_te = 2500 > 2000 catches X_te[:2000] truncation)."""
+    from src.candidate1_mgdan.models_native import DenseMLP
+    from src.candidate1_mgdan.protocols import eval_plasticity_stress, eval_static_iid
+
+    torch.manual_seed(604)
+    X_tr, y_tr = torch.randn(64, 8), torch.randint(0, 4, (64,))
+    X_te, y_te = torch.randn(2500, 8), torch.randint(0, 4, (2500,))
+    m1 = DenseMLP(8, 16, 4, num_layers=2)
+    r1 = eval_static_iid(m1, X_tr, y_tr, X_te, y_te, epochs=1, batch_size=32, lr=1e-2, device=torch.device("cpu"))
+    assert r1["audit_stamp"].test_samples_eval == 2500
+
+    m2 = DenseMLP(8, 16, 4, num_layers=2)
+    perms = [torch.randperm(8), torch.randperm(8)]
+    r2 = eval_plasticity_stress(m2, X_tr, y_tr, X_te, y_te, perms, epochs_per_task=1, batch_size=32, lr=1e-2, device=torch.device("cpu"))
+    assert r2["audit_stamp"].test_samples_eval == 2500
+
+
+def test_audit_stamp_mandatory_fields() -> None:
+    """Every protocol evaluator must return a frozen AuditStamp with all 10 required fields."""
+    import dataclasses
+    from src.candidate1_mgdan.models_native import DenseMLP
+    from src.candidate1_mgdan.protocols import eval_static_iid
+
+    X_tr, y_tr = torch.randn(32, 8), torch.randint(0, 4, (32,))
+    X_te, y_te = torch.randn(16, 8), torch.randint(0, 4, (16,))
+    res = eval_static_iid(DenseMLP(8, 16, 4, num_layers=2), X_tr, y_tr, X_te, y_te, epochs=2, batch_size=16, lr=1e-2, device=torch.device("cpu"))
+    stamp = res["audit_stamp"]
+    assert dataclasses.is_dataclass(stamp)
+    fields = {f.name for f in dataclasses.fields(stamp)}
+    required = {
+        "model_class", "trainable_params", "aux_buffers", "epochs_completed",
+        "train_samples_seen", "train_dataset_size", "test_samples_eval",
+        "test_dataset_size", "final_train_loss", "data_coverage_ok",
+    }
+    assert required.issubset(fields) and stamp.data_coverage_ok is True
+
+
+def test_single_unified_architecture_and_track2_registry() -> None:
+    """runner.py must NEVER reference legacy DeepMGDANNet/MGDANLayer and must include all 3 Track 2 Drop-Ins."""
+    runner_path = REPO_ROOT / "src" / "candidate1_mgdan" / "runner.py"
+    assert runner_path.is_file(), f"Missing canonical runner.py: {runner_path}"
+    src = runner_path.read_text(encoding="utf-8")
+    for legacy in ("DeepMGDANNet", "MGDANLayer", "TransformerMGDANClassifier"):
+        assert legacy not in src, f"Legacy architecture '{legacy}' leaked into runner.py"
+    for track2 in ("MLPWithAstrocyte", "TransformerWithAstrocyte", "ResNet1DWithAstrocyte"):
+        assert track2 in src, f"Missing Track 2 Drop-In '{track2}' in runner.py"
