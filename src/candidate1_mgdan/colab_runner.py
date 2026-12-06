@@ -35,6 +35,7 @@ from .benchmarks import (
     eval_asymmetric_revisiting,
     eval_plasticity_stress,
     eval_split_class_il,
+    eval_static_iid,
     load_flat_dataset,
 )
 from .biosignal_backbone import load_or_build_uci_har_features
@@ -43,8 +44,10 @@ from .mgdan_layer import DeepMGDANNet
 from .published_baselines import (
     ActiveDendritesBaseline,
     L2PBaseline,
+    NeuronAstrocyteBaseline,
     SynapticIntelligenceWrapper,
     TransformerActiveDendritesBaseline,
+    XdGBaseline,
 )
 from .transformer_dropin import (
     TransformerDenseFFNBaseline,
@@ -53,8 +56,10 @@ from .transformer_dropin import (
     load_20newsgroups_sequences,
     match_transformer_ffn_dim,
 )
+from .tripartite_syncytium import TransformerTripartiteMGDAN, TripartiteMGDANNet
 
 ALL_SUITES = (
+    "static_iid_parity",
     "vision_cifar100_class_il",
     "nlp_20ng_transformer_class_il",
     "biosignal_har_1dresnet_class_il",
@@ -65,6 +70,7 @@ ALL_SUITES = (
 )
 
 CORE_4_DOMAINS = (
+    "static_iid_parity",
     "vision_cifar100_class_il",
     "nlp_20ng_transformer_class_il",
     "biosignal_har_1dresnet_class_il",
@@ -72,6 +78,7 @@ CORE_4_DOMAINS = (
 )
 
 SUITE_META = {
+    "static_iid_parity": ("GATE 1: Static IID Parity (Vision + NLP + Bio-Signal)", "Verify >= Dense IID Accuracy & <= 2.5x Speed"),
     "vision_cifar100_class_il": ("Domain 1: Vision (Split CIFAR-100, ResNet-18)", "Replay-Free 10-Task 100-Class Class-IL"),
     "nlp_20ng_transformer_class_il": ("Domain 2: NLP Sequence (20 Newsgroups, Shared Transformer)", "Apples-to-Apples Drop-In FFN 5-Task Class-IL"),
     "biosignal_har_1dresnet_class_il": ("Domain 3: Bio-Signal Time-Series (UCI HAR, 1D-ResNet)", "Replay-Free 3-Task Wearable Activity Class-IL"),
@@ -283,6 +290,22 @@ def export_compact_agent_summary(dirs: Dict[str, str], mode: str = "full") -> Tu
         md_lines.append("")
         compact_json[suite] = suite_compact
 
+    iid_path = os.path.join(dirs["results"], f"{mode}_static_iid_parity_summary.json")
+    if os.path.exists(iid_path):
+        with open(iid_path, "r", encoding="utf-8") as f:
+            iid_data = json.load(f)
+        md_lines.append("## GATE 1: Static IID Parity & Efficiency")
+        md_lines.append("| Domain | Model | IID Acc | ms/st | Speed vs Dense | EffSynOps |")
+        md_lines.append("|---|---|---:|---:|---:|---:|")
+        for dom, models_d in iid_data.items():
+            dense_ms = max(1e-6, models_d.get("Dense (Static)", {}).get("ms_per_step_mean", 1.0))
+            for m_name, agg in models_d.items():
+                acc_m, acc_s = agg.get("iid_acc_mean", 0.0) * 100, agg.get("iid_acc_std", 0.0) * 100
+                ms = agg.get("ms_per_step_mean", 0.0)
+                syn = agg.get("eff_synops_mean", 0.0)
+                md_lines.append(f"| {dom} | {m_name} | {acc_m:.1f}±{acc_s:.1f}% | {ms:.2f} | {ms/dense_ms:.2f}x | {syn:.0f} |")
+        md_lines.append("")
+
     ko_path = os.path.join(dirs["results"], "insilico_knockouts_ip3r2.json")
     if os.path.exists(ko_path):
         with open(ko_path, "r", encoding="utf-8") as f:
@@ -304,6 +327,76 @@ def export_compact_agent_summary(dirs: Dict[str, str], mode: str = "full") -> Tu
     with open(js_path, "w", encoding="utf-8") as f:
         json.dump(compact_json, f, indent=2)
     return md_path, js_path
+
+
+def run_suite_static_iid_parity(
+    mode: str, dirs: Dict[str, str], device: torch.device, logger: DriveLogger
+) -> Dict[str, Dict[str, Dict[str, float]]]:
+    """GATE 1: Static IID Parity & Efficiency across Vision (CIFAR-100), NLP (20NG), and Bio-Signal (UCI HAR)."""
+    num_seeds = 1 if mode == "smoke" else 3
+    steps = 40 if mode == "smoke" else 300
+    all_dom_summaries: Dict[str, Dict[str, Dict[str, float]]] = {}
+
+    domain_specs = [
+        ("NLP_20NG_IID", "nlp"),
+        ("Vision_CIFAR100_IID", "vision"),
+        ("BioSignal_HAR_IID", "biosignal"),
+    ]
+    if mode == "smoke":
+        # In smoke mode, run NLP_20NG_IID fast; run Vision/HAR if cached
+        domain_specs = [("NLP_20NG_IID", "nlp")]
+
+    for dom_name, kind in domain_specs:
+        logger.log(f"[static_iid_parity] Loading {dom_name}...")
+        if kind == "vision":
+            X_tr, y_tr, X_te, y_te = _extract_or_load_cifar100_resnet18(dirs["datasets"], device, logger)
+            d_in, d_model, d_out, seq_len = 512, 256, 100, 1
+        elif kind == "nlp":
+            X_tr, y_tr, X_te, y_te = load_20newsgroups_sequences(dirs["datasets"], seq_len=16, d_model=128, device=device)
+            d_in, d_model, d_out, seq_len = 128, 128, 20, 16
+        else:
+            X_tr, y_tr, X_te, y_te = load_or_build_uci_har_features(dirs["datasets"], device=device, out_dim=128)
+            d_in, d_model, d_out, seq_len = 128, 128, 6, 1
+
+        dom_runs: Dict[str, List[Dict[str, float]]] = {}
+        for seed in range(num_seeds):
+            torch.manual_seed(seed)
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(seed)
+            if seq_len > 1:
+                models = {
+                    "Dense (Static)": TransformerDenseFFNBaseline(d_model, d_model, d_out, num_layers=2, num_heads=4, seq_len=seq_len).to(device),
+                    "NeuronAstrocyte (PNAS 2023)": NeuronAstrocyteBaseline(d_in, d_model, d_out, num_processes=32, num_layers=2, num_heads=4, seq_len=seq_len).to(device),
+                    MGDAN_KEY: TransformerTripartiteMGDAN(
+                        d_model, d_model, d_out, num_layers=2, num_heads=4, num_territories=d_out,
+                        top_k=4, seq_len=seq_len, lock_trunk=False, use_shared_readout=True,
+                    ).to(device),
+                }
+            else:
+                models = {
+                    "Dense (Static)": DeepDenseMLPBaseline(d_in, d_model, d_out, activation="silu").to(device),
+                    "NeuronAstrocyte (PNAS 2023)": NeuronAstrocyteBaseline(d_in, d_model, d_out, num_processes=32, num_layers=2, seq_len=1).to(device),
+                    MGDAN_KEY: TripartiteMGDANNet(
+                        d_in, d_model, d_out, num_layers=2, num_territories=d_out, top_k=4,
+                        lock_trunk=False, use_shared_readout=True,
+                    ).to(device),
+                }
+            for name, m in models.items():
+                torch.manual_seed(seed + 100)
+                res = eval_static_iid(m, X_tr, y_tr, X_te, y_te, steps=steps, batch_size=128, lr=2e-3, device=device)
+                dom_runs.setdefault(name, []).append(res)
+                logger.log(
+                    f"[static_iid_parity | {dom_name} | S{seed+1}/{num_seeds}] {name:<30} -> "
+                    f"IID={res['iid_acc']*100:5.1f}% ms={res['ms_per_step']:.2f} synops={res['eff_synops']:.0f}"
+                )
+            del models
+            _cleanup_gpu()
+        all_dom_summaries[dom_name] = _aggregate_suite(dom_runs, primary_key="iid_acc")
+
+    out_p = os.path.join(dirs["results"], f"{mode}_static_iid_parity_summary.json")
+    with open(out_p, "w", encoding="utf-8") as f:
+        json.dump(all_dom_summaries, f, indent=2)
+    return all_dom_summaries
 
 
 def _extract_or_load_cifar100_resnet18(
@@ -366,16 +459,11 @@ def run_suite_vision_cifar100(
         if device.type == "cuda":
             torch.cuda.manual_seed_all(seed)
 
-        mgdan = DeepMGDANNet(
-            d_in=512, d_model=256, d_out=100, num_layers=3, num_branches=100, d_branch=8,
-            basis_rank=0, top_k_branches=4, tau_a_base=8.0, tau_a_growth=1.0, alpha_res=0.5,
-            activation="silu", d_plastic=0, use_sparse_gemm=False,
-            stability_triggered=True, stability_beta0=0.35,
-            context_anchored_routing=True, committed_only_maturation=True,
-            use_bio_divnorm=True, column_local_maturation=True, top_down_certainty=False,
-            use_pop_centering=True, use_neuromod_keys=True,
-            use_bounded_readout=True, readout_scale=8.0, alpha_spend=0.08,
-            use_lateral_whitening=True, whitening_lambda=1.0,
+        mgdan = TripartiteMGDANNet(
+            d_in=512, d_model=256, d_out=100, num_layers=2, num_territories=100, top_k=4,
+            alpha_res=0.5, alpha_tri=0.8, activation="silu",
+            use_astrocyte=True, use_forward_gain=True, use_metabolic_gate=True,
+            use_lateral_whitening=True, use_neuromod_keys=True, lock_trunk=True,
         ).to(device)
         h_deep = match_deep_mlp_hidden(mgdan.memory_audit()["total_trainable"], 512, 100, num_layers=3)
         models = {
@@ -383,33 +471,22 @@ def run_suite_vision_cifar100(
             "Online-EWC": DeepOnlineEWCBaseline(512, h_deep, 100, ewc_lambda=250.0, activation="silu").to(device),
             "SI": SynapticIntelligenceWrapper(DeepDenseMLPBaseline(512, h_deep, 100, activation="silu"), si_c=1.0).to(device),
             "ActiveDendrites": ActiveDendritesBaseline(512, h_deep, 100, num_segments=8, kwta_frac=0.25).to(device),
+            "L2P (Class-Masked)": L2PBaseline(512, 256, 100, pool_size=20, prompt_len=4, top_n=4, num_heads=4, seq_len=1, use_class_mask=True).to(device),
+            "NeuronAstrocyte (PNAS 2023)": NeuronAstrocyteBaseline(512, 256, 100, num_processes=32, num_layers=2, seq_len=1).to(device),
+            "XdG (PNAS 2018, Oracle)": SynapticIntelligenceWrapper(XdGBaseline(512, 256, 100, max_tasks=10, seq_len=1), si_c=1.0).to(device),
             "NCM": CosineNCMBaseline(512, 100).to(device),
             "RanPAC": RanPACBaseline(512, 100, d_proj=2048, ridge_lambda=100.0).to(device),
-            "L2P": L2PBaseline(512, 256, 100, pool_size=20, prompt_len=4, top_n=4, num_heads=4, seq_len=1).to(device),
-            "MGDAN w/o Astrocyte (Step-Freeze)": DeepFrozenSlotMoEBaseline(
-                512, 256, 100, num_layers=3, num_branches=100, d_branch=8, basis_rank=0,
-                top_k_branches=4, freeze_steps=40, alpha_res=0.5, d_plastic=0,
-                use_sparse_gemm=False, context_anchored_routing=True, use_bio_divnorm=True,
-                use_pop_centering=True, use_bounded_readout=True, readout_scale=8.0,
+            "w/o Astrocyte (Shared Trunk)": TripartiteMGDANNet(
+                512, 256, 100, num_layers=2, num_territories=100, top_k=4,
+                use_astrocyte=False, lock_trunk=False,
             ).to(device),
-            "MGDAN w/o Metabolic Gate": DeepMGDANNet(
-                d_in=512, d_model=256, d_out=100, num_layers=3, num_branches=100, d_branch=8,
-                basis_rank=0, top_k_branches=4, tau_a_base=8.0, tau_a_growth=1.0, alpha_res=0.5,
-                activation="silu", use_metabolic_gate=False, d_plastic=0, use_sparse_gemm=False,
-                context_anchored_routing=True, use_bio_divnorm=True, use_pop_centering=True,
-                use_neuromod_keys=True, use_bounded_readout=True, readout_scale=8.0,
-                use_lateral_whitening=True, whitening_lambda=1.0,
+            "w/o Forward Tripartite Gain": TripartiteMGDANNet(
+                512, 256, 100, num_layers=2, num_territories=100, top_k=4,
+                use_astrocyte=True, use_forward_gain=False, use_metabolic_gate=True, lock_trunk=True,
             ).to(device),
-            "MGDAN w/o Lateral Whitening": DeepMGDANNet(
-                d_in=512, d_model=256, d_out=100, num_layers=3, num_branches=100, d_branch=8,
-                basis_rank=0, top_k_branches=4, tau_a_base=8.0, tau_a_growth=1.0, alpha_res=0.5,
-                activation="silu", d_plastic=0, use_sparse_gemm=False,
-                stability_triggered=True, stability_beta0=0.35,
-                context_anchored_routing=True, committed_only_maturation=True,
-                use_bio_divnorm=True, column_local_maturation=True, top_down_certainty=False,
-                use_pop_centering=True, use_neuromod_keys=True,
-                use_bounded_readout=True, readout_scale=8.0, alpha_spend=0.08,
-                use_lateral_whitening=False,
+            "w/o Metabolic Consolidation": TripartiteMGDANNet(
+                512, 256, 100, num_layers=2, num_territories=100, top_k=4,
+                use_astrocyte=True, use_forward_gain=True, use_metabolic_gate=False, lock_trunk=False,
             ).to(device),
             MGDAN_KEY: mgdan,
         }
@@ -466,12 +543,11 @@ def run_suite_nlp_20ng_transformer(
         if device.type == "cuda":
             torch.cuda.manual_seed_all(seed)
 
-        tf_mgdan = TransformerMGDANClassifier(
-            d_model=d_model, d_out=d_out, num_layers=2, num_heads=4,
-            num_branches=20, d_branch=8, top_k_branches=4, tau_a_base=8.0,
-            use_metabolic_gate=True, use_lateral_whitening=True, whitening_lambda=1.0,
-            use_neuromod_keys=True, use_pop_centering=True, use_bounded_readout=True,
-            readout_scale=8.0, alpha_spend=0.08, seq_len=seq_len,
+        tf_mgdan = TransformerTripartiteMGDAN(
+            d_model=d_model, d_ffn=d_model, d_out=d_out, num_layers=2, num_heads=4,
+            num_territories=20, top_k=4, seq_len=seq_len,
+            use_astrocyte=True, use_forward_gain=True, use_metabolic_gate=True,
+            use_lateral_whitening=True, use_neuromod_keys=True, lock_trunk=True,
         ).to(device)
         d_ffn = match_transformer_ffn_dim(tf_mgdan.memory_audit()["total_trainable"], d_model, d_out, num_layers=2)
         models = {
@@ -483,20 +559,20 @@ def run_suite_nlp_20ng_transformer(
             "ActiveDendrites": TransformerActiveDendritesBaseline(
                 d_model, max(64, d_ffn // 2), d_out, num_layers=2, num_heads=4, num_segments=8, kwta_frac=0.25, seq_len=seq_len
             ).to(device),
-            "L2P": L2PBaseline(d_model, d_model, d_out, pool_size=20, prompt_len=4, top_n=4, num_heads=4, seq_len=seq_len).to(device),
-            "MGDAN w/o Metabolic Gate": TransformerMGDANClassifier(
-                d_model=d_model, d_out=d_out, num_layers=2, num_heads=4,
-                num_branches=20, d_branch=8, top_k_branches=4, tau_a_base=8.0,
-                use_metabolic_gate=False, use_lateral_whitening=True, whitening_lambda=1.0,
-                use_neuromod_keys=True, use_pop_centering=True, use_bounded_readout=True,
-                readout_scale=8.0, alpha_spend=0.08, seq_len=seq_len,
+            "L2P (Class-Masked)": L2PBaseline(d_model, d_model, d_out, pool_size=20, prompt_len=4, top_n=4, num_heads=4, seq_len=seq_len, use_class_mask=True).to(device),
+            "NeuronAstrocyte (PNAS 2023)": NeuronAstrocyteBaseline(d_model, d_model, d_out, num_processes=20, num_layers=2, num_heads=4, seq_len=seq_len).to(device),
+            "XdG (PNAS 2018, Oracle)": SynapticIntelligenceWrapper(XdGBaseline(d_model, d_model, d_out, max_tasks=5, num_heads=4, seq_len=seq_len), si_c=1.0).to(device),
+            "w/o Astrocyte (Shared Trunk)": TransformerTripartiteMGDAN(
+                d_model, d_model, d_out, num_layers=2, num_heads=4, num_territories=20, top_k=4,
+                seq_len=seq_len, use_astrocyte=False, lock_trunk=False,
             ).to(device),
-            "MGDAN w/o Lateral Whitening": TransformerMGDANClassifier(
-                d_model=d_model, d_out=d_out, num_layers=2, num_heads=4,
-                num_branches=20, d_branch=8, top_k_branches=4, tau_a_base=8.0,
-                use_metabolic_gate=True, use_lateral_whitening=False,
-                use_neuromod_keys=True, use_pop_centering=True, use_bounded_readout=True,
-                readout_scale=8.0, alpha_spend=0.08, seq_len=seq_len,
+            "w/o Forward Tripartite Gain": TransformerTripartiteMGDAN(
+                d_model, d_model, d_out, num_layers=2, num_heads=4, num_territories=20, top_k=4,
+                seq_len=seq_len, use_astrocyte=True, use_forward_gain=False, use_metabolic_gate=True, lock_trunk=True,
+            ).to(device),
+            "w/o Metabolic Consolidation": TransformerTripartiteMGDAN(
+                d_model, d_model, d_out, num_layers=2, num_heads=4, num_territories=20, top_k=4,
+                seq_len=seq_len, use_astrocyte=True, use_forward_gain=True, use_metabolic_gate=False, lock_trunk=False,
             ).to(device),
             MGDAN_KEY: tf_mgdan,
         }
@@ -552,16 +628,11 @@ def run_suite_biosignal_har_1dresnet(
         if device.type == "cuda":
             torch.cuda.manual_seed_all(seed)
 
-        mgdan = DeepMGDANNet(
-            d_in=128, d_model=128, d_out=6, num_layers=3, num_branches=18, d_branch=8,
-            basis_rank=0, top_k_branches=3, tau_a_base=8.0, tau_a_growth=1.0, alpha_res=0.5,
-            activation="silu", d_plastic=0, use_sparse_gemm=False,
-            stability_triggered=True, stability_beta0=0.35,
-            context_anchored_routing=True, committed_only_maturation=True,
-            use_bio_divnorm=True, column_local_maturation=True, top_down_certainty=False,
-            use_pop_centering=True, use_neuromod_keys=True,
-            use_bounded_readout=True, readout_scale=8.0, alpha_spend=0.08,
-            use_lateral_whitening=True, whitening_lambda=1.0,
+        mgdan = TripartiteMGDANNet(
+            d_in=128, d_model=128, d_out=6, num_layers=2, num_territories=18, top_k=3,
+            alpha_res=0.5, alpha_tri=0.8, activation="silu",
+            use_astrocyte=True, use_forward_gain=True, use_metabolic_gate=True,
+            use_lateral_whitening=True, use_neuromod_keys=True, lock_trunk=True,
         ).to(device)
         h_deep = match_deep_mlp_hidden(mgdan.memory_audit()["total_trainable"], 128, 6, num_layers=3)
         models = {
@@ -569,15 +640,21 @@ def run_suite_biosignal_har_1dresnet(
             "Online-EWC": DeepOnlineEWCBaseline(128, h_deep, 6, ewc_lambda=250.0, activation="silu").to(device),
             "SI": SynapticIntelligenceWrapper(DeepDenseMLPBaseline(128, h_deep, 6, activation="silu"), si_c=1.0).to(device),
             "ActiveDendrites": ActiveDendritesBaseline(128, h_deep, 6, num_segments=8, kwta_frac=0.25).to(device),
+            "L2P (Class-Masked)": L2PBaseline(128, 128, 6, pool_size=12, prompt_len=4, top_n=3, num_heads=4, seq_len=1, use_class_mask=True).to(device),
+            "NeuronAstrocyte (PNAS 2023)": NeuronAstrocyteBaseline(128, 128, 6, num_processes=18, num_layers=2, seq_len=1).to(device),
+            "XdG (PNAS 2018, Oracle)": SynapticIntelligenceWrapper(XdGBaseline(128, 128, 6, max_tasks=3, seq_len=1), si_c=1.0).to(device),
             "NCM": CosineNCMBaseline(128, 6).to(device),
             "RanPAC": RanPACBaseline(128, 6, d_proj=1024, ridge_lambda=50.0).to(device),
-            "MGDAN w/o Metabolic Gate": DeepMGDANNet(
-                d_in=128, d_model=128, d_out=6, num_layers=3, num_branches=18, d_branch=8,
-                basis_rank=0, top_k_branches=3, tau_a_base=8.0, tau_a_growth=1.0, alpha_res=0.5,
-                activation="silu", use_metabolic_gate=False, d_plastic=0, use_sparse_gemm=False,
-                context_anchored_routing=True, use_bio_divnorm=True, use_pop_centering=True,
-                use_neuromod_keys=True, use_bounded_readout=True, readout_scale=8.0,
-                use_lateral_whitening=True, whitening_lambda=1.0,
+            "w/o Astrocyte (Shared Trunk)": TripartiteMGDANNet(
+                128, 128, 6, num_layers=2, num_territories=18, top_k=3, use_astrocyte=False, lock_trunk=False
+            ).to(device),
+            "w/o Forward Tripartite Gain": TripartiteMGDANNet(
+                128, 128, 6, num_layers=2, num_territories=18, top_k=3,
+                use_astrocyte=True, use_forward_gain=False, use_metabolic_gate=True, lock_trunk=True,
+            ).to(device),
+            "w/o Metabolic Consolidation": TripartiteMGDANNet(
+                128, 128, 6, num_layers=2, num_territories=18, top_k=3,
+                use_astrocyte=True, use_forward_gain=True, use_metabolic_gate=False, lock_trunk=False,
             ).to(device),
             MGDAN_KEY: mgdan,
         }
@@ -904,7 +981,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                 logger.log(f"[force] Removed previous checkpoint: {ckpt}")
         t0 = time.perf_counter()
         logger.banner(s_idx, len(args.suites), suite)
-        if suite == "vision_cifar100_class_il":
+        if suite == "static_iid_parity":
+            run_suite_static_iid_parity(args.mode, dirs, device, logger)
+        elif suite == "vision_cifar100_class_il":
             s = run_suite_vision_cifar100(args.mode, dirs, device, logger)
             logger.suite_summary_table(suite, s, "class_il_avg", "old_tasks_ret", "ClassIL", "OldRet")
         elif suite == "nlp_20ng_transformer_class_il":

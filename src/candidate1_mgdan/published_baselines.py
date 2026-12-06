@@ -9,7 +9,7 @@ Implements peer-reviewed baselines faithfully from their original publications:
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -50,6 +50,12 @@ class SynapticIntelligenceWrapper(ContinualModelBase):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.base(x)
+
+    def set_active_classes(self, c_lo: int, c_hi: int) -> None:
+        self.base.set_active_classes(c_lo, c_hi)
+
+    def set_task_id(self, task_id: int) -> None:
+        self.base.set_task_id(task_id)
 
     @torch.no_grad()
     def post_backward_gate(self) -> None:
@@ -273,6 +279,7 @@ class L2PBaseline(ContinualModelBase):
         num_heads: int = 4,
         pull_lambda: float = 0.5,
         seq_len: int = 1,
+        use_class_mask: bool = True,
     ) -> None:
         super().__init__()
         self.d_in = d_in
@@ -283,6 +290,8 @@ class L2PBaseline(ContinualModelBase):
         self.top_n = top_n
         self.pull_lambda = pull_lambda
         self.seq_len = seq_len
+        self.use_class_mask = use_class_mask
+        self._active_classes: Optional[Tuple[int, int]] = None
 
         self.in_proj = nn.Linear(d_in, d_model) if d_in != d_model else nn.Identity()
         self.prompt_keys = nn.Parameter(torch.randn(pool_size, d_model) / math.sqrt(d_model))
@@ -292,6 +301,9 @@ class L2PBaseline(ContinualModelBase):
         self.head = nn.Linear(d_model, d_out)
         self._last_h: Optional[torch.Tensor] = None
         self._last_pull_sim: Optional[torch.Tensor] = None
+
+    def set_active_classes(self, c_lo: int, c_hi: int) -> None:
+        self._active_classes = (c_lo, c_hi)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.ndim == 2:
@@ -314,7 +326,14 @@ class L2PBaseline(ContinualModelBase):
         pooled = h[:, : self.top_n * self.prompt_len].mean(dim=1) + h[:, self.top_n * self.prompt_len :].mean(dim=1)
         if not self.training:
             self._last_h = pooled.detach()
-        return self.head(pooled)
+        logits = self.head(pooled)
+        # Authentic L2P (Wang et al., CVPR 2022) class-masked training loss prevents old-class head collapse
+        if self.training and self.use_class_mask and self._active_classes is not None:
+            c_lo, c_hi = self._active_classes
+            mask = torch.ones_like(logits, dtype=torch.bool)
+            mask[:, c_lo:c_hi] = False
+            logits = logits.masked_fill(mask, -1e9)
+        return logits
 
     def compute_extra_loss(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
         if self._last_pull_sim is None:
@@ -333,3 +352,141 @@ class L2PBaseline(ContinualModelBase):
 
     def effective_synops_per_sample(self, act_sparsity: float) -> float:
         return float(self.flops_per_sample() // 2)
+
+
+class NeuronAstrocyteBaseline(ContinualModelBase):
+    """Neuron-Astrocyte Tripartite Network (Kozachkov, Kastanenka & Krotov, PNAS 2023).
+
+    Implements tripartite synapse associative modulation in the forward pass:
+    astrocyte process states compute rank-r associative memory modulating neuronal
+    synaptic gain, WITHOUT IP3R2 metabolic consolidation lock (clean PNAS 2023 baseline).
+    Supports both 2D [N, d_in] and 3D [N, L, d_in] inputs.
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        d_model: int,
+        d_out: int,
+        num_processes: int = 32,
+        num_layers: int = 2,
+        num_heads: int = 4,
+        seq_len: int = 1,
+    ) -> None:
+        super().__init__()
+        self.d_in = d_in
+        self.d_model = d_model
+        self.d_out = d_out
+        self.num_processes = num_processes
+        self.num_layers = num_layers
+        self.seq_len = seq_len
+
+        self.in_proj = nn.Linear(d_in, d_model) if d_in != d_model else nn.Identity()
+        self.attns = nn.ModuleList([ContextualSelfAttention(d_model, num_heads) for _ in range(num_layers)])
+        self.fcs = nn.ModuleList([nn.Linear(d_model, d_model) for _ in range(num_layers)])
+        self.norms = nn.ModuleList([BioDivisiveNorm(d_model) for _ in range(num_layers)])
+        # Astrocyte process keys & tripartite gain projections (PNAS 2023)
+        self.astro_k = nn.Parameter(torch.randn(num_processes, d_model) / math.sqrt(d_model))
+        self.astro_v = nn.Parameter(torch.randn(num_layers, num_processes, d_model) * 0.1)
+        self.head = nn.Linear(d_model, d_out)
+        self._last_h: Optional[torch.Tensor] = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        is_seq = x.ndim == 3
+        h = self.in_proj(x)
+        q_in = h.mean(dim=1) if is_seq else h  # [N, d_model]
+        # Tripartite astrocyte associative weights: softmax(q * K^T / sqrt(d))
+        astro_w = F.softmax(torch.matmul(q_in, self.astro_k.t()) / math.sqrt(self.d_model), dim=-1)  # [N, P]
+
+        for l, (attn, fc, norm) in enumerate(zip(self.attns, self.fcs, self.norms)):
+            if is_seq:
+                h = norm(h + 0.5 * attn(h))
+            g_l = torch.matmul(astro_w, self.astro_v[l])  # [N, d_model]
+            if is_seq:
+                g_l = g_l.unsqueeze(1)
+            z = fc(h) * (1.0 + torch.tanh(g_l))
+            h = norm(h + 0.5 * F.silu(z))
+
+        pooled = h.mean(dim=1) if is_seq else h
+        if not self.training:
+            self._last_h = pooled.detach()
+        return self.head(pooled)
+
+    def get_last_hidden(self) -> Optional[torch.Tensor]:
+        return self._last_h
+
+    def flops_per_sample(self) -> int:
+        attn = self.num_layers * (2 * self.seq_len * self.seq_len * self.d_model) if self.seq_len > 1 else 0
+        fc = self.num_layers * self.seq_len * self.d_model * self.d_model
+        astro = self.num_processes * self.d_model * (1 + self.num_layers)
+        return 2 * (attn + fc + astro + self.d_model * self.d_out)
+
+    def effective_synops_per_sample(self, act_sparsity: float) -> float:
+        return float(self.flops_per_sample() // 2) * (1.0 - 0.5 * act_sparsity)
+
+
+class XdGBaseline(ContinualModelBase):
+    """Context-Dependent Gating — XdG (Masse, Grant & Freedman, PNAS 2018) — Task-ID Oracle Upper Bound.
+
+    Applies deterministic task-specific binary gating (80% sparsity per task_id) to each hidden layer
+    combined with Synaptic Intelligence (SI) stabilization. Requires Task-ID at both train and eval.
+    Supports both 2D [N, d_in] and 3D [N, L, d_in] inputs.
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        d_out: int,
+        max_tasks: int = 20,
+        sparsity: float = 0.8,
+        num_heads: int = 4,
+        seq_len: int = 1,
+    ) -> None:
+        super().__init__()
+        self.d_in = d_in
+        self.d_hidden = d_hidden
+        self.d_out = d_out
+        self.max_tasks = max_tasks
+        self.sparsity = sparsity
+        self.seq_len = seq_len
+        self._task_id: int = 0
+
+        self.in_proj = nn.Linear(d_in, d_hidden)
+        self.attn = ContextualSelfAttention(d_hidden, num_heads) if seq_len > 1 else None
+        self.fc1 = nn.Linear(d_hidden, d_hidden)
+        self.head = nn.Linear(d_hidden, d_out)
+
+        # Deterministic 80%-sparse binary context masks per task_id
+        g = torch.Generator(device="cpu").manual_seed(2018)
+        m0 = (torch.rand(max_tasks, d_hidden, generator=g) >= sparsity).float()
+        m1 = (torch.rand(max_tasks, d_hidden, generator=g) >= sparsity).float()
+        self.register_buffer("masks0", m0)
+        self.register_buffer("masks1", m1)
+        self._last_h: Optional[torch.Tensor] = None
+
+    def set_task_id(self, task_id: int) -> None:
+        self._task_id = int(task_id) % self.max_tasks
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        is_seq = x.ndim == 3
+        m0 = self.masks0[self._task_id]
+        m1 = self.masks1[self._task_id]
+        h = F.silu(self.in_proj(x)) * (m0.view(1, 1, -1) if is_seq else m0.unsqueeze(0))
+        if is_seq and self.attn is not None:
+            h = h + 0.5 * self.attn(h)
+        h = F.silu(self.fc1(h)) * (m1.view(1, 1, -1) if is_seq else m1.unsqueeze(0))
+        pooled = h.mean(dim=1) if is_seq else h
+        if not self.training:
+            self._last_h = pooled.detach()
+        return self.head(pooled)
+
+    def get_last_hidden(self) -> Optional[torch.Tensor]:
+        return self._last_h
+
+    def flops_per_sample(self) -> int:
+        return 2 * self.seq_len * (self.d_in * self.d_hidden + self.d_hidden * self.d_hidden) + 2 * self.d_hidden * self.d_out
+
+    def effective_synops_per_sample(self, act_sparsity: float) -> float:
+        active = 1.0 - self.sparsity
+        return float(self.seq_len * (self.d_in * self.d_hidden + self.d_hidden * self.d_hidden * active) + self.d_hidden * self.d_out * active)

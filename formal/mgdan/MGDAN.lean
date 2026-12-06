@@ -7,6 +7,7 @@ import MGDAN.ClassILCollapseAndFix
 import MGDAN.BioFirstClassILTheory
 import MGDAN.LateralWhiteningAndWelford
 import MGDAN.HomeostaticReplenishment
+import MGDAN.TripartiteSyncytium
 
 #print axioms MGDAN.astro_ca_in_unit_interval
 #print axioms MGDAN.confidence_mod_monotone
@@ -57,3 +58,9 @@ import MGDAN.HomeostaticReplenishment
 #print axioms MGDAN.zero_fanout_turnover_zero_perturbation
 #print axioms MGDAN.bounded_downscale_turnover_perturbation
 #print axioms MGDAN.dormant_utility_selection_minimizes_memory_loss
+#print axioms MGDAN.tripartite_static_capacity_dominance
+#print axioms MGDAN.cross_layer_tripartite_subspace_isolation
+#print axioms MGDAN.tripartite_multilayer_gated_drift_bound
+#print axioms MGDAN.astrocyte_forward_ablation_margin_collapse
+#print axioms MGDAN.tripartite_parameter_complexity_vs_dense_moe
+#print axioms MGDAN.vectorized_welford_scatter_exact_equiv

@@ -40,6 +40,14 @@ class ContinualModelBase(nn.Module):
         MGDAN never implements or uses this oracle!)."""
         pass
 
+    def set_active_classes(self, c_lo: int, c_hi: int) -> None:
+        """Optional hook for class-masked training baselines (e.g. L2P CVPR 2022); no-op for MGDAN."""
+        pass
+
+    def set_task_id(self, task_id: int) -> None:
+        """Optional hook for Task-ID oracle upper-bound baselines (e.g. XdG PNAS 2018); no-op for MGDAN."""
+        pass
+
     def get_last_hidden(self) -> Optional[torch.Tensor]:
         return None
 

@@ -309,6 +309,8 @@ def eval_split_class_il(
     t0 = time.perf_counter()
 
     for t_idx, (c_lo, c_hi) in enumerate(task_splits):
+        model.set_active_classes(c_lo, c_hi)
+        model.set_task_id(t_idx)
         mask = (y_tr >= c_lo) & (y_tr < c_hi)
         Xt, yt = X_tr[mask], y_tr[mask]
         n = Xt.shape[0]
@@ -334,7 +336,8 @@ def eval_split_class_il(
     per_task_acc: List[float] = []
     eval_hiddens: List[torch.Tensor] = []
     with torch.no_grad():
-        for c_lo, c_hi in task_splits:
+        for t_idx, (c_lo, c_hi) in enumerate(task_splits):
+            model.set_task_id(t_idx)
             mask = (y_te >= c_lo) & (y_te < c_hi)
             X_eval, y_eval = X_te[mask], y_te[mask]
             # Evaluate in chunks of 512 to stay well within 4 GB VRAM on CIFAR-100
@@ -358,6 +361,63 @@ def eval_split_class_il(
         "class_il_avg": avg_class_il,
         "old_tasks_ret": old_ret,
         "last_task_acc": last_acc,
+        "ms_per_step": ms_per_step,
+        "total_mem_kb": mem["total_kb"],
+        "flops_per_sample": float(model.flops_per_sample()),
+        "eff_synops": float(model.effective_synops_per_sample(act_spars)),
+        "act_sparsity": act_spars,
+        "dormant_ratio": compute_dormant_ratio(h_cat),
+        "effective_rank": compute_effective_rank(h_cat),
+        **_layer_budget_metrics(model),
+    }
+
+
+def eval_static_iid(
+    model: ContinualModelBase,
+    X_tr: torch.Tensor,
+    y_tr: torch.Tensor,
+    X_te: torch.Tensor,
+    y_te: torch.Tensor,
+    steps: int = 300,
+    batch_size: int = 128,
+    lr: float = 2e-3,
+    device: torch.device = torch.device("cuda"),
+) -> Dict[str, float]:
+    """Gate 1: Standard Static IID Benchmark (verifies parity & speed vs Dense MLP/Transformer)."""
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=lr, weight_decay=0.0, fused=(device.type == "cuda")
+    )
+    n = X_tr.shape[0]
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+
+    model.train()
+    for _ in range(steps):
+        idx = torch.randint(0, n, (batch_size,), device=device)
+        _train_step(model, optimizer, X_tr[idx], y_tr[idx])
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    ms_per_step = ((time.perf_counter() - t0) * 1000.0) / max(1, steps)
+
+    model.eval()
+    preds_list = []
+    eval_hiddens: List[torch.Tensor] = []
+    with torch.no_grad():
+        for i in range(0, X_te.shape[0], 512):
+            preds_list.append(model(X_te[i : i + 512]).argmax(dim=-1))
+            h = model.get_last_hidden()
+            if h is not None and len(eval_hiddens) < 4:
+                eval_hiddens.append(h[:128])
+    preds = torch.cat(preds_list, dim=0)
+    iid_acc = float((preds == y_te).float().mean().item())
+    h_cat = torch.cat(eval_hiddens, dim=0) if eval_hiddens else None
+    mem = compute_total_memory_kb(model, optimizer)
+    act_spars = float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0
+
+    return {
+        "iid_acc": iid_acc,
         "ms_per_step": ms_per_step,
         "total_mem_kb": mem["total_kb"],
         "flops_per_sample": float(model.flops_per_sample()),
