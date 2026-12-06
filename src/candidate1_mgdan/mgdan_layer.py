@@ -414,7 +414,7 @@ class MGDANLayer(ContinualModelBase):
         gate_sum = self._last_gate.sum(dim=0)  # [B]
         active_mask = gate_sum > 1e-4
         if self._last_x_norm is not None:
-            if self.cfg.use_lateral_whitening and self._w_lat_dirty:
+            if self.cfg.use_lateral_whitening and self._w_lat_dirty and (self._step_int % (self.cfg.slow_update_every * 5) == 0):
                 self._refresh_lateral_whitening()
             if self.cfg.use_neuromod_keys and self.raw_key_sum is not None:
                 # Exact Welford accumulation already updated plastic keys in forward(); locked keys have 0 drift (W1, W3)
