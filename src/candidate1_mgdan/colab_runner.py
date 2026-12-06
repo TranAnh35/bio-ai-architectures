@@ -384,7 +384,7 @@ def run_suite_vision_cifar100(
             "SI": SynapticIntelligenceWrapper(DeepDenseMLPBaseline(512, h_deep, 100, activation="silu"), si_c=1.0).to(device),
             "ActiveDendrites": ActiveDendritesBaseline(512, h_deep, 100, num_segments=8, kwta_frac=0.25).to(device),
             "NCM": CosineNCMBaseline(512, 100).to(device),
-            "RanPAC": RanPACBaseline(512, 100, proj_dim=2048, ridge_lambda=100.0).to(device),
+            "RanPAC": RanPACBaseline(512, 100, d_proj=2048, ridge_lambda=100.0).to(device),
             "L2P": L2PBaseline(512, 256, 100, pool_size=20, prompt_len=4, top_n=4, num_heads=4, seq_len=1).to(device),
             "MGDAN w/o Astrocyte (Step-Freeze)": DeepFrozenSlotMoEBaseline(
                 512, 256, 100, num_layers=3, num_branches=100, d_branch=8, basis_rank=0,
@@ -570,7 +570,7 @@ def run_suite_biosignal_har_1dresnet(
             "SI": SynapticIntelligenceWrapper(DeepDenseMLPBaseline(128, h_deep, 6, activation="silu"), si_c=1.0).to(device),
             "ActiveDendrites": ActiveDendritesBaseline(128, h_deep, 6, num_segments=8, kwta_frac=0.25).to(device),
             "NCM": CosineNCMBaseline(128, 6).to(device),
-            "RanPAC": RanPACBaseline(128, 6, proj_dim=1024, ridge_lambda=50.0).to(device),
+            "RanPAC": RanPACBaseline(128, 6, d_proj=1024, ridge_lambda=50.0).to(device),
             "MGDAN w/o Metabolic Gate": DeepMGDANNet(
                 d_in=128, d_model=128, d_out=6, num_layers=3, num_branches=18, d_branch=8,
                 basis_rank=0, top_k_branches=3, tau_a_base=8.0, tau_a_growth=1.0, alpha_res=0.5,

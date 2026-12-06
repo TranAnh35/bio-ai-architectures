@@ -146,3 +146,26 @@ def test_compact_agent_summary_exporter() -> None:
         assert os.path.getsize(md_path) < 15000
         text = open(md_path, encoding="utf-8").read()
         assert "vision_cifar100_class_il" in text and "MGDAN (Full)" in text
+
+
+def test_colab_runner_baseline_constructors() -> None:
+    """Catch constructor kwarg typos for all baselines instantiated in colab_runner.py."""
+    from src.candidate1_mgdan.baselines import (
+        CosineNCMBaseline,
+        DeepCBPBaseline,
+        DeepOnlineEWCBaseline,
+        RanPACBaseline,
+    )
+
+    models = [
+        DeepDenseMLPBaseline(512, 64, 100, activation="silu"),
+        DeepOnlineEWCBaseline(512, 64, 100, ewc_lambda=250.0, activation="silu"),
+        DeepCBPBaseline(784, 64, 10, replacement_rate=5e-3, maturity_threshold=50, activation="relu", alpha_res=0.0, use_layernorm=False),
+        SynapticIntelligenceWrapper(DeepDenseMLPBaseline(128, 64, 6), si_c=1.0),
+        ActiveDendritesBaseline(128, 64, 6, num_segments=8, kwta_frac=0.25),
+        CosineNCMBaseline(128, 6),
+        RanPACBaseline(512, 100, d_proj=2048, ridge_lambda=100.0),
+        RanPACBaseline(128, 6, d_proj=1024, ridge_lambda=50.0),
+        L2PBaseline(512, 256, 100, pool_size=20, prompt_len=4, top_n=4, num_heads=4, seq_len=1),
+    ]
+    assert len(models) == 9
