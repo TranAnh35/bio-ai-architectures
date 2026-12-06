@@ -203,7 +203,11 @@ class TransformerMGDANClassifier(ContinualModelBase):
 
 
 class TransformerDenseFFNBaseline(ContinualModelBase):
-    """Parameter-matched Standard Transformer Encoder (nn.MultiheadAttention + Dense FFN)."""
+    """Parameter-matched Apples-to-Apples Transformer Encoder sharing ContextualSelfAttention + BioDivisiveNorm.
+
+    Uses the EXACT same attention & normalization sublayers as TransformerMGDANClassifier;
+    the ONLY difference is swapping MGDANLayer FFN <-> standard Dense FFN (Linear -> SiLU -> Linear).
+    """
 
     def __init__(
         self,
@@ -213,6 +217,7 @@ class TransformerDenseFFNBaseline(ContinualModelBase):
         num_layers: int = 2,
         num_heads: int = 4,
         seq_len: int = 16,
+        alpha_res: float = 0.5,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -220,26 +225,26 @@ class TransformerDenseFFNBaseline(ContinualModelBase):
         self.d_out = d_out
         self.num_layers = num_layers
         self.seq_len = seq_len
+        self.alpha_res = alpha_res
         self.attns = nn.ModuleList(
-            [nn.MultiheadAttention(d_model, num_heads, batch_first=True) for _ in range(num_layers)]
+            [ContextualSelfAttention(d_model, num_heads=num_heads) for _ in range(num_layers)]
         )
-        self.norms1 = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(num_layers)])
+        self.norms1 = nn.ModuleList([BioDivisiveNorm(d_model) for _ in range(num_layers)])
         self.ffns = nn.ModuleList(
             [
                 nn.Sequential(nn.Linear(d_model, d_ffn), nn.SiLU(), nn.Linear(d_ffn, d_model))
                 for _ in range(num_layers)
             ]
         )
-        self.norms2 = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(num_layers)])
+        self.norms2 = nn.ModuleList([BioDivisiveNorm(d_model) for _ in range(num_layers)])
         self.head = nn.Linear(d_model, d_out)
         self._last_h: Optional[torch.Tensor] = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = x
         for attn, n1, ffn, n2 in zip(self.attns, self.norms1, self.ffns, self.norms2):
-            a_out, _ = attn(h, h, h, need_weights=False)
-            h = n1(h + a_out)
-            h = n2(h + ffn(h))
+            h = n1(h + self.alpha_res * attn(h))
+            h = n2(h + self.alpha_res * ffn(h))
         pooled = h.mean(dim=1)
         if not self.training:
             self._last_h = pooled.detach()
@@ -249,12 +254,10 @@ class TransformerDenseFFNBaseline(ContinualModelBase):
         return self._last_h
 
     def flops_per_sample(self) -> int:
-        # QKV + O projections + attention + 2-layer FFN per layer + head
-        proj_macs = self.num_layers * self.seq_len * (4 * self.d_model * self.d_model)
         attn_macs = self.num_layers * (2 * self.seq_len * self.seq_len * self.d_model)
         ffn_macs = self.num_layers * self.seq_len * (2 * self.d_model * self.d_ffn)
         head_macs = self.d_model * self.d_out
-        return 2 * (proj_macs + attn_macs + ffn_macs + head_macs)
+        return 2 * (attn_macs + ffn_macs + head_macs)
 
     def effective_synops_per_sample(self, act_sparsity: float) -> float:
         return float(self.flops_per_sample() // 2) * (1.0 - 0.5 * act_sparsity)
@@ -314,9 +317,9 @@ class TransformerOnlineEWCBaseline(TransformerDenseFFNBaseline):
 def match_transformer_ffn_dim(
     target_params: int, d_model: int, d_out: int, num_layers: int = 2
 ) -> int:
-    """Choose d_ffn so TransformerDenseFFNBaseline matches target_params closely."""
-    # Each layer has MultiheadAttention (~4*d^2 + 4*d) + 2*LayerNorm (4*d) + FFN (2*d*d_ffn + d_ffn + d)
-    fixed = num_layers * (4 * d_model * d_model + 9 * d_model) + d_model * d_out + d_out
+    """Choose d_ffn so TransformerDenseFFNBaseline matches target_params within ~1%."""
+    # Parameter-free ContextualSelfAttention + BioDivisiveNorm -> only FFN + head have trainable params
+    fixed = num_layers * d_model + d_model * d_out + d_out
     per_ffn_unit = num_layers * (2 * d_model + 1)
     d_ffn = max(32, int(round((target_params - fixed) / max(1, per_ffn_unit))))
     return d_ffn
