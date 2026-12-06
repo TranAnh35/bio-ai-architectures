@@ -1,0 +1,180 @@
+"""Full-Data 4-Domain Dataset Loaders (Spec 03 — 100% Train & 100% Test, Zero Truncation).
+
+1. Vision: CIFAR-100 (50k/10k — ResNet-18 / ViT-B/16 features & raw images for L2P), Fashion-MNIST (60k/10k)
+2. NLP Sequence: 20 Newsgroups (11.3k/7.5k — real tokenized word-index sequences, ZERO HashingVectorizer/SVD)
+3. Bio-Signal: UCI HAR (7.3k/2.9k — raw 9-channel x 128-step inertial signals)
+4. Plasticity: MNIST (60k/10k)
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import urllib.request
+import zipfile
+from collections import Counter
+from typing import Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader
+from torchvision import datasets, models as tv_models, transforms
+
+UCI_HAR_URL = "https://archive.ics.uci.edu/ml/machine-learning-databases/00240/UCI%20HAR%20Dataset.zip"
+UCI_HAR_SIGNALS = (
+    "body_acc_x", "body_acc_y", "body_acc_z",
+    "body_gyro_x", "body_gyro_y", "body_gyro_z",
+    "total_acc_x", "total_acc_y", "total_acc_z",
+)
+
+
+def load_flat_dataset(
+    name: str, data_dir: str, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Load 100% of MNIST or Fashion-MNIST as standardized flat [N, 784] float32 tensors."""
+    cls = datasets.MNIST if name == "mnist" else datasets.FashionMNIST
+    tr = cls(root=data_dir, train=True, download=True)
+    te = cls(root=data_dir, train=False, download=True)
+    X_tr = tr.data.float().view(-1, 784) / 255.0
+    X_te = te.data.float().view(-1, 784) / 255.0
+    mean, std = X_tr.mean(), X_tr.std().clamp(min=1e-6)
+    return (
+        ((X_tr - mean) / std).to(device),
+        tr.targets.long().to(device),
+        ((X_te - mean) / std).to(device),
+        te.targets.long().to(device),
+    )
+
+
+def load_cifar100_raw_datasets(data_dir: str, image_size: int = 224):
+    """Return 100% CIFAR-100 train/test torchvision Datasets resized for real ViT-B/16 L2P."""
+    tf = transforms.Compose(
+        [
+            transforms.Resize(image_size, antialias=True),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        ]
+    )
+    ds_tr = datasets.CIFAR100(data_dir, train=True, download=True, transform=tf)
+    ds_te = datasets.CIFAR100(data_dir, train=False, download=True, transform=tf)
+    return ds_tr, ds_te
+
+
+def load_cifar100_features(
+    data_dir: str, backbone_name: str = "resnet18", device: torch.device = torch.device("cpu")
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Extract and cache 100% CIFAR-100 (50k/10k) features from frozen pretrained ResNet-18 or ViT-B/16."""
+    os.makedirs(data_dir, exist_ok=True)
+    cache_path = os.path.join(data_dir, f"cifar100_{backbone_name}_features.pt")
+    if os.path.exists(cache_path):
+        blob = torch.load(cache_path, map_location="cpu", weights_only=True)
+        return blob["Z_tr"].to(device), blob["y_tr"].to(device), blob["Z_te"].to(device), blob["y_te"].to(device)
+
+    ds_tr, ds_te = load_cifar100_raw_datasets(data_dir, image_size=224)
+    if backbone_name == "vit_b_16":
+        backbone = tv_models.vit_b_16(weights=tv_models.ViT_B_16_Weights.DEFAULT)
+        backbone.heads = nn.Identity()
+    else:
+        backbone = tv_models.resnet18(weights=tv_models.ResNet18_Weights.DEFAULT)
+        backbone.fc = nn.Identity()
+    backbone = backbone.to(device).eval()
+
+    @torch.no_grad()
+    def _extract(ds) -> Tuple[torch.Tensor, torch.Tensor]:
+        loader = DataLoader(ds, batch_size=256, shuffle=False, num_workers=2, pin_memory=(device.type == "cuda"))
+        zs, ys = [], []
+        for xb, yb in loader:
+            zs.append(backbone(xb.to(device, non_blocking=True)).cpu())
+            ys.append(yb)
+        return torch.cat(zs, dim=0), torch.cat(ys, dim=0)
+
+    Z_tr, y_tr = _extract(ds_tr)
+    Z_te, y_te = _extract(ds_te)
+    torch.save({"Z_tr": Z_tr, "y_tr": y_tr, "Z_te": Z_te, "y_te": y_te}, cache_path)
+    return Z_tr.to(device), y_tr.to(device), Z_te.to(device), y_te.to(device)
+
+
+def load_20newsgroups_sequences(
+    data_dir: str,
+    vocab_size: int = 20000,
+    seq_len: int = 64,
+    d_model: int = 128,
+    device: torch.device = torch.device("cpu"),
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Load 100% 20 Newsgroups (11,314/7,532) as real tokenized word-embedding sequences [N, seq_len, d_model].
+
+    Vocabulary is fit strictly on training text (zero label leakage); ZERO HashingVectorizer or SVD.
+    """
+    os.makedirs(data_dir, exist_ok=True)
+    cache_path = os.path.join(data_dir, f"20ng_tokens_v{vocab_size}_L{seq_len}_d{d_model}.pt")
+    if os.path.exists(cache_path):
+        blob = torch.load(cache_path, map_location="cpu", weights_only=True)
+        return blob["X_tr"].to(device), blob["y_tr"].to(device), blob["X_te"].to(device), blob["y_te"].to(device)
+
+    from sklearn.datasets import fetch_20newsgroups
+
+    tr = fetch_20newsgroups(subset="train", remove=("headers", "footers", "quotes"))
+    te = fetch_20newsgroups(subset="test", remove=("headers", "footers", "quotes"))
+    tok_re = re.compile(r"[a-zA-Z]{2,}")
+
+    counts: Counter[str] = Counter()
+    tr_toks = [tok_re.findall(doc.lower())[:seq_len] for doc in tr.data]
+    te_toks = [tok_re.findall(doc.lower())[:seq_len] for doc in te.data]
+    for toks in tr_toks:
+        counts.update(toks)
+    vocab = {w: idx + 2 for idx, (w, _) in enumerate(counts.most_common(vocab_size - 2))}
+
+    def _encode_ids(docs_toks) -> torch.Tensor:
+        arr = np.zeros((len(docs_toks), seq_len), dtype=np.int64)
+        for i, toks in enumerate(docs_toks):
+            for j, w in enumerate(toks):
+                arr[i, j] = vocab.get(w, 1)
+        return torch.from_numpy(arr)
+
+    g = torch.Generator(device="cpu").manual_seed(2026)
+    emb_table = torch.randn(vocab_size, d_model, generator=g) / np.sqrt(d_model)
+    emb_table[0].zero_()  # PAD token = 0
+
+    X_tr = emb_table[_encode_ids(tr_toks)].float()
+    X_te = emb_table[_encode_ids(te_toks)].float()
+    y_tr = torch.tensor(tr.target, dtype=torch.long)
+    y_te = torch.tensor(te.target, dtype=torch.long)
+    torch.save({"X_tr": X_tr, "y_tr": y_tr, "X_te": X_te, "y_te": y_te}, cache_path)
+    return X_tr.to(device), y_tr.to(device), X_te.to(device), y_te.to(device)
+
+
+def _load_uci_har_split(extract_root: str, split: str) -> Tuple[torch.Tensor, torch.Tensor]:
+    sig_dir = os.path.join(extract_root, "UCI HAR Dataset", split, "Inertial Signals")
+    channels = [np.loadtxt(os.path.join(sig_dir, f"{sig}_{split}.txt"), dtype=np.float32) for sig in UCI_HAR_SIGNALS]
+    X = np.stack(channels, axis=1)  # [N, 9, 128]
+    y = np.loadtxt(os.path.join(extract_root, "UCI HAR Dataset", split, f"y_{split}.txt"), dtype=np.int64) - 1
+    return torch.from_numpy(X), torch.from_numpy(y)
+
+
+def load_uci_har_raw(
+    data_dir: str, device: torch.device = torch.device("cpu")
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Load 100% UCI HAR raw wearable inertial signals [N, 9, 128] (7,352 train / 2,947 test)."""
+    os.makedirs(data_dir, exist_ok=True)
+    cache_path = os.path.join(data_dir, "uci_har_raw_9x128.pt")
+    if os.path.exists(cache_path):
+        blob = torch.load(cache_path, map_location="cpu", weights_only=True)
+        return blob["X_tr"].to(device), blob["y_tr"].to(device), blob["X_te"].to(device), blob["y_te"].to(device)
+
+    zip_path = os.path.join(data_dir, "UCI_HAR_Dataset.zip")
+    extract_root = os.path.join(data_dir, "uci_har_raw")
+    if not os.path.exists(os.path.join(extract_root, "UCI HAR Dataset")):
+        if not os.path.exists(zip_path):
+            urllib.request.urlretrieve(UCI_HAR_URL, zip_path)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            zf.extractall(extract_root)
+
+    X_tr, y_tr = _load_uci_har_split(extract_root, "train")
+    X_te, y_te = _load_uci_har_split(extract_root, "test")
+    mean = X_tr.mean(dim=(0, 2), keepdim=True)
+    std = X_tr.std(dim=(0, 2), keepdim=True).clamp(min=1e-6)
+    X_tr = (X_tr - mean) / std
+    X_te = (X_te - mean) / std
+    torch.save({"X_tr": X_tr, "y_tr": y_tr, "X_te": X_te, "y_te": y_te}, cache_path)
+    return X_tr.to(device), y_tr.to(device), X_te.to(device), y_te.to(device)

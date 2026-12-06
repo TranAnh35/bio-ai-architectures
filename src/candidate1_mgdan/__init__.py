@@ -1,6 +1,17 @@
-"""Candidate 1: Metabolically-Gated Dendritic-Astrocyte Dual-Substrate Network (MGDAN)."""
+"""Candidate 1: Cross-Layer Tripartite Astrocyte Syncytium (Tripartite-MGDAN)."""
 
-from .config import MGDANConfig
-from .mgdan_layer import BioDivisiveNorm, DeepMGDANNet, MGDANLayer
+from .models_dropin import MLPWithAstrocyte, ResNet1DWithAstrocyte, TransformerWithAstrocyte
+from .models_native import DenseMLP, ResNet1D, StandardTransformer, TripartiteMGDANNet
+from .syncytium import BioDivisiveNorm, TripartiteAstrocyteSyncytium
 
-__all__ = ["MGDANConfig", "MGDANLayer", "DeepMGDANNet", "BioDivisiveNorm"]
+__all__ = [
+    "BioDivisiveNorm",
+    "TripartiteAstrocyteSyncytium",
+    "TripartiteMGDANNet",
+    "DenseMLP",
+    "StandardTransformer",
+    "ResNet1D",
+    "MLPWithAstrocyte",
+    "TransformerWithAstrocyte",
+    "ResNet1DWithAstrocyte",
+]

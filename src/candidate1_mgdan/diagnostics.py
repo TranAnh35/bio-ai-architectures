@@ -10,8 +10,9 @@ Mandatory Bio-AI diagnostics:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Sized, Tuple
 
 import torch
 import torch.nn as nn
@@ -98,3 +99,96 @@ def welch_t_test_pvalue(a: List[float], b: List[float]) -> float:
             return 0.0 if abs(float(ta.mean() - tb.mean())) > 1e-12 else 1.0
         t_stat = abs(float(ta.mean() - tb.mean())) / se
         return float(math.erfc(t_stat / math.sqrt(2.0)))
+
+
+@dataclass(frozen=True)
+class AuditStamp:
+    """Immutable audit record capturing parameter/buffer counts and 100% data coverage."""
+
+    model_class: str
+    trainable_params: int
+    aux_buffers: int
+    epochs_completed: int
+    train_samples_seen: int
+    train_dataset_size: int
+    test_samples_eval: int
+    test_dataset_size: int
+    final_train_loss: float
+    data_coverage_ok: bool
+
+
+def audit_benchmark_run(
+    model: nn.Module,
+    X_tr: Sized,
+    y_tr: Any,
+    X_te: Sized,
+    y_te: Any,
+    epochs_completed: int,
+    train_samples_seen: int,
+    test_samples_eval: int,
+    final_train_loss: float,
+) -> AuditStamp:
+    """Build an AuditStamp verifying full train/test sample coverage and model footprint."""
+    del y_tr, y_te
+    trainable_params = int(sum(p.numel() for p in model.parameters() if p.requires_grad))
+    aux_buffers = int(sum(b.numel() for b in model.buffers()))
+    train_size = len(X_tr)
+    test_size = len(X_te)
+    coverage_ok = bool(
+        train_samples_seen == epochs_completed * train_size
+        and test_samples_eval == test_size
+    )
+    return AuditStamp(
+        model_class=type(model).__name__,
+        trainable_params=trainable_params,
+        aux_buffers=aux_buffers,
+        epochs_completed=int(epochs_completed),
+        train_samples_seen=int(train_samples_seen),
+        train_dataset_size=int(train_size),
+        test_samples_eval=int(test_samples_eval),
+        test_dataset_size=int(test_size),
+        final_train_loss=float(final_train_loss),
+        data_coverage_ok=coverage_ok,
+    )
+
+
+def evaluate_gates(
+    iid_acc_mgdan: float,
+    iid_acc_dense: float,
+    ms_mgdan: float,
+    ms_dense: float,
+    ablation_deltas: Dict[str, float],
+) -> Dict[str, object]:
+    """Evaluate Gate 1 (IID parity & speed) and Gate 2 (positive ablation deltas), listing failures first."""
+    failures: List[str] = []
+
+    acc_ok = iid_acc_mgdan >= iid_acc_dense - 0.01
+    if not acc_ok:
+        failures.append(
+            f"Gate1-Accuracy FAIL: mgdan={iid_acc_mgdan*100:.2f}% < dense-1.0%={(iid_acc_dense - 0.01)*100:.2f}%"
+        )
+
+    speed_ok = ms_mgdan <= 2.5 * ms_dense
+    if not speed_ok:
+        failures.append(
+            f"Gate1-Speed FAIL: mgdan={ms_mgdan:.2f}ms > 2.5x dense={2.5 * ms_dense:.2f}ms"
+        )
+
+    gate1_pass = bool(acc_ok and speed_ok)
+
+    if len(ablation_deltas) == 0:
+        failures.append("Gate2-Ablations FAIL: ablation_deltas is empty")
+        gate2_pass = False
+    else:
+        ablation_ok = True
+        for name, delta in ablation_deltas.items():
+            if not (delta > 0.0):
+                ablation_ok = False
+                failures.append(f"Gate2-Ablation '{name}' FAIL: delta={delta*100:+.2f}% <= 0.0%")
+        gate2_pass = bool(ablation_ok)
+
+    return {
+        "gate1_pass": gate1_pass,
+        "gate2_pass": gate2_pass,
+        "failures": failures,
+    }

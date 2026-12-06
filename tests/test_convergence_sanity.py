@@ -6,14 +6,16 @@ import torch
 import torch.nn.functional as F
 
 
-def _make_separable_4class(n_per_class: int = 80, d: int = 16, seed: int = 701):
+def _make_separable_4class_split(n_tr_per_class: int = 80, n_te_per_class: int = 40, d: int = 16, seed: int = 701):
     g = torch.Generator().manual_seed(seed)
     centers = F.normalize(torch.randn(4, d, generator=g), dim=-1) * 3.5
-    Xs, ys = [], []
+    Xtr, ytr, Xte, yte = [], [], [], []
     for c in range(4):
-        Xs.append(centers[c] + 0.35 * torch.randn(n_per_class, d, generator=g))
-        ys.append(torch.full((n_per_class,), c, dtype=torch.long))
-    return torch.cat(Xs, dim=0), torch.cat(ys, dim=0)
+        Xtr.append(centers[c] + 0.35 * torch.randn(n_tr_per_class, d, generator=g))
+        ytr.append(torch.full((n_tr_per_class,), c, dtype=torch.long))
+        Xte.append(centers[c] + 0.35 * torch.randn(n_te_per_class, d, generator=g))
+        yte.append(torch.full((n_te_per_class,), c, dtype=torch.long))
+    return torch.cat(Xtr, dim=0), torch.cat(ytr, dim=0), torch.cat(Xte, dim=0), torch.cat(yte, dim=0)
 
 
 def test_dense_converges_with_cosine_schedule() -> None:
@@ -21,8 +23,7 @@ def test_dense_converges_with_cosine_schedule() -> None:
     from src.candidate1_mgdan.models_native import DenseMLP
     from src.candidate1_mgdan.protocols import eval_static_iid
 
-    X_tr, y_tr = _make_separable_4class(80, 16, seed=701)
-    X_te, y_te = _make_separable_4class(40, 16, seed=702)
+    X_tr, y_tr, X_te, y_te = _make_separable_4class_split(80, 40, 16, seed=701)
     model = DenseMLP(d_in=16, d_hidden=64, d_out=4, num_layers=2)
     res = eval_static_iid(
         model, X_tr, y_tr, X_te, y_te, epochs=25, batch_size=32, lr=5e-3, device=torch.device("cpu")
@@ -38,8 +39,7 @@ def test_ranpac_no_artificial_collapse_on_2task_class_il() -> None:
     from src.candidate1_mgdan.baselines_cl import RanPAC
     from src.candidate1_mgdan.protocols import eval_split_class_il
 
-    X_tr, y_tr = _make_separable_4class(80, 16, seed=703)
-    X_te, y_te = _make_separable_4class(40, 16, seed=704)
+    X_tr, y_tr, X_te, y_te = _make_separable_4class_split(80, 40, 16, seed=703)
     model = RanPAC(d_in=16, d_out=4, d_proj=128, ridge_lambda=1.0)
     res = eval_split_class_il(
         model, X_tr, y_tr, X_te, y_te, num_tasks=2, classes_per_task=2,
