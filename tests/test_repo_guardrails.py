@@ -122,13 +122,46 @@ def test_rule4_pareto_and_diagnostics_contract() -> None:
 
 
 def test_always_loaded_rules_size_budget() -> None:
-    """Context hygiene: Keep always-loaded rules concise (<= 5500 bytes combined)."""
+    """Context hygiene: Keep minimal root GEMINI.md concise (<= 2000 bytes after blinded ablation pruning)."""
     gemini_md = REPO_ROOT / "GEMINI.md"
-    standards_md = REPO_ROOT / ".agents" / "rules" / "bio-ai-research-standards.md"
-    assert gemini_md.is_file() and standards_md.is_file()
+    assert gemini_md.is_file()
 
-    total_bytes = gemini_md.stat().st_size + standards_md.stat().st_size
-    assert total_bytes <= 5500, (
-        f"Always-loaded rules exceeded 5500-byte budget: {total_bytes} bytes "
-        f"(GEMINI.md={gemini_md.stat().st_size}, standards={standards_md.stat().st_size})"
+    total_bytes = gemini_md.stat().st_size
+    assert total_bytes <= 2000, (
+        f"Always-loaded GEMINI.md exceeded 2000-byte budget: {total_bytes} bytes"
     )
+
+
+def test_tripartite_zero_item_in_route() -> None:
+    """Mechanically enforce zero .item() CUDA syncs inside TripartiteAstrocyteSyncytium hot routing."""
+    import inspect
+    from src.candidate1_mgdan.tripartite_syncytium import TripartiteAstrocyteSyncytium
+
+    for fn in (TripartiteAstrocyteSyncytium.route, TripartiteAstrocyteSyncytium._vectorized_key_update):
+        src = inspect.getsource(fn)
+        assert ".item()" not in src, f"Forbidden .item() CUDA sync in {fn.__qualname__}"
+
+
+def test_tripartite_eval_ignores_targets_bit_exact() -> None:
+    """Mechanically enforce zero label leakage at eval(): targets passed in eval() must be bit-exact no-op."""
+    from src.candidate1_mgdan.tripartite_syncytium import TripartiteMGDANNet
+
+    torch.manual_seed(77)
+    net = TripartiteMGDANNet(d_in=16, d_model=16, d_out=4, num_layers=2, num_territories=4)
+    net.eval()
+    x = torch.randn(6, 16)
+    fake_y = torch.tensor([0, 1, 2, 3, 0, 1])
+    keys_before = net.syncytium.keys.clone()
+    with torch.no_grad():
+        out_clean = net(x)
+        out_with_y = net(x, targets=fake_y)
+    assert torch.equal(out_clean, out_with_y), "eval() output changed when targets were passed!"
+    assert torch.equal(net.syncytium.keys, keys_before), "eval() mutated syncytium.keys!"
+
+
+def test_no_legacy_research_md_bloat() -> None:
+    """Prevent dead historical v1-v8 markdown prose from re-accumulating in research/."""
+    legacy_dir = REPO_ROOT / "research" / "candidate1_dendritic_astrocyte"
+    if legacy_dir.is_dir():
+        md_files = list(legacy_dir.glob("*.md"))
+        assert len(md_files) == 0, f"Dead legacy markdown files found in research/: {[p.name for p in md_files]}"
