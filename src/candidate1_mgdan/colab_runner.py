@@ -320,13 +320,26 @@ def export_compact_agent_summary(dirs: Dict[str, str], mode: str = "full") -> Tu
                 )
         md_lines.append("")
 
-    md_path = os.path.join(dirs["results"], "latest_summary.md")
-    js_path = os.path.join(dirs["results"], "latest_summary.json")
-    with open(md_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(md_lines))
-    with open(js_path, "w", encoding="utf-8") as f:
-        json.dump(compact_json, f, indent=2)
-    return md_path, js_path
+    import subprocess
+
+    try:
+        sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
+    except Exception:
+        sha = "nogit"
+    ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    archive_md = os.path.join(dirs["results"], f"summary_{mode}_{ts_tag}_{sha}.md")
+    archive_js = os.path.join(dirs["results"], f"summary_{mode}_{ts_tag}_{sha}.json")
+    latest_md = os.path.join(dirs["results"], "latest_summary.md")
+    latest_js = os.path.join(dirs["results"], "latest_summary.json")
+
+    md_text = "\n".join(md_lines)
+    for p in (archive_md, latest_md):
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(md_text)
+    for p in (archive_js, latest_js):
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(compact_json, f, indent=2)
+    return archive_md, archive_js
 
 
 def run_suite_static_iid_parity(
