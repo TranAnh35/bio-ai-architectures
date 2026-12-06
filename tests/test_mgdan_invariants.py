@@ -1286,3 +1286,82 @@ def test_v12_homeostatic_replenishment_prevents_deadlock_when_B_lt_T() -> None:
     e_l0 = float(net_rep.layers[0].metabolic_budget.mean().item())
     e_l1 = float(net_rep.layers[1].metabolic_budget.mean().item())
     assert e_l0 > 0.05 and e_l1 > 0.05, f"Homeostatic replenishment failed to prevent E->0 deadlock: E0={e_l0:.3f}, E1={e_l1:.3f}"
+
+
+def test_v13_replenish_preserves_ever_saturated_and_plastic_overflow() -> None:
+    """v13 bug fix: replenishing one branch must NOT disable ever_saturated / d_plastic overflow."""
+    torch.manual_seed(131)
+    cfg = MGDANConfig(
+        d_in=32, d_out=8, d_hidden=32, num_branches=4, basis_rank=0, top_k_branches=2,
+        d_plastic=16, use_sparse_gemm=False, replenish_every=2, replenish_budget_floor=0.25,
+    )
+    layer = MGDANLayer(cfg)
+    with torch.no_grad():
+        layer.key_committed.fill_(1.0)
+        layer.metabolic_budget.fill_(0.05)
+        layer._refresh_routing_caches()
+    assert layer._bank_saturated is True
+    assert bool(layer.ever_saturated.item()) is True
+
+    # Replenish one branch (sets key_committed[b_star] = 0.0)
+    layer._homeostatic_replenish_one_branch(forced_b_star=0)
+    assert layer.key_committed[0].item() == 0.0
+    assert bool(layer.ever_saturated.item()) is True, "ever_saturated must stay latched True after replenishment"
+    assert layer._bank_saturated is True, "_bank_saturated must remain True so d_plastic is not disabled"
+
+    # Verify plastic_fc1 receives non-zero gradient after replenishment
+    layer.train()
+    x = torch.randn(16, 32)
+    y = layer(x)
+    loss = y.pow(2).mean()
+    loss.backward()
+    assert layer.plastic_fc1 is not None and layer.plastic_fc1.weight.grad is not None
+    assert float(layer.plastic_fc1.weight.grad.abs().sum().item()) > 0.0, "d_plastic must remain active after replenishment"
+
+
+def test_v13_transformer_mgdan_dropin_3d_sequence_and_grad_isolation() -> None:
+    """v13 drop-in generalization: TransformerMGDAN handles 3D [N, L, d] sequences, matches Dense FFN params, and preserves memory audit."""
+    from src.candidate1_mgdan.diagnostics import compute_total_memory_kb
+    from src.candidate1_mgdan.transformer_dropin import (
+        TransformerDenseFFNBaseline,
+        TransformerMGDANClassifier,
+        match_transformer_ffn_dim,
+    )
+
+    torch.manual_seed(132)
+    N, L, D, C = 8, 12, 64, 8
+    mgdan_tf = TransformerMGDANClassifier(
+        d_model=D, d_out=C, num_layers=2, num_heads=4, num_branches=16, d_branch=8,
+        top_k_branches=2, seq_len=L,
+    )
+    d_ffn = match_transformer_ffn_dim(mgdan_tf.memory_audit()["total_trainable"], D, C, num_layers=2)
+    dense_tf = TransformerDenseFFNBaseline(d_model=D, d_ffn=d_ffn, d_out=C, num_layers=2, num_heads=4, seq_len=L)
+
+    # Parameter matching within 10%
+    p_m = mgdan_tf.memory_audit()["total_trainable"]
+    p_d = dense_tf.memory_audit()["total_trainable"]
+    assert abs(p_m - p_d) / max(1, p_m) < 0.10, f"Param mismatch: MGDAN={p_m} vs Dense={p_d}"
+
+    # 3D sequence forward + backward + post_backward_gate + post_step_update
+    x = torch.randn(N, L, D)
+    y = torch.randint(0, C, (N,))
+    opt = torch.optim.AdamW(mgdan_tf.parameters(), lr=2e-3)
+    mgdan_tf.train()
+    logits = mgdan_tf(x, targets=y)
+    assert logits.shape == (N, C)
+    loss = torch.nn.functional.cross_entropy(logits, y)
+    loss.backward()
+    mgdan_tf.post_backward_gate()
+    opt.step()
+    mgdan_tf.post_step_update()
+
+    # Memory audit includes auxiliary buffers cleanly
+    mem = compute_total_memory_kb(mgdan_tf, opt)
+    assert mem["buffers_kb"] > 0.0 and mem["total_kb"] > mem["weights_kb"]
+
+    # Eval mode forward without targets
+    mgdan_tf.eval()
+    with torch.no_grad():
+        logits_eval = mgdan_tf(x)
+    assert logits_eval.shape == (N, C) and torch.isfinite(logits_eval).all()
+    assert mgdan_tf.get_last_hidden() is not None

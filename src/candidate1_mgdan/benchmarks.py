@@ -18,7 +18,7 @@ import math
 import os
 import time
 from dataclasses import asdict
-from typing import Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -203,6 +203,7 @@ def eval_permuted_mnist(
     batch_size: int = 128,
     lr: float = 2e-3,
     device: torch.device = torch.device("cuda"),
+    progress_cb: Optional[Callable[[int, int, float, float], None]] = None,
 ) -> Dict[str, float]:
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=lr, weight_decay=0.0, fused=(device.type == "cuda" and not isinstance(model, CosineNCMBaseline))
@@ -292,6 +293,7 @@ def eval_split_class_il(
     batch_size: int = 128,
     lr: float = 2e-3,
     device: torch.device = torch.device("cuda"),
+    progress_cb: Optional[Callable[[int, int, float, float], None]] = None,
 ) -> Dict[str, float]:
     """Strict Replay-Free Class-IL evaluator (works for both Split Fashion-MNIST and Split CIFAR-100)."""
     optimizer = torch.optim.AdamW(
@@ -306,7 +308,7 @@ def eval_split_class_il(
         torch.cuda.synchronize()
     t0 = time.perf_counter()
 
-    for c_lo, c_hi in task_splits:
+    for t_idx, (c_lo, c_hi) in enumerate(task_splits):
         mask = (y_tr >= c_lo) & (y_tr < c_hi)
         Xt, yt = X_tr[mask], y_tr[mask]
         n = Xt.shape[0]
@@ -317,6 +319,12 @@ def eval_split_class_il(
             total_steps += 1
         # Task-boundary consolidation hook (used ONLY by Online_EWC / LwF; no-op for MGDAN!)
         model.on_task_end(Xt[:512], yt[:512])
+        if progress_cb is not None:
+            model.eval()
+            with torch.no_grad():
+                m_te = (y_te >= c_lo) & (y_te < c_hi)
+                t_acc = float((model(X_te[m_te][:512]).argmax(dim=-1) == y_te[m_te][:512]).float().mean().item())
+            progress_cb(t_idx + 1, len(task_splits), t_acc, time.perf_counter() - t0)
 
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -474,6 +482,7 @@ def eval_asymmetric_revisiting(
     batch_size: int = 128,
     lr: float = 2e-3,
     device: torch.device = torch.device("cuda"),
+    progress_cb: Optional[Callable[[int, int, float, float], None]] = None,
 ) -> Dict[str, float]:
     """Anti-Metaphor Stress Test: 12 asymmetric-duration Permuted MNIST tasks + revisit phase."""
     optimizer = torch.optim.AdamW(
@@ -554,6 +563,7 @@ def eval_plasticity_stress(
     lr: float = 0.05,
     device: torch.device = torch.device("cuda"),
     optimizer_type: str = "sgd",
+    progress_cb: Optional[Callable[[int, int, float, float], None]] = None,
 ) -> Dict[str, float]:
     """Real Loss-of-Plasticity Benchmark (Dohare et al., Nature 2024 regime: SGD or Adam + ReLU)."""
     if optimizer_type == "adam":
@@ -568,7 +578,9 @@ def eval_plasticity_stress(
         torch.cuda.synchronize()
     t0 = time.perf_counter()
 
-    for perm in perms:
+    n_perms = len(perms)
+    report_every = max(1, min(25, n_perms // 5)) if n_perms >= 20 else max(1, n_perms // 2)
+    for t_idx, perm in enumerate(perms):
         model.train()
         for _ in range(steps_per_task):
             idx = torch.randint(0, n_tr, (batch_size,), device=device)
@@ -577,7 +589,10 @@ def eval_plasticity_stress(
         model.eval()
         with torch.no_grad():
             preds = model(X_te[:2000][:, perm]).argmax(dim=-1)
-            task_accs.append(float((preds == y_te[:2000]).float().mean().item()))
+            acc_t = float((preds == y_te[:2000]).float().mean().item())
+            task_accs.append(acc_t)
+        if progress_cb is not None and ((t_idx + 1) % report_every == 0 or (t_idx + 1) == n_perms):
+            progress_cb(t_idx + 1, n_perms, acc_t, time.perf_counter() - t0)
 
     if device.type == "cuda":
         torch.cuda.synchronize()

@@ -113,6 +113,7 @@ class MGDANLayer(ContinualModelBase):
         self._w_lat_dirty: bool = False
         self._pop_steps_int: int = 0
         self._has_res_ema: bool = False
+        self.register_buffer("ever_saturated", torch.tensor(False, dtype=torch.bool))
         self._bank_saturated: bool = False
         self._syncytium_load: float = 0.0
         self.use_neuromod_keys: bool = cfg.use_neuromod_keys
@@ -187,7 +188,10 @@ class MGDANLayer(ContinualModelBase):
         uncomm_rank = uncommitted.long().cumsum(dim=0)
         allowed = committed_mask | (uncommitted & (uncomm_rank <= need_t))
 
-        self._bank_saturated = bool((~uncommitted.any() & (n_open_t < self.top_k)).item())
+        sat_now = bool((~uncommitted.any() & (n_open_t < self.top_k)).item())
+        if sat_now:
+            self.ever_saturated.fill_(True)
+        self._bank_saturated = bool(self.ever_saturated.item()) or sat_now
         self._syncytium_load = float((1.0 - E.mean()).item())
 
         refrac = self.cfg.meta_diversion * (E - 0.5)

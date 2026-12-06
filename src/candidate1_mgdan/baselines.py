@@ -988,7 +988,10 @@ class DeepDenseMLPBaseline(ContinualModelBase):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.norm0(self._act_fn(self.fc0(x)))
-        h = self.norm1(h + self.alpha_res * self._act_fn(self.fc1(h)))
+        if self.alpha_res != 0.0:
+            h = self.norm1(h + self.alpha_res * self._act_fn(self.fc1(h)))
+        else:
+            h = self.norm1(self._act_fn(self.fc1(h)))
         self._last_h = h.detach()
         return self.fc2(h)
 
@@ -1029,7 +1032,10 @@ class DeepCBPBaseline(DeepDenseMLPBaseline):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h0 = self.norm0(self._act_fn(self.fc0(x)))
-        h1 = self.norm1(h0 + self.alpha_res * self._act_fn(self.fc1(h0)))
+        if self.alpha_res != 0.0:
+            h1 = self.norm1(h0 + self.alpha_res * self._act_fn(self.fc1(h0)))
+        else:
+            h1 = self.norm1(self._act_fn(self.fc1(h0)))
         self._last_h0 = h0.detach()
         self._last_h1 = h1.detach()
         self._last_h = self._last_h1
