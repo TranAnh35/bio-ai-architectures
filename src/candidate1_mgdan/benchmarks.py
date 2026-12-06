@@ -553,9 +553,13 @@ def eval_plasticity_stress(
     batch_size: int = 128,
     lr: float = 0.05,
     device: torch.device = torch.device("cuda"),
+    optimizer_type: str = "sgd",
 ) -> Dict[str, float]:
-    """Real Loss-of-Plasticity Benchmark (Dohare et al., Nature 2024 regime: SGD + ReLU)."""
-    optimizer = torch.optim.SGD(model.parameters(), lr=lr, momentum=0.0, weight_decay=0.0)
+    """Real Loss-of-Plasticity Benchmark (Dohare et al., Nature 2024 regime: SGD or Adam + ReLU)."""
+    if optimizer_type == "adam":
+        optimizer: torch.optim.Optimizer = torch.optim.Adam(model.parameters(), lr=lr, betas=(0.9, 0.999))
+    else:
+        optimizer = torch.optim.SGD(model.parameters(), lr=lr, momentum=0.0, weight_decay=0.0)
     n_tr = X_tr.shape[0]
     task_accs: List[float] = []
     total_steps = 0

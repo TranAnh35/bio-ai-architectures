@@ -52,6 +52,8 @@ class MGDANConfig:
     neuromod_boost: float = 2.0      # Phasic neuromodulatory routing boost during training
     use_bounded_readout: bool = False  # Local Bounded Somatic Readout [0, readout_scale] (Lean 4 B3, B4)
     readout_scale: float = 8.0       # Somatic saturation ceiling L_max
+    use_lateral_whitening: bool = False  # PV+/SOM+ online lateral inhibitory whitening (Lean 4 W2, W3)
+    whitening_lambda: float = 1.0    # Regularization lambda for (Sigma + lambda*I)^{-1/2}
 
     @property
     def d_mgdan_hidden(self) -> int:

@@ -96,8 +96,21 @@ class MGDANLayer(ContinualModelBase):
             self.register_buffer("pop_mean", None)
         if cfg.use_neuromod_keys:
             self.register_buffer("class_to_branch", torch.full((max(d_out, B),), -1, dtype=torch.long))
+            self.register_buffer("raw_key_sum", torch.zeros(B, d_in))
+            self.register_buffer("raw_key_count", torch.zeros(B))
         else:
             self.register_buffer("class_to_branch", None)
+            self.register_buffer("raw_key_sum", None)
+            self.register_buffer("raw_key_count", None)
+        if cfg.use_lateral_whitening:
+            self.register_buffer("cov_sum", torch.zeros(d_in, d_in))
+            self.register_buffer("cov_count", torch.tensor(0.0))
+            self.register_buffer("W_lat", torch.eye(d_in))
+        else:
+            self.register_buffer("cov_sum", None)
+            self.register_buffer("cov_count", None)
+            self.register_buffer("W_lat", None)
+        self._w_lat_dirty: bool = False
         self._pop_steps_int: int = 0
         self._has_res_ema: bool = False
         self._bank_saturated: bool = False
@@ -120,6 +133,20 @@ class MGDANLayer(ContinualModelBase):
         self._last_branch_conf: Optional[torch.Tensor] = None
         self._last_targets: Optional[torch.Tensor] = None
         self._last_routing: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]] = None
+
+    @torch.no_grad()
+    def _refresh_lateral_whitening(self) -> None:
+        """PV+/SOM+ Lateral Inhibitory Whitening W_lat = (Sigma + lambda*I)^{-1/2} (Lean 4 W2-W3)."""
+        if self.cov_sum is None or self.cov_count is None or self.W_lat is None:
+            return
+        if float(self.cov_count.item()) < 2.0:
+            return
+        cov = self.cov_sum / self.cov_count.clamp(min=1.0)
+        cov = 0.5 * (cov + cov.t())
+        eigvals, eigvecs = torch.linalg.eigh(cov)
+        inv_sqrt = (eigvals.clamp(min=0.0) + self.cfg.whitening_lambda).rsqrt()
+        self.W_lat.copy_((eigvecs * inv_sqrt.unsqueeze(0)) @ eigvecs.t())
+        self._w_lat_dirty = False
 
     @torch.no_grad()
     def _refresh_metabolic_gate(self) -> torch.Tensor:
@@ -190,25 +217,56 @@ class MGDANLayer(ContinualModelBase):
                     x_centered = x_det - x_det.mean(dim=-1, keepdim=True)
                 x_norm = F.normalize(x_centered, dim=-1, eps=1e-6)  # [N, d_in]
 
-                # Lean 4 Theorems B1 & B5: Three-Factor Neuromodulatory Class-Pure Key Binding (training ONLY; 0 labels at eval)
+                # Lean 4 Theorems W2-W3: Online label-free PV+/SOM+ covariance accumulation
+                if self.cfg.use_lateral_whitening and self.cov_sum is not None and self.cov_count is not None:
+                    if self.training:
+                        self.cov_sum.add_(x_centered.t() @ x_centered)
+                        self.cov_count.add_(float(N))
+                        self._w_lat_dirty = True
+                    elif self._w_lat_dirty:
+                        self._refresh_lateral_whitening()
+
+                # Lean 4 Theorems B1, B5, W1, W3: Three-Factor Neuromodulatory Class-Pure Welford Key Binding
                 if self.cfg.use_neuromod_keys and self.training and targets is not None and self.class_to_branch is not None:
                     allocated_any = False
                     c_max = self.class_to_branch.shape[0]
                     for c_t in targets.unique():
                         c = int(c_t.item())
-                        if 0 <= c < c_max and int(self.class_to_branch[c].item()) < 0:
-                            uncomm = (self.key_committed < 0.5).nonzero(as_tuple=False)
-                            if uncomm.numel() > 0:
-                                b = int(uncomm[0].item())
-                                self.class_to_branch[c] = b
-                                self.key_committed[b] = 1.0
-                                cent = F.normalize(x_norm[targets == c_t].mean(dim=0, keepdim=True), dim=-1, eps=1e-6).squeeze(0)
-                                self.keys[b].copy_(cent)
-                                allocated_any = True
+                        if 0 <= c < c_max:
+                            b = int(self.class_to_branch[c].item())
+                            if b < 0:
+                                uncomm = (self.key_committed < 0.5).nonzero(as_tuple=False)
+                                if uncomm.numel() > 0:
+                                    b = int(uncomm[0].item())
+                                    self.class_to_branch[c] = b
+                                    self.key_committed[b] = 1.0
+                                    allocated_any = True
+                            if b >= 0 and self.raw_key_sum is not None and self.raw_key_count is not None:
+                                # Accumulate exact Welford sum ONLY while branch is plastic (zero drift once locked!)
+                                if float(self._cached_gamma[b].item()) > 0.05 or float(self.raw_key_count[b].item()) < 1.0:
+                                    mask_c = targets == c_t
+                                    self.raw_key_sum[b].add_(x_centered[mask_c].sum(dim=0))
+                                    self.raw_key_count[b].add_(float(mask_c.sum().item()))
+                                    self.keys[b].copy_(
+                                        F.normalize(self.raw_key_sum[b].unsqueeze(0), dim=-1, eps=1e-6).squeeze(0)
+                                    )
                     if allocated_any:
                         self._refresh_routing_caches()
 
-                sim = F.linear(x_norm, self.keys)  # [N, B] in [-1, 1]
+                if self.cfg.use_lateral_whitening and self.W_lat is not None:
+                    x_w = F.normalize(x_centered @ self.W_lat, dim=-1, eps=1e-6)
+                    if self.raw_key_sum is not None and self.raw_key_count is not None:
+                        raw_m = torch.where(
+                            (self.raw_key_count > 0.5).unsqueeze(1),
+                            self.raw_key_sum / self.raw_key_count.clamp(min=1.0).unsqueeze(1),
+                            self.keys,
+                        )
+                    else:
+                        raw_m = self.keys
+                    k_w = F.normalize(raw_m @ self.W_lat, dim=-1, eps=1e-6)
+                    sim = F.linear(x_w, k_w)
+                else:
+                    sim = F.linear(x_norm, self.keys)  # [N, B] in [-1, 1]
                 if self.training:
                     router_logits = sim + self._cached_train_bias.unsqueeze(0)
                     if self.cfg.use_neuromod_keys and targets is not None and self.class_to_branch is not None:
@@ -356,7 +414,12 @@ class MGDANLayer(ContinualModelBase):
         gate_sum = self._last_gate.sum(dim=0)  # [B]
         active_mask = gate_sum > 1e-4
         if self._last_x_norm is not None:
-            if self.cfg.use_neuromod_keys and self._last_targets is not None and self.class_to_branch is not None:
+            if self.cfg.use_lateral_whitening and self._w_lat_dirty:
+                self._refresh_lateral_whitening()
+            if self.cfg.use_neuromod_keys and self.raw_key_sum is not None:
+                # Exact Welford accumulation already updated plastic keys in forward(); locked keys have 0 drift (W1, W3)
+                pass
+            elif self.cfg.use_neuromod_keys and self._last_targets is not None and self.class_to_branch is not None:
                 # Lean 4 Theorem B5: Metabolic-gated class-pure EMA (zero drift once locked, no repulsion)
                 c_max = self.class_to_branch.shape[0]
                 for c_t in self._last_targets.unique():
@@ -530,6 +593,8 @@ class DeepMGDANNet(ContinualModelBase):
         use_bounded_readout: bool = False,
         readout_scale: float = 8.0,
         alpha_spend: float = 0.06,
+        use_lateral_whitening: bool = False,
+        whitening_lambda: float = 1.0,
     ) -> None:
         super().__init__()
         assert num_layers >= 2, "DeepMGDANNet requires num_layers >= 2"
@@ -581,6 +646,8 @@ class DeepMGDANNet(ContinualModelBase):
                 use_neuromod_keys=(use_neuromod_keys and (l == 0 or not context_anchored_routing)),
                 use_bounded_readout=(use_bounded_readout and is_last),
                 readout_scale=readout_scale,
+                use_lateral_whitening=(use_lateral_whitening and (l == 0 or not context_anchored_routing)),
+                whitening_lambda=whitening_lambda,
             )
             self.layers.append(MGDANLayer(cfg_l))
             if not is_last:

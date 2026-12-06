@@ -1079,3 +1079,138 @@ def test_v10_deep_mgdan_10task_100class_class_il_survival() -> None:
     avg_all = sum(per_task) / 10.0
     assert old_ret > 0.50, f"v10 Bio-First old-task retention too low: old_ret={old_ret:.3f}, per_task={per_task}"
     assert avg_all > 0.50, f"v10 Bio-First Class-IL avg too low: avg_all={avg_all:.3f}"
+
+
+def test_v11_w1_welford_exact_key_mean_and_lock_freeze() -> None:
+    """Lean 4 Theorem W1: Exact online Welford accumulation matches the arithmetic class mean
+    and freezes with zero drift once metabolically locked."""
+    torch.manual_seed(111)
+    d_in, C = 32, 4
+    cfg = MGDANConfig(
+        d_in=d_in, d_hidden=32, d_out=C, num_branches=4, d_plastic=0,
+        use_plastic_residual=False, top_k_branches=2, basis_rank=0,
+        use_sparse_gemm=False, use_pop_centering=True, pop_warmup_steps=1,
+        use_neuromod_keys=True,
+    )
+    layer = MGDANLayer(cfg)
+    x = torch.randn(40, d_in) + 2.0
+    y = torch.arange(C).repeat_interleave(10)
+
+    layer.train()
+    _ = layer(x, targets=y)
+    pop_m = layer.pop_mean.clone()
+
+    # Exact Welford mean must match arithmetic mean of centered samples per class
+    for c in range(C):
+        b = int(layer.class_to_branch[c].item())
+        assert b >= 0
+        expected = F.normalize((x[y == c] - pop_m).mean(dim=0, keepdim=True), dim=-1, eps=1e-6).squeeze(0)
+        cos_match = float(F.cosine_similarity(layer.keys[b].unsqueeze(0), expected.unsqueeze(0)).item())
+        assert cos_match > 0.9999, f"Welford key mismatch for class {c}: cos={cos_match:.6f}"
+
+    # Lock all branches -> subsequent batches must produce ZERO drift on raw_key_sum and keys
+    with torch.no_grad():
+        layer.metabolic_budget.fill_(0.0)
+        layer._refresh_metabolic_gate()
+        saved_sum = layer.raw_key_sum.clone()
+        saved_keys = layer.keys.clone()
+
+    _ = layer(torch.randn(40, d_in) * 10.0, targets=y)
+    assert torch.allclose(layer.raw_key_sum, saved_sum, atol=1e-6), "Locked raw_key_sum drifted!"
+    assert torch.allclose(layer.keys, saved_keys, atol=1e-6), "Locked Welford keys drifted!"
+
+
+def test_v11_w2_lateral_whitening_improves_anisotropic_margin() -> None:
+    """Lean 4 Theorem W2: Online PV+/SOM+ lateral inhibitory whitening strictly improves
+    routing separation over isotropic cosine under strong anisotropic nuisance variance."""
+    torch.manual_seed(112)
+    d_in, C = 64, 4
+    # Construct anisotropic data: 4 nuisance directions with 15x variance + 4 weak orthogonal class signals
+    nuisance_basis = F.normalize(torch.randn(4, d_in), dim=-1)
+    class_signals = F.normalize(torch.randn(C, d_in), dim=-1)
+    xs, ys = [], []
+    for c in range(C):
+        z_nuis = torch.randn(64, 4) * 15.0 @ nuisance_basis
+        xs.append(z_nuis + class_signals[c] * 2.0 + 0.1 * torch.randn(64, d_in))
+        ys.append(torch.full((64,), c, dtype=torch.long))
+    X = torch.cat(xs, dim=0)
+    Y = torch.cat(ys, dim=0)
+
+    cfg_raw = MGDANConfig(
+        d_in=d_in, d_hidden=32, d_out=C, num_branches=4, d_plastic=0,
+        use_plastic_residual=False, top_k_branches=2, basis_rank=0,
+        use_sparse_gemm=False, use_pop_centering=True, pop_warmup_steps=2,
+        use_neuromod_keys=True, use_lateral_whitening=False,
+    )
+    cfg_white = MGDANConfig(
+        d_in=d_in, d_hidden=32, d_out=C, num_branches=4, d_plastic=0,
+        use_plastic_residual=False, top_k_branches=2, basis_rank=0,
+        use_sparse_gemm=False, use_pop_centering=True, pop_warmup_steps=2,
+        use_neuromod_keys=True, use_lateral_whitening=True, whitening_lambda=0.5,
+    )
+    l_raw, l_white = MGDANLayer(cfg_raw), MGDANLayer(cfg_white)
+    l_raw.train(); l_white.train()
+    for _ in range(3):
+        _ = l_raw(X, targets=Y)
+        _ = l_white(X, targets=Y)
+    l_raw.eval(); l_white.eval()
+    with torch.no_grad():
+        _ = l_raw(X)
+        acc_raw = float((l_raw._last_routing[0][:, 0] == l_raw.class_to_branch[Y]).float().mean().item())
+        _ = l_white(X)
+        acc_white = float((l_white._last_routing[0][:, 0] == l_white.class_to_branch[Y]).float().mean().item())
+    assert acc_white > acc_raw + 0.15, (
+        f"Lateral whitening failed to beat isotropic cosine on anisotropic data: white={acc_white:.3f} vs raw={acc_raw:.3f}"
+    )
+
+
+def test_v11_w3_decoupled_raw_key_zero_drift_under_online_whitening() -> None:
+    """Lean 4 Theorem W3: Continuing online covariance whitening updates on new tasks
+    incurs identically 0 drift on locked unwhitened raw_key_sum of old classes."""
+    torch.manual_seed(113)
+    d_in, C = 32, 4
+    cfg = MGDANConfig(
+        d_in=d_in, d_hidden=32, d_out=C, num_branches=4, d_plastic=0,
+        use_plastic_residual=False, top_k_branches=2, basis_rank=0,
+        use_sparse_gemm=False, use_pop_centering=True, pop_warmup_steps=1,
+        use_neuromod_keys=True, use_lateral_whitening=True, whitening_lambda=1.0,
+    )
+    layer = MGDANLayer(cfg)
+    layer.train()
+    _ = layer(torch.randn(20, d_in), targets=torch.zeros(20, dtype=torch.long))
+    b0 = int(layer.class_to_branch[0].item())
+    with torch.no_grad():
+        layer.metabolic_budget[b0] = 0.0
+        layer._refresh_metabolic_gate()
+        saved_raw0 = layer.raw_key_sum[b0].clone()
+        saved_wlat = layer.W_lat.clone()
+
+    # Feed new task data for class 1 -> W_lat updates, but locked raw_key_sum[b0] has 0.0 drift
+    _ = layer(torch.randn(32, d_in) * 3.0, targets=torch.ones(32, dtype=torch.long))
+    layer._refresh_lateral_whitening()
+    assert not torch.allclose(layer.W_lat, saved_wlat), "W_lat should have updated online"
+    assert torch.equal(layer.raw_key_sum[b0], saved_raw0), "Locked raw_key_sum drifted under online whitening!"
+
+
+def test_v11_w4_ip3r2_ko_delays_metabolic_consolidation() -> None:
+    """Lean 4 Theorem W4: Attenuating astrocyte Ca2+ spend by rho=0.30 (IP3R2-KO)
+    strictly delays metabolic budget depletion (E_KO > E_WT)."""
+    torch.manual_seed(114)
+    cfg = MGDANConfig(
+        d_in=32, d_hidden=64, d_out=4, num_branches=8, d_plastic=0,
+        use_plastic_residual=False, top_k_branches=2, basis_rank=0,
+        use_sparse_gemm=False, slow_update_every=1,
+    )
+    wt = MGDANLayer(cfg)
+    ko = MGDANLayer(cfg)
+    ko.load_state_dict(wt.state_dict())
+
+    x = torch.randn(32, 32)
+    wt.train(); ko.train()
+    for _ in range(40):
+        _ = wt(x); wt.post_step_update(stability_scale=1.0)
+        _ = ko(x); ko.post_step_update(stability_scale=0.30)
+
+    e_wt = float(wt.metabolic_budget.mean().item())
+    e_ko = float(ko.metabolic_budget.mean().item())
+    assert e_ko > e_wt + 0.05, f"IP3R2-KO must delay consolidation (E_KO > E_WT): KO={e_ko:.3f} vs WT={e_wt:.3f}"

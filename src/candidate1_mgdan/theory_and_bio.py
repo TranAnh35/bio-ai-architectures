@@ -399,6 +399,18 @@ def run_insilico_knockouts(data_dir: str = "data", num_seeds: int = 3) -> Dict[s
             self._cached_gamma.copy_(torch.sigmoid(self.cfg.alpha_g * score))
             return self._cached_gamma
 
+    class _IP3R2KOMGDAN(MGDANLayer):
+        """Knockout 4 (Lean 4 Theorem W4): IP3R2-KO attenuates astrocyte Ca2+ signaling by rho=0.30,
+        delaying metabolic consolidation and selectively impairing remote/old-task memory."""
+
+        def __init__(self, cfg: MGDANConfig, rho: float = 0.30) -> None:
+            super().__init__(cfg)
+            self.rho = rho
+
+        @torch.no_grad()
+        def post_step_update(self, stability_scale=1.0, top_down_conf=None) -> None:
+            super().post_step_update(stability_scale=self.rho * stability_scale, top_down_conf=top_down_conf)
+
     base_cfg = MGDANConfig(d_in=784, d_hidden=1024, d_out=10, num_branches=28, d_plastic=128, top_k_branches=4)
     no_rep_cfg = MGDANConfig(**{**asdict(base_cfg), "key_repulsion": 0.0})
 
@@ -407,6 +419,7 @@ def run_insilico_knockouts(data_dir: str = "data", num_seeds: int = 3) -> Dict[s
         "KO1_PerisomaticBlock": lambda: _PerisomaticBlockMGDAN(base_cfg).to(device),
         "KO2_GlobalSyncytium": lambda: _Cx43SyncytiumKOMGDAN(base_cfg).to(device),
         "KO3_NoKeyRepulsion": lambda: MGDANLayer(no_rep_cfg).to(device),
+        "KO4_IP3R2_Ca2Atten": lambda: _IP3R2KOMGDAN(base_cfg, rho=0.30).to(device),
     }
 
     out: Dict[str, Dict[str, Dict[str, float]]] = {"split_fmnist": {}, "permuted_mnist_50": {}}

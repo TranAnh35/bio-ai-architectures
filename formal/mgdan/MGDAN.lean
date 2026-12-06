@@ -5,6 +5,7 @@ import MGDAN.V6AuditAndV7
 import MGDAN.ScaffoldingAndUnusedBio
 import MGDAN.ClassILCollapseAndFix
 import MGDAN.BioFirstClassILTheory
+import MGDAN.LateralWhiteningAndWelford
 
 #print axioms MGDAN.astro_ca_in_unit_interval
 #print axioms MGDAN.confidence_mod_monotone
@@ -46,3 +47,7 @@ import MGDAN.BioFirstClassILTheory
 #print axioms MGDAN.unprotected_overflow_hijack_bound
 #print axioms MGDAN.local_bounded_readout_survival
 #print axioms MGDAN.neuromodulatory_class_pure_margin_preserved
+#print axioms MGDAN.welford_zero_variance_vs_ema
+#print axioms MGDAN.lateral_whitening_improves_anisotropic_margin
+#print axioms MGDAN.decoupled_raw_key_zero_drift_under_online_whitening
+#print axioms MGDAN.ip3r2_ko_attenuated_ca2_delays_consolidation

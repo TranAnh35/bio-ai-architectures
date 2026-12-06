@@ -260,7 +260,7 @@ def run_suite_dohare_1000tasks(
 ) -> Dict[str, Dict[str, float]]:
     num_seeds = 1 if mode == "smoke" else 3
     num_tasks = 10 if mode == "smoke" else 1000
-    steps_per_task = 10 if mode == "smoke" else 40
+    steps_per_task = 10 if mode == "smoke" else 60
 
     X_tr, y_tr, X_te, y_te = load_flat_dataset("mnist", dirs["datasets"], device)
     ckpt_path = os.path.join(dirs["logs"], f"{mode}_dohare_1000tasks_progress.json")
@@ -302,7 +302,7 @@ def run_suite_dohare_1000tasks(
             torch.manual_seed(seed + 100)
             res = eval_plasticity_stress(
                 model, X_tr, y_tr, X_te, y_te, perms,
-                steps_per_task=steps_per_task, lr=0.01, device=device,
+                steps_per_task=steps_per_task, lr=1e-3, device=device, optimizer_type="adam",
             )
             w_path = os.path.join(dirs["weights"], f"{mode}_dohare_1000tasks_seed{seed}_{name}.pt")
             torch.save(model.state_dict(), w_path)
@@ -348,6 +348,7 @@ def run_suite_split_cifar100_resnet18(
             use_bio_divnorm=True, column_local_maturation=True, top_down_certainty=False,
             use_pop_centering=True, use_neuromod_keys=True,
             use_bounded_readout=True, readout_scale=8.0, alpha_spend=0.08,
+            use_lateral_whitening=True, whitening_lambda=1.0,
         ).to(device)
         h_deep = match_deep_mlp_hidden(mgdan.memory_audit()["total_trainable"], 512, 100, num_layers=3)
         models = {
