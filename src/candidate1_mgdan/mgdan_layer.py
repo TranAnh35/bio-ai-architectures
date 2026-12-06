@@ -393,6 +393,7 @@ class MGDANLayer(ContinualModelBase):
         self,
         stability_scale: Union[float, torch.Tensor] = 1.0,
         top_down_conf: Optional[torch.Tensor] = None,
+        allow_replenish: bool = True,
     ) -> None:
         """Slow-stride update: competitive keys + repulsion, embedded astro_ca a_b(t), and local metabolic lock."""
         if self.snp_shrink > 0.0 or self.snp_noise > 0.0:
@@ -494,8 +495,39 @@ class MGDANLayer(ContinualModelBase):
             recover = self.cfg.alpha_rec * (1.0 - self.astro_ca) * (1.0 - u_hat)
             self.metabolic_budget.sub_(spend).add_(recover).clamp_(0.0, 1.0)
             self._refresh_metabolic_gate()
+            if allow_replenish and self.cfg.replenish_every > 0:
+                slow_tick = self._step_int // self.cfg.slow_update_every
+                if (
+                    slow_tick > 0
+                    and (slow_tick % self.cfg.replenish_every == 0)
+                    and float(self.metabolic_budget.mean().item()) < self.cfg.replenish_budget_floor
+                ):
+                    self._homeostatic_replenish_one_branch()
 
         self._refresh_routing_caches()
+
+    @torch.no_grad()
+    def _homeostatic_replenish_one_branch(self, forced_b_star: Optional[int] = None) -> int:
+        """Homeostatic Astrocyte Glycogen Replenishment + MEGF10 lowest-utility turnover (Lean 4 H1-H4)."""
+        b_star = int(torch.argmin(self.branch_utility).item()) if forced_b_star is None else int(forced_b_star)
+        self.metabolic_budget[b_star] = 1.0
+        self.astro_ca[b_star] = 0.0
+        self.branch_utility[b_star] = 0.0
+        self.key_committed[b_star] = 0.0
+        if self.raw_key_sum is not None and self.raw_key_count is not None:
+            self.raw_key_sum[b_star].zero_()
+            self.raw_key_count[b_star] = 0.0
+        if self.W_slow is not None:
+            w_view = self.W_slow.view(self.B, self.d_b, self.d_in)
+            nn.init.kaiming_uniform_(w_view[b_star], a=math.sqrt(5))
+        if self.U_branch is not None:
+            nn.init.kaiming_uniform_(self.U_branch[b_star], a=math.sqrt(5))
+        self.bias_b[b_star].zero_()
+        nn.init.kaiming_uniform_(self.W_soma[b_star], a=math.sqrt(5))
+        self.W_soma[b_star].mul_(0.1)  # Lean 4 Theorem H3b: bounded perturbation + non-zero W_slow grad
+        self._refresh_metabolic_gate()
+        self._refresh_routing_caches()
+        return b_star
 
     def get_last_hidden(self) -> Optional[torch.Tensor]:
         return self._last_h_flat
@@ -595,6 +627,8 @@ class DeepMGDANNet(ContinualModelBase):
         alpha_spend: float = 0.06,
         use_lateral_whitening: bool = False,
         whitening_lambda: float = 1.0,
+        replenish_every: int = 0,
+        replenish_budget_floor: float = 0.15,
     ) -> None:
         super().__init__()
         assert num_layers >= 2, "DeepMGDANNet requires num_layers >= 2"
@@ -648,6 +682,8 @@ class DeepMGDANNet(ContinualModelBase):
                 readout_scale=readout_scale,
                 use_lateral_whitening=(use_lateral_whitening and (l == 0 or not context_anchored_routing)),
                 whitening_lambda=whitening_lambda,
+                replenish_every=replenish_every,
+                replenish_budget_floor=replenish_budget_floor,
             )
             self.layers.append(MGDANLayer(cfg_l))
             if not is_last:
@@ -672,32 +708,51 @@ class DeepMGDANNet(ContinualModelBase):
     @torch.no_grad()
     def post_step_update(self) -> None:
         top_conf = self.layers[-1]._last_branch_conf if self.top_down_certainty else None
+        per_layer_rep = not self.context_anchored_routing
         if not self.stability_triggered:
             for l, layer in enumerate(self.layers):
                 td = top_conf if l < self.num_layers - 1 else None
-                layer.post_step_update(top_down_conf=td)
-            return
-        # Lean 4 Theorems D6, A4 & U1: Stability-Triggered Bottom-Up Maturation
-        prev_budgets_vec = [layer.metabolic_budget.clone() for layer in self.layers]
-        prev_budgets_scalar: List[float] = []
-        for layer in self.layers:
-            if self.committed_only_maturation:
-                comm_mask = layer.key_committed > 0.5
-                e_val = float(layer.metabolic_budget[comm_mask].mean().item()) if comm_mask.any() else 1.0
-            else:
-                e_val = float(layer.metabolic_budget.mean().item())
-            prev_budgets_scalar.append(e_val)
-        for l, layer in enumerate(self.layers):
-            td = top_conf if l < self.num_layers - 1 else None
-            if l == 0:
-                scale: Union[float, torch.Tensor] = 1.0
-            elif self.column_local_maturation:
-                m_prev_b = (1.0 - prev_budgets_vec[l - 1]).clamp(0.0, 1.0)
-                scale = self.stability_beta0 + (1.0 - self.stability_beta0) * m_prev_b
-            else:
-                m_prev = max(0.0, min(1.0, 1.0 - prev_budgets_scalar[l - 1]))
-                scale = self.stability_beta0 + (1.0 - self.stability_beta0) * m_prev
-            layer.post_step_update(stability_scale=scale, top_down_conf=td)
+                layer.post_step_update(top_down_conf=td, allow_replenish=per_layer_rep)
+        else:
+            # Lean 4 Theorems D6, A4 & U1: Stability-Triggered Bottom-Up Maturation
+            prev_budgets_vec = [layer.metabolic_budget.clone() for layer in self.layers]
+            prev_budgets_scalar: List[float] = []
+            for layer in self.layers:
+                if self.committed_only_maturation:
+                    comm_mask = layer.key_committed > 0.5
+                    e_val = float(layer.metabolic_budget[comm_mask].mean().item()) if comm_mask.any() else 1.0
+                else:
+                    e_val = float(layer.metabolic_budget.mean().item())
+                prev_budgets_scalar.append(e_val)
+            for l, layer in enumerate(self.layers):
+                td = top_conf if l < self.num_layers - 1 else None
+                if l == 0:
+                    scale: Union[float, torch.Tensor] = 1.0
+                elif self.column_local_maturation:
+                    m_prev_b = (1.0 - prev_budgets_vec[l - 1]).clamp(0.0, 1.0)
+                    scale = self.stability_beta0 + (1.0 - self.stability_beta0) * m_prev_b
+                else:
+                    m_prev = max(0.0, min(1.0, 1.0 - prev_budgets_scalar[l - 1]))
+                    scale = self.stability_beta0 + (1.0 - self.stability_beta0) * m_prev
+                layer.post_step_update(stability_scale=scale, top_down_conf=td, allow_replenish=per_layer_rep)
+
+        # Column-synchronous Homeostatic Replenishment across all layers when context-anchored (Lean 4 H1-H4)
+        l0 = self.layers[0]
+        if (
+            self.context_anchored_routing
+            and l0.cfg.use_metabolic_gate
+            and l0.cfg.replenish_every > 0
+            and (l0._step_int % l0.cfg.slow_update_every == 0)
+        ):
+            slow_tick = l0._step_int // l0.cfg.slow_update_every
+            if (
+                slow_tick > 0
+                and (slow_tick % l0.cfg.replenish_every == 0)
+                and float(l0.metabolic_budget.mean().item()) < l0.cfg.replenish_budget_floor
+            ):
+                b_star = l0._homeostatic_replenish_one_branch()
+                for layer in self.layers[1:]:
+                    layer._homeostatic_replenish_one_branch(forced_b_star=b_star)
 
     def get_last_hidden(self) -> Optional[torch.Tensor]:
         return self.layers[-1].get_last_hidden()

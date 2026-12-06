@@ -54,6 +54,8 @@ class MGDANConfig:
     readout_scale: float = 8.0       # Somatic saturation ceiling L_max
     use_lateral_whitening: bool = False  # PV+/SOM+ online lateral inhibitory whitening (Lean 4 W2, W3)
     whitening_lambda: float = 1.0    # Regularization lambda for (Sigma + lambda*I)^{-1/2}
+    replenish_every: int = 0         # >0 enables Homeostatic Astrocyte Glycogen Replenishment (Lean 4 H1-H4)
+    replenish_budget_floor: float = 0.15  # Mean metabolic budget below which 1 lowest-utility branch turns over
 
     @property
     def d_mgdan_hidden(self) -> int:

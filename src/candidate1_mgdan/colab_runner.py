@@ -259,8 +259,8 @@ def run_suite_dohare_1000tasks(
     mode: str, dirs: Dict[str, str], device: torch.device, logger: DriveLogger
 ) -> Dict[str, Dict[str, float]]:
     num_seeds = 1 if mode == "smoke" else 3
-    num_tasks = 10 if mode == "smoke" else 1000
-    steps_per_task = 10 if mode == "smoke" else 60
+    num_tasks = 10 if mode == "smoke" else 400
+    steps_per_task = 10 if mode == "smoke" else 150
 
     X_tr, y_tr, X_te, y_te = load_flat_dataset("mnist", dirs["datasets"], device)
     ckpt_path = os.path.join(dirs["logs"], f"{mode}_dohare_1000tasks_progress.json")
@@ -277,22 +277,33 @@ def run_suite_dohare_1000tasks(
             torch.cuda.manual_seed_all(seed)
 
         mgdan = DeepMGDANNet(
-            d_in=784, d_model=128, d_out=10, num_layers=3, num_branches=48, d_branch=16,
+            d_in=784, d_model=64, d_out=10, num_layers=3, num_branches=16, d_branch=8,
             basis_rank=0, top_k_branches=4, tau_a_base=8.0, tau_a_growth=1.0, alpha_res=0.5,
-            activation="relu", d_plastic=64, use_sparse_gemm=False,
+            activation="relu", d_plastic=32, use_sparse_gemm=False,
             stability_triggered=True, stability_beta0=0.35,
             context_anchored_routing=True, committed_only_maturation=True,
             use_bio_divnorm=True, column_local_maturation=True, top_down_certainty=False,
+            replenish_every=30, replenish_budget_floor=0.15,
+        ).to(device)
+        mgdan_no_rep = DeepMGDANNet(
+            d_in=784, d_model=64, d_out=10, num_layers=3, num_branches=16, d_branch=8,
+            basis_rank=0, top_k_branches=4, tau_a_base=8.0, tau_a_growth=1.0, alpha_res=0.5,
+            activation="relu", d_plastic=32, use_sparse_gemm=False,
+            stability_triggered=True, stability_beta0=0.35,
+            context_anchored_routing=True, committed_only_maturation=True,
+            use_bio_divnorm=True, column_local_maturation=True, top_down_certainty=False,
+            replenish_every=0,
         ).to(device)
         h_deep = match_deep_mlp_hidden(mgdan.memory_audit()["total_trainable"], 784, 10, num_layers=3, use_layernorm=False)
         models = {
             "Dense_MLP_Dohare": DeepDenseMLPBaseline(784, h_deep, 10, activation="relu", alpha_res=0.0, use_layernorm=False).to(device),
             "CBP_MLP_Dohare": DeepCBPBaseline(784, h_deep, 10, replacement_rate=5e-3, maturity_threshold=50, activation="relu", alpha_res=0.0, use_layernorm=False).to(device),
             "DeepFrozenSlot_MoE": DeepFrozenSlotMoEBaseline(
-                784, 128, 10, num_layers=3, num_branches=48, d_branch=16, basis_rank=0,
+                784, 64, 10, num_layers=3, num_branches=16, d_branch=8, basis_rank=0,
                 top_k_branches=4, freeze_steps=40, alpha_res=0.5, activation="relu",
-                d_plastic=64, use_sparse_gemm=False, context_anchored_routing=True, use_bio_divnorm=True,
+                d_plastic=32, use_sparse_gemm=False, context_anchored_routing=True, use_bio_divnorm=True,
             ).to(device),
+            "DeepMGDAN_NoReplenish": mgdan_no_rep,
             "DeepMGDAN": mgdan,
         }
         for name, model in models.items():
@@ -302,7 +313,7 @@ def run_suite_dohare_1000tasks(
             torch.manual_seed(seed + 100)
             res = eval_plasticity_stress(
                 model, X_tr, y_tr, X_te, y_te, perms,
-                steps_per_task=steps_per_task, lr=1e-3, device=device, optimizer_type="adam",
+                steps_per_task=steps_per_task, lr=3e-3, device=device, optimizer_type="adam",
             )
             w_path = os.path.join(dirs["weights"], f"{mode}_dohare_1000tasks_seed{seed}_{name}.pt")
             torch.save(model.state_dict(), w_path)

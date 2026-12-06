@@ -6,6 +6,7 @@ import MGDAN.ScaffoldingAndUnusedBio
 import MGDAN.ClassILCollapseAndFix
 import MGDAN.BioFirstClassILTheory
 import MGDAN.LateralWhiteningAndWelford
+import MGDAN.HomeostaticReplenishment
 
 #print axioms MGDAN.astro_ca_in_unit_interval
 #print axioms MGDAN.confidence_mod_monotone
@@ -51,3 +52,8 @@ import MGDAN.LateralWhiteningAndWelford
 #print axioms MGDAN.lateral_whitening_improves_anisotropic_margin
 #print axioms MGDAN.decoupled_raw_key_zero_drift_under_online_whitening
 #print axioms MGDAN.ip3r2_ko_attenuated_ca2_delays_consolidation
+#print axioms MGDAN.homeostatic_replenish_preserves_protected_branches
+#print axioms MGDAN.homeostatic_replenish_restores_strict_plasticity_capacity
+#print axioms MGDAN.zero_fanout_turnover_zero_perturbation
+#print axioms MGDAN.bounded_downscale_turnover_perturbation
+#print axioms MGDAN.dormant_utility_selection_minimizes_memory_loss

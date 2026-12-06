@@ -1214,3 +1214,75 @@ def test_v11_w4_ip3r2_ko_delays_metabolic_consolidation() -> None:
     e_wt = float(wt.metabolic_budget.mean().item())
     e_ko = float(ko.metabolic_budget.mean().item())
     assert e_ko > e_wt + 0.05, f"IP3R2-KO must delay consolidation (E_KO > E_WT): KO={e_ko:.3f} vs WT={e_wt:.3f}"
+
+
+def test_v12_h1_h2_h3b_h4_homeostatic_replenishment_invariants() -> None:
+    """Lean 4 Theorems H1, H2, H3b, H4: Homeostatic replenishment selects lowest-utility
+    branch b_star (H4), leaves all b != b_star untouched across layers (H1), restores
+    E[b_star] = 1.0 (H2), and initializes bounded small W_soma[b_star] with non-zero grad (H3b)."""
+    torch.manual_seed(121)
+    net = DeepMGDANNet(
+        d_in=32, d_model=24, d_out=6, num_layers=2, num_branches=6, d_branch=4,
+        basis_rank=0, top_k_branches=2, d_plastic=0, use_sparse_gemm=False,
+        context_anchored_routing=True, use_bio_divnorm=True,
+        replenish_every=1, replenish_budget_floor=0.20,
+    )
+    # Exhaust all branches and assign distinct utilities so branch 3 is strictly minimal
+    with torch.no_grad():
+        for layer in net.layers:
+            layer.metabolic_budget.fill_(0.05)
+            layer.branch_utility.copy_(torch.tensor([0.5, 0.4, 0.6, 0.05, 0.7, 0.8]))
+            layer._refresh_metabolic_gate()
+
+    saved_budgets = [l.metabolic_budget.clone() for l in net.layers]
+    saved_wslow = [l.W_slow.view(l.B, l.d_b, l.d_in).clone() for l in net.layers]
+    saved_wsoma = [l.W_soma.clone() for l in net.layers]
+
+    b_star = net.layers[0]._homeostatic_replenish_one_branch()
+    for layer in net.layers[1:]:
+        layer._homeostatic_replenish_one_branch(forced_b_star=b_star)
+
+    # H4: lowest-utility branch selected
+    assert b_star == 3, f"Expected b_star=3 (argmin utility), got {b_star}"
+
+    for idx, layer in enumerate(net.layers):
+        # H2: replenished branch restored to 1.0, total budget strictly increased
+        assert abs(float(layer.metabolic_budget[b_star].item()) - 1.0) < 1e-6
+        assert float(layer.metabolic_budget.sum().item()) > float(saved_budgets[idx].sum().item()) + 0.9
+
+        # H1: all non-recycled branches b != b_star identically unchanged
+        other = [b for b in range(layer.B) if b != b_star]
+        assert torch.equal(layer.metabolic_budget[other], saved_budgets[idx][other])
+        assert torch.equal(layer.W_slow.view(layer.B, layer.d_b, layer.d_in)[other], saved_wslow[idx][other])
+        assert torch.equal(layer.W_soma[other], saved_wsoma[idx][other])
+
+        # H3b: W_soma[b_star] is small-norm bounded AND non-zero (allows gradient flow)
+        w_soma_norm = float(layer.W_soma[b_star].abs().max().item())
+        assert 0.0 < w_soma_norm < 0.25, f"Expected small non-zero W_soma[b_star], got max={w_soma_norm}"
+
+
+def test_v12_homeostatic_replenishment_prevents_deadlock_when_B_lt_T() -> None:
+    """When B << T on a non-stationary stream, replenish_every > 0 prevents E -> 0 deadlock."""
+    torch.manual_seed(122)
+    d_in, C = 32, 4
+    net_rep = DeepMGDANNet(
+        d_in=d_in, d_model=16, d_out=C, num_layers=2, num_branches=4, d_branch=4,
+        basis_rank=0, top_k_branches=2, d_plastic=0, use_sparse_gemm=False,
+        context_anchored_routing=True, use_bio_divnorm=True,
+        alpha_spend=0.25, replenish_every=3, replenish_budget_floor=0.25,
+    )
+    opt = torch.optim.Adam(net_rep.parameters(), lr=3e-3)
+    net_rep.train()
+    for step in range(90):
+        x = torch.randn(16, d_in)
+        y = torch.randint(0, C, (16,))
+        opt.zero_grad()
+        loss = torch.nn.functional.cross_entropy(net_rep(x), y)
+        loss.backward()
+        net_rep.post_backward_gate()
+        opt.step()
+        net_rep.post_step_update()
+
+    e_l0 = float(net_rep.layers[0].metabolic_budget.mean().item())
+    e_l1 = float(net_rep.layers[1].metabolic_budget.mean().item())
+    assert e_l0 > 0.05 and e_l1 > 0.05, f"Homeostatic replenishment failed to prevent E->0 deadlock: E0={e_l0:.3f}, E1={e_l1:.3f}"
