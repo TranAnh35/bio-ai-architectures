@@ -4,6 +4,7 @@ import MGDAN.V5Diagnosis
 import MGDAN.V6AuditAndV7
 import MGDAN.ScaffoldingAndUnusedBio
 import MGDAN.ClassILCollapseAndFix
+import MGDAN.BioFirstClassILTheory
 
 #print axioms MGDAN.astro_ca_in_unit_interval
 #print axioms MGDAN.confidence_mod_monotone
@@ -40,3 +41,8 @@ import MGDAN.ClassILCollapseAndFix
 #print axioms MGDAN.homeostatic_centering_strictly_improves_margin
 #print axioms MGDAN.warmup_estimate_beats_raw_positive_cone
 #print axioms MGDAN.frozen_origin_zero_drift_bound
+#print axioms MGDAN.pigeonhole_submanifold_collision
+#print axioms MGDAN.recency_logit_dominance_collapse
+#print axioms MGDAN.unprotected_overflow_hijack_bound
+#print axioms MGDAN.local_bounded_readout_survival
+#print axioms MGDAN.neuromodulatory_class_pure_margin_preserved

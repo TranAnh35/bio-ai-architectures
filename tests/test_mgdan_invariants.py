@@ -939,3 +939,143 @@ def test_v9_c3_frozen_origin_zero_drift_after_warmup() -> None:
         _ = net(x2)
     drift = (net.layers[0].pop_mean - origin_after_warmup).abs().max().item()
     assert drift == 0.0, f"Expected exact 0.0 post-warmup origin drift, got {drift}"
+
+
+def test_v10_b3_b4_bounded_somatic_readout_and_overflow_ceiling() -> None:
+    """Lean 4 Theorems B3 & B4: Bounded somatic readout strictly enforces 0 < y <= L_max
+    even under extreme weight scales and active plastic overflow, preventing recency hijack."""
+    torch.manual_seed(101)
+    scale = 8.0
+    cfg = MGDANConfig(
+        d_in=32, d_hidden=80, d_out=10, num_branches=8, d_plastic=16,
+        use_plastic_residual=True, top_k_branches=2, basis_rank=0,
+        use_sparse_gemm=False, use_bounded_readout=True, readout_scale=scale,
+    )
+    layer = MGDANLayer(cfg)
+    with torch.no_grad():
+        # Extreme somatic & plastic weights that would blow up unbounded softplus/linear
+        layer.W_soma.mul_(100.0)
+        layer.plastic_fc2.weight.mul_(100.0)
+        layer.key_committed.fill_(1.0)
+        layer.metabolic_budget.fill_(0.0)
+        layer._refresh_metabolic_gate()
+        layer._refresh_routing_caches()
+        assert layer._bank_saturated
+
+    layer.eval()
+    x = torch.randn(32, 32) * 5.0
+    with torch.no_grad():
+        y = layer(x)
+
+    assert torch.isfinite(y).all(), "Bounded readout produced non-finite logits"
+    assert float(y.min().item()) >= 0.0, f"Bounded excitatory readout must be >= 0, got {y.min().item()}"
+    assert float(y.max().item()) <= scale + 1e-5, (
+        f"Bounded readout exceeded L_max={scale}: max={y.max().item()}"
+    )
+
+
+def test_v10_b5_neuromodulatory_class_pure_binding_and_zero_eval_labels() -> None:
+    """Lean 4 Theorem B5: Three-Factor Neuromodulatory Key Binding allocates dedicated class-pure
+    branches online, freezes locked keys with zero drift, and routes 100% label-free at eval."""
+    torch.manual_seed(102)
+    d_in, C = 64, 10
+    cfg = MGDANConfig(
+        d_in=d_in, d_hidden=80, d_out=C, num_branches=10, d_plastic=0,
+        use_plastic_residual=False, top_k_branches=2, basis_rank=0,
+        use_sparse_gemm=False, use_pop_centering=True, pop_warmup_steps=5,
+        use_neuromod_keys=True, use_bounded_readout=True, readout_scale=8.0,
+    )
+    layer = MGDANLayer(cfg)
+
+    # Create 10 orthogonal positive-cone class prototypes
+    bg = torch.ones(d_in) * 3.0
+    protos = F.normalize(torch.randn(C, d_in), dim=-1) * 1.5
+    xs = torch.cat([bg + protos[c] + 0.1 * torch.randn(16, d_in) for c in range(C)], dim=0)
+    ys = torch.cat([torch.full((16,), c, dtype=torch.long) for c in range(C)], dim=0)
+
+    layer.train()
+    for _ in range(10):
+        _ = layer(xs, targets=ys)
+        layer.post_step_update()
+
+    # All 10 classes must be bound to 10 distinct branches (injective, B >= C)
+    assigned = layer.class_to_branch[:C].tolist()
+    assert all(b >= 0 for b in assigned), f"Some classes unbound: {assigned}"
+    assert len(set(assigned)) == C, f"Class-to-branch collision despite B>=C: {assigned}"
+
+    # Lock all branches and verify zero key drift under subsequent updates
+    with torch.no_grad():
+        layer.metabolic_budget.fill_(0.0)
+        layer._refresh_metabolic_gate()
+        keys_locked = layer.keys.clone()
+    for _ in range(5):
+        _ = layer(xs, targets=ys)
+        layer.post_step_update()
+    drift = (layer.keys - keys_locked).abs().max().item()
+    assert drift < 1e-3, f"Locked neuromodulatory keys drifted: max_diff={drift}"
+
+    # Eval MUST work with targets=None (0 labels, 0 task IDs) and route each class to its bound branch
+    layer.eval()
+    with torch.no_grad():
+        _ = layer(xs)  # NO targets!
+        top1 = layer._last_routing[0][:, 0]
+        expected_b = layer.class_to_branch[ys]
+        routing_acc = float((top1 == expected_b).float().mean().item())
+    assert routing_acc > 0.90, f"Label-free eval routing accuracy too low: {routing_acc:.3f}"
+
+
+def test_v10_deep_mgdan_10task_100class_class_il_survival() -> None:
+    """End-to-end Lean 4 B1+B4+B5 verification: 3-layer DeepMGDANNet (B=100, d_plastic=0,
+    pop_centering + neuromod_keys + bounded_readout) survives 10-task / 100-class positive-cone
+    Class-IL with >50% old-task retention and 0 labels at eval."""
+    torch.manual_seed(103)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    d_in, C, num_tasks, cpt = 128, 100, 10, 10
+    bg = torch.ones(d_in, device=device) * 2.5
+    protos = F.normalize(torch.randn(C, d_in, device=device), dim=-1) * 1.6
+
+    X_tr = torch.cat([F.relu(bg + protos[c] + 0.25 * torch.randn(40, d_in, device=device)) for c in range(C)], dim=0)
+    y_tr = torch.cat([torch.full((40,), c, dtype=torch.long, device=device) for c in range(C)], dim=0)
+    X_te = torch.cat([F.relu(bg + protos[c] + 0.25 * torch.randn(15, d_in, device=device)) for c in range(C)], dim=0)
+    y_te = torch.cat([torch.full((15,), c, dtype=torch.long, device=device) for c in range(C)], dim=0)
+
+    net = DeepMGDANNet(
+        d_in=d_in, d_model=128, d_out=C, num_layers=3, num_branches=100, d_branch=8,
+        basis_rank=0, top_k_branches=4, tau_a_base=8.0, tau_a_growth=1.0, alpha_res=0.5,
+        activation="silu", d_plastic=0, use_sparse_gemm=False,
+        stability_triggered=True, stability_beta0=0.35,
+        context_anchored_routing=True, committed_only_maturation=True,
+        use_bio_divnorm=True, column_local_maturation=True, top_down_certainty=False,
+        use_pop_centering=True, pop_warmup_steps=10,
+        use_neuromod_keys=True, use_bounded_readout=True, readout_scale=8.0, alpha_spend=0.08,
+    ).to(device)
+
+    opt = torch.optim.AdamW(net.parameters(), lr=3e-3, weight_decay=0.0)
+    for t in range(num_tasks):
+        c_lo, c_hi = t * cpt, (t + 1) * cpt
+        m = (y_tr >= c_lo) & (y_tr < c_hi)
+        Xt, yt = X_tr[m], y_tr[m]
+        net.train()
+        for _ in range(40):
+            idx = torch.randint(0, Xt.shape[0], (64,), device=device)
+            opt.zero_grad(set_to_none=True)
+            logits = net(Xt[idx], targets=yt[idx])
+            loss = F.cross_entropy(logits, yt[idx])
+            loss.backward()
+            net.post_backward_gate()
+            opt.step()
+            net.post_step_update()
+
+    net.eval()
+    per_task = []
+    with torch.no_grad():
+        for t in range(num_tasks):
+            c_lo, c_hi = t * cpt, (t + 1) * cpt
+            m = (y_te >= c_lo) & (y_te < c_hi)
+            preds = net(X_te[m]).argmax(dim=-1)  # 0 labels, 0 task IDs!
+            per_task.append(float((preds == y_te[m]).float().mean().item()))
+
+    old_ret = sum(per_task[:-1]) / 9.0
+    avg_all = sum(per_task) / 10.0
+    assert old_ret > 0.50, f"v10 Bio-First old-task retention too low: old_ret={old_ret:.3f}, per_task={per_task}"
+    assert avg_all > 0.50, f"v10 Bio-First Class-IL avg too low: avg_all={avg_all:.3f}"

@@ -181,7 +181,10 @@ def _train_step(
         return
 
     optimizer.zero_grad(set_to_none=True)
-    logits = model(xb)
+    if getattr(model, "use_neuromod_keys", False):
+        logits = model(xb, targets=yb)
+    else:
+        logits = model(xb)
     loss = F.cross_entropy(logits, yb) + model.compute_extra_loss(xb, logits)
     loss.backward()
     model.post_backward_gate()

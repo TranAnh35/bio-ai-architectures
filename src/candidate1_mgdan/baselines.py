@@ -742,6 +742,11 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
         self.register_buffer("branch_steps", torch.zeros(B, dtype=torch.long))
         self.register_buffer("frozen", torch.zeros(B, dtype=torch.bool))
         self.register_buffer("locked_res_ema", torch.tensor(0.5))
+        if cfg.use_pop_centering:
+            self.register_buffer("pop_mean", torch.zeros(self.d_in))
+        else:
+            self.register_buffer("pop_mean", None)
+        self._pop_steps_int: int = 0
         self._has_res_ema: bool = False
         self._bank_saturated: bool = False
 
@@ -786,7 +791,14 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
         if external_routing is None:
             with torch.no_grad():
                 x_det = x.detach()
-                x_centered = x_det - x_det.mean(dim=-1, keepdim=True)
+                if self.cfg.use_pop_centering and self.pop_mean is not None:
+                    if self.training and self._pop_steps_int < self.cfg.pop_warmup_steps:
+                        batch_mean = x_det.mean(dim=0)
+                        self._pop_steps_int += 1
+                        self.pop_mean.add_((batch_mean - self.pop_mean) / float(self._pop_steps_int))
+                    x_centered = x_det - self.pop_mean.unsqueeze(0)
+                else:
+                    x_centered = x_det - x_det.mean(dim=-1, keepdim=True)
                 x_norm = F.normalize(x_centered, dim=-1, eps=1e-6)
                 sim = F.linear(x_norm, self.keys)
                 router_logits = sim + (self._cached_train_bias if self.training else self._cached_eval_bias).unsqueeze(0)
@@ -826,6 +838,8 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
         y_topk = torch.gather(y_all, 1, topk_idx.unsqueeze(-1).expand(N, self.top_k, self.d_out))
         if self.is_hidden_layer:
             y_moe = (y_topk * topk_weights.unsqueeze(-1)).sum(dim=1)
+        elif self.cfg.use_bounded_readout:
+            y_moe = (self.cfg.readout_scale * torch.sigmoid(y_topk) * topk_weights.unsqueeze(-1)).sum(dim=1)
         else:
             y_moe = (F.softplus(y_topk, beta=3.0) * topk_weights.unsqueeze(-1)).sum(dim=1)
 
@@ -837,6 +851,8 @@ class FrozenSlotMoEBaseline(ContinualModelBase):
                 )
             h_p = self._act_fn(self.plastic_fc1(x))
             y_p = self.plastic_fc2(h_p)
+            if (not self.is_hidden_layer) and self.cfg.use_bounded_readout:
+                y_p = self.cfg.readout_scale * torch.sigmoid(y_p)
             y = (1.0 - nu) * y_moe + nu * y_p
         else:
             h_p = None
@@ -1140,6 +1156,8 @@ class DeepFrozenSlotMoEBaseline(ContinualModelBase):
         use_bio_divnorm: bool = False,
         use_pop_centering: bool = False,
         pop_warmup_steps: int = 20,
+        use_bounded_readout: bool = False,
+        readout_scale: float = 8.0,
     ) -> None:
         super().__init__()
         from .config import MGDANConfig
@@ -1173,6 +1191,8 @@ class DeepFrozenSlotMoEBaseline(ContinualModelBase):
                 activation=activation,
                 use_pop_centering=(use_pop_centering and (l == 0 or not context_anchored_routing)),
                 pop_warmup_steps=pop_warmup_steps,
+                use_bounded_readout=(use_bounded_readout and is_last),
+                readout_scale=readout_scale,
             )
             self.layers.append(FrozenSlotMoEBaseline(cfg_l, freeze_steps=freeze_steps))
             if not is_last:

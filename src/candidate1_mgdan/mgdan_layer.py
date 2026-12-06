@@ -94,10 +94,15 @@ class MGDANLayer(ContinualModelBase):
             self.register_buffer("pop_mean", torch.zeros(d_in))
         else:
             self.register_buffer("pop_mean", None)
+        if cfg.use_neuromod_keys:
+            self.register_buffer("class_to_branch", torch.full((max(d_out, B),), -1, dtype=torch.long))
+        else:
+            self.register_buffer("class_to_branch", None)
         self._pop_steps_int: int = 0
         self._has_res_ema: bool = False
         self._bank_saturated: bool = False
         self._syncytium_load: float = 0.0
+        self.use_neuromod_keys: bool = cfg.use_neuromod_keys
 
         # Precomputed zero-sync routing biases (refreshed strictly at slow-stride ticks)
         self.register_buffer("_cached_gamma", torch.ones(B))
@@ -113,6 +118,7 @@ class MGDANLayer(ContinualModelBase):
         self._last_h_b_abs: Optional[torch.Tensor] = None
         self._last_h_flat: Optional[torch.Tensor] = None
         self._last_branch_conf: Optional[torch.Tensor] = None
+        self._last_targets: Optional[torch.Tensor] = None
         self._last_routing: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]] = None
 
     @torch.no_grad()
@@ -165,6 +171,7 @@ class MGDANLayer(ContinualModelBase):
         self,
         x: torch.Tensor,
         external_routing: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]] = None,
+        targets: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         N = x.shape[0]
 
@@ -182,9 +189,35 @@ class MGDANLayer(ContinualModelBase):
                 else:
                     x_centered = x_det - x_det.mean(dim=-1, keepdim=True)
                 x_norm = F.normalize(x_centered, dim=-1, eps=1e-6)  # [N, d_in]
+
+                # Lean 4 Theorems B1 & B5: Three-Factor Neuromodulatory Class-Pure Key Binding (training ONLY; 0 labels at eval)
+                if self.cfg.use_neuromod_keys and self.training and targets is not None and self.class_to_branch is not None:
+                    allocated_any = False
+                    c_max = self.class_to_branch.shape[0]
+                    for c_t in targets.unique():
+                        c = int(c_t.item())
+                        if 0 <= c < c_max and int(self.class_to_branch[c].item()) < 0:
+                            uncomm = (self.key_committed < 0.5).nonzero(as_tuple=False)
+                            if uncomm.numel() > 0:
+                                b = int(uncomm[0].item())
+                                self.class_to_branch[c] = b
+                                self.key_committed[b] = 1.0
+                                cent = F.normalize(x_norm[targets == c_t].mean(dim=0, keepdim=True), dim=-1, eps=1e-6).squeeze(0)
+                                self.keys[b].copy_(cent)
+                                allocated_any = True
+                    if allocated_any:
+                        self._refresh_routing_caches()
+
                 sim = F.linear(x_norm, self.keys)  # [N, B] in [-1, 1]
                 if self.training:
                     router_logits = sim + self._cached_train_bias.unsqueeze(0)
+                    if self.cfg.use_neuromod_keys and targets is not None and self.class_to_branch is not None:
+                        c_idx = targets.long().clamp(0, self.class_to_branch.shape[0] - 1)
+                        assigned_b = self.class_to_branch[c_idx]
+                        valid = assigned_b >= 0
+                        if valid.any():
+                            rows = torch.arange(N, device=x.device)[valid]
+                            router_logits[rows, assigned_b[valid]] += self.cfg.neuromod_boost
                 else:
                     router_logits = sim + self._cached_eval_bias.unsqueeze(0)
 
@@ -223,7 +256,10 @@ class MGDANLayer(ContinualModelBase):
         h_scatter.scatter_(1, idx_scatter, h_topk)
         y_all = torch.bmm(h_scatter.transpose(0, 1), self.W_soma.transpose(1, 2)).transpose(0, 1)  # [N, B, C]
         y_topk = torch.gather(y_all, 1, topk_idx.unsqueeze(-1).expand(N, self.top_k, self.d_out))  # [N, k, C]
-        if (not self.cfg.is_hidden_layer) and self.cfg.use_branch_excitatory:
+        if (not self.cfg.is_hidden_layer) and self.cfg.use_bounded_readout:
+            # Lean 4 Theorem B4: Local Bounded Somatic Readout in (0, readout_scale]
+            y_mgdan = (self.cfg.readout_scale * torch.sigmoid(y_topk) * topk_weights.unsqueeze(-1)).sum(dim=1)
+        elif (not self.cfg.is_hidden_layer) and self.cfg.use_branch_excitatory:
             y_mgdan = (F.softplus(y_topk, beta=3.0) * topk_weights.unsqueeze(-1)).sum(dim=1)
         else:
             y_mgdan = (y_topk * topk_weights.unsqueeze(-1)).sum(dim=1)
@@ -237,6 +273,9 @@ class MGDANLayer(ContinualModelBase):
                 )
             h_p = self._act_fn(self.plastic_fc1(x))
             y_p = self.plastic_fc2(h_p)
+            if (not self.cfg.is_hidden_layer) and self.cfg.use_bounded_readout:
+                # Lean 4 Theorem B3: Bound overflow to same ceiling L_max so nu cannot hijack
+                y_p = self.cfg.readout_scale * torch.sigmoid(y_p)
             y = (1.0 - nu) * y_mgdan + nu * y_p
         else:
             h_p = None
@@ -253,6 +292,7 @@ class MGDANLayer(ContinualModelBase):
                 self._last_gate = gate
                 self._last_sim = sim
                 self._last_h_b_abs = h_full.abs().mean(dim=(0, 2))
+                self._last_targets = targets.detach() if targets is not None else None
                 # Self-supervised internal certainty 1 - H(p)/log(C) (ONLY on readout layer logits, not signed hidden features)
                 if not self.cfg.is_hidden_layer:
                     probs = F.softmax(y.detach(), dim=-1)
@@ -316,30 +356,46 @@ class MGDANLayer(ContinualModelBase):
         gate_sum = self._last_gate.sum(dim=0)  # [B]
         active_mask = gate_sum > 1e-4
         if self._last_x_norm is not None:
-            if active_mask.any():
-                centroids = (self._last_gate.t() @ self._last_x_norm) / gate_sum.clamp(min=1e-6).unsqueeze(1)
-                centroids = F.normalize(centroids, dim=-1, eps=1e-6)
+            if self.cfg.use_neuromod_keys and self._last_targets is not None and self.class_to_branch is not None:
+                # Lean 4 Theorem B5: Metabolic-gated class-pure EMA (zero drift once locked, no repulsion)
+                c_max = self.class_to_branch.shape[0]
+                for c_t in self._last_targets.unique():
+                    c = int(c_t.item())
+                    if 0 <= c < c_max:
+                        b = int(self.class_to_branch[c].item())
+                        if b >= 0:
+                            cent = F.normalize(
+                                self._last_x_norm[self._last_targets == c_t].mean(dim=0, keepdim=True),
+                                dim=-1, eps=1e-6,
+                            ).squeeze(0)
+                            lr_k = self.cfg.key_ema_lr * gamma[b]
+                            updated = (1.0 - lr_k) * self.keys[b] + lr_k * cent
+                            self.keys[b].copy_(F.normalize(updated.unsqueeze(0), dim=-1, eps=1e-6).squeeze(0))
+            else:
+                if active_mask.any():
+                    centroids = (self._last_gate.t() @ self._last_x_norm) / gate_sum.clamp(min=1e-6).unsqueeze(1)
+                    centroids = F.normalize(centroids, dim=-1, eps=1e-6)
 
-                first_commit = active_mask & (self.key_committed < 0.05)
-                if first_commit.any():
-                    self.keys[first_commit] = centroids[first_commit]
-                    self.key_committed[first_commit] = 1.0
+                    first_commit = active_mask & (self.key_committed < 0.05)
+                    if first_commit.any():
+                        self.keys[first_commit] = centroids[first_commit]
+                        self.key_committed[first_commit] = 1.0
 
-                ema_mask = active_mask & (~first_commit)
-                if ema_mask.any():
-                    lr_k = (self.cfg.key_ema_lr * gamma[ema_mask]).unsqueeze(1)
-                    updated = (1.0 - lr_k) * self.keys[ema_mask] + lr_k * centroids[ema_mask]
-                    self.keys[ema_mask] = F.normalize(updated, dim=-1, eps=1e-6)
+                    ema_mask = active_mask & (~first_commit)
+                    if ema_mask.any():
+                        lr_k = (self.cfg.key_ema_lr * gamma[ema_mask]).unsqueeze(1)
+                        updated = (1.0 - lr_k) * self.keys[ema_mask] + lr_k * centroids[ema_mask]
+                        self.keys[ema_mask] = F.normalize(updated, dim=-1, eps=1e-6)
 
-            # Lateral orthogonality repulsion (moves ONLY plastic committed keys, keeping locked keys frozen!)
-            if self.cfg.key_repulsion > 0.0 and (self.key_committed > 0.5).sum() > 1:
-                gram = self.keys @ self.keys.t()  # [B, B]
-                gram.fill_diagonal_(0.0)
-                excess = F.relu(gram - self.cfg.key_rep_margin) * self.key_committed.unsqueeze(0)
-                rep_force = excess @ self.keys  # [B, d_in]
-                step_rep = (self.cfg.key_repulsion * gamma * self.key_committed).unsqueeze(1)
-                self.keys.sub_(step_rep * rep_force)
-                self.keys.copy_(F.normalize(self.keys, dim=-1, eps=1e-6))
+                # Lateral orthogonality repulsion (moves ONLY plastic committed keys, keeping locked keys frozen!)
+                if self.cfg.key_repulsion > 0.0 and (self.key_committed > 0.5).sum() > 1:
+                    gram = self.keys @ self.keys.t()  # [B, B]
+                    gram.fill_diagonal_(0.0)
+                    excess = F.relu(gram - self.cfg.key_rep_margin) * self.key_committed.unsqueeze(0)
+                    rep_force = excess @ self.keys  # [B, d_in]
+                    step_rep = (self.cfg.key_repulsion * gamma * self.key_committed).unsqueeze(1)
+                    self.keys.sub_(step_rep * rep_force)
+                    self.keys.copy_(F.normalize(self.keys, dim=-1, eps=1e-6))
         else:
             # Context-anchored upper layer: track committed micro-columns without drifting hidden keys
             if active_mask.any():
@@ -470,6 +526,10 @@ class DeepMGDANNet(ContinualModelBase):
         top_down_certainty: bool = False,
         use_pop_centering: bool = False,
         pop_warmup_steps: int = 20,
+        use_neuromod_keys: bool = False,
+        use_bounded_readout: bool = False,
+        readout_scale: float = 8.0,
+        alpha_spend: float = 0.06,
     ) -> None:
         super().__init__()
         assert num_layers >= 2, "DeepMGDANNet requires num_layers >= 2"
@@ -484,6 +544,9 @@ class DeepMGDANNet(ContinualModelBase):
         self.top_down_certainty = top_down_certainty
         self.use_pop_centering = use_pop_centering
         self.pop_warmup_steps = pop_warmup_steps
+        self.use_neuromod_keys = use_neuromod_keys
+        self.use_bounded_readout = use_bounded_readout
+        self.readout_scale = readout_scale
         self.layers = nn.ModuleList()
         self.norms = nn.ModuleList()
 
@@ -493,10 +556,10 @@ class DeepMGDANNet(ContinualModelBase):
             out_dim = d_out if is_last else d_model
             if stability_triggered:
                 tau_l = tau_a_base
-                spend_l = 0.06
+                spend_l = alpha_spend
             else:
                 tau_l = tau_a_base * (tau_a_growth ** l)
-                spend_l = 0.06 / (tau_a_growth ** l)
+                spend_l = alpha_spend / (tau_a_growth ** l)
             cfg_l = MGDANConfig(
                 d_in=in_dim,
                 d_hidden=num_branches * d_branch + d_plastic,
@@ -515,13 +578,16 @@ class DeepMGDANNet(ContinualModelBase):
                 activation=activation,
                 use_pop_centering=(use_pop_centering and (l == 0 or not context_anchored_routing)),
                 pop_warmup_steps=pop_warmup_steps,
+                use_neuromod_keys=(use_neuromod_keys and (l == 0 or not context_anchored_routing)),
+                use_bounded_readout=(use_bounded_readout and is_last),
+                readout_scale=readout_scale,
             )
             self.layers.append(MGDANLayer(cfg_l))
             if not is_last:
                 self.norms.append(BioDivisiveNorm(d_model) if use_bio_divnorm else nn.LayerNorm(d_model))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.norms[0](self.layers[0](x))
+    def forward(self, x: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
+        h = self.norms[0](self.layers[0](x, targets=targets if self.training else None))
         ext_route = self.layers[0]._last_routing if self.context_anchored_routing else None
         for l in range(1, self.num_layers - 1):
             out_l = self.layers[l](h, external_routing=ext_route)

@@ -340,13 +340,14 @@ def run_suite_split_cifar100_resnet18(
             torch.cuda.manual_seed_all(seed)
 
         mgdan = DeepMGDANNet(
-            d_in=512, d_model=256, d_out=100, num_layers=3, num_branches=40, d_branch=16,
+            d_in=512, d_model=256, d_out=100, num_layers=3, num_branches=100, d_branch=8,
             basis_rank=0, top_k_branches=4, tau_a_base=8.0, tau_a_growth=1.0, alpha_res=0.5,
-            activation="silu", d_plastic=64, use_sparse_gemm=False,
+            activation="silu", d_plastic=0, use_sparse_gemm=False,
             stability_triggered=True, stability_beta0=0.35,
             context_anchored_routing=True, committed_only_maturation=True,
             use_bio_divnorm=True, column_local_maturation=True, top_down_certainty=False,
-            use_pop_centering=True,
+            use_pop_centering=True, use_neuromod_keys=True,
+            use_bounded_readout=True, readout_scale=8.0, alpha_spend=0.08,
         ).to(device)
         h_deep = match_deep_mlp_hidden(mgdan.memory_audit()["total_trainable"], 512, 100, num_layers=3)
         models = {
@@ -355,10 +356,10 @@ def run_suite_split_cifar100_resnet18(
             "Cosine_NCM": CosineNCMBaseline(512, 100).to(device),
             "RanPAC_2048": RanPACBaseline(512, 100, d_proj=2048, ridge_lambda=10.0).to(device),
             "DeepFrozenSlot_MoE": DeepFrozenSlotMoEBaseline(
-                512, 256, 100, num_layers=3, num_branches=40, d_branch=16, basis_rank=0,
-                top_k_branches=4, freeze_steps=40, alpha_res=0.5, d_plastic=64,
+                512, 256, 100, num_layers=3, num_branches=100, d_branch=8, basis_rank=0,
+                top_k_branches=4, freeze_steps=40, alpha_res=0.5, d_plastic=0,
                 use_sparse_gemm=False, context_anchored_routing=True, use_bio_divnorm=True,
-                use_pop_centering=True,
+                use_pop_centering=True, use_bounded_readout=True, readout_scale=8.0,
             ).to(device),
             "DeepMGDAN": mgdan,
         }

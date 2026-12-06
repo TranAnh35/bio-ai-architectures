@@ -48,6 +48,10 @@ class MGDANConfig:
     basis_lock_mode: bool = True     # Scales V_basis.grad by gamma.mean() in post_backward_gate()
     use_pop_centering: bool = False  # Frozen-Origin Homeostatic Population Centering (Lean 4 Theorems C1-C4)
     pop_warmup_steps: int = 20       # Online warmup steps before freezing population origin mu_hat
+    use_neuromod_keys: bool = False  # Three-Factor Neuromodulatory Class-Pure Key Binding (Lean 4 B1, B5; 0 labels at eval)
+    neuromod_boost: float = 2.0      # Phasic neuromodulatory routing boost during training
+    use_bounded_readout: bool = False  # Local Bounded Somatic Readout [0, readout_scale] (Lean 4 B3, B4)
+    readout_scale: float = 8.0       # Somatic saturation ceiling L_max
 
     @property
     def d_mgdan_hidden(self) -> int:
