@@ -136,3 +136,23 @@ def test_split_class_il_trains_all_tasks_nonzero_lr() -> None:
         num_tasks=3, classes_per_task=2, epochs_per_task=10, batch_size=32, lr=5e-3, device=torch.device("cpu"),
     )
     assert res["last_task_acc"] > 0.70, f"Task 2 did not train (lr=0 bug?): last_task_acc={res['last_task_acc']:.3f}"
+
+
+def test_smart_cache_skips_unchanged_and_invalidates_on_cfg_change() -> None:
+    """Smart SHA-256 fingerprint cache reuses unchanged baselines and invalidates when config/protocol changes."""
+    import tempfile
+    from src.candidate1_mgdan.models_native import DenseMLP
+    from src.candidate1_mgdan.runner import _load_cached_run, _save_cached_run, compute_run_fingerprint
+
+    m = DenseMLP(16, 32, 4, num_layers=2)
+    cfg1 = {"epochs": 10, "lr": 2e-3}
+    cfg2 = {"epochs": 15, "lr": 2e-3}
+    fp1 = compute_run_fingerprint("track1a", "full", 0, "DenseMLP", m, cfg1)
+    fp1_again = compute_run_fingerprint("track1a", "full", 0, "DenseMLP", m, cfg1)
+    fp2 = compute_run_fingerprint("track1a", "full", 0, "DenseMLP", m, cfg2)
+    assert fp1 == fp1_again and fp1 != fp2
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _save_cached_run(tmp, "track1a", "full", 0, "DenseMLP", fp1, {"iid_acc": 0.91})
+        assert _load_cached_run(tmp, "track1a", "full", 0, "DenseMLP", fp1) == {"iid_acc": 0.91}
+        assert _load_cached_run(tmp, "track1a", "full", 0, "DenseMLP", fp2) is None

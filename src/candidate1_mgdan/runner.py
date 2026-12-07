@@ -10,10 +10,13 @@ import argparse
 import dataclasses
 import datetime
 import gc
+import hashlib
+import inspect
 import json
 import os
 import subprocess
-from typing import Any, Dict, List, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -64,6 +67,118 @@ def _serialize_run(res: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _safe_name(name: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
+
+
+def _file_sha256(path: Optional[str]) -> str:
+    if not path or not os.path.isfile(path):
+        return "missing"
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+
+
+def compute_run_fingerprint(
+    suite: str,
+    mode: str,
+    seed: int,
+    model_name: str,
+    model_obj: torch.nn.Module,
+    train_cfg: Dict[str, Any],
+) -> str:
+    """Deterministic SHA-256 fingerprint covering protocols, datasets, training config, and model code.
+
+    - Editing ONLY `syncytium.py` invalidates Tripartite/Astrocyte models while reusing unchanged baselines.
+    - Editing `protocols.py`, `datasets.py`, or any training hyperparameter invalidates ALL models in the track.
+    """
+    pkg_dir = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    h.update(_file_sha256(str(pkg_dir / "protocols.py")).encode())
+    h.update(_file_sha256(str(pkg_dir / "datasets.py")).encode())
+
+    try:
+        m_file = inspect.getsourcefile(type(model_obj))
+    except TypeError:
+        m_file = None
+    h.update((_file_sha256(m_file) if m_file else type(model_obj).__qualname__).encode())
+
+    if hasattr(model_obj, "syncytium"):
+        h.update(_file_sha256(str(pkg_dir / "syncytium.py")).encode())
+    if hasattr(model_obj, "base"):
+        try:
+            b_file = inspect.getsourcefile(type(model_obj.base))
+        except TypeError:
+            b_file = None
+        h.update((_file_sha256(b_file) if b_file else type(model_obj.base).__qualname__).encode())
+
+    n_params = sum(p.numel() for p in model_obj.parameters() if p.requires_grad)
+    n_bufs = sum(b.numel() for b in model_obj.buffers())
+    payload = {
+        "suite": suite,
+        "mode": mode,
+        "seed": seed,
+        "model_name": model_name,
+        "model_class": type(model_obj).__name__,
+        "trainable_params": n_params,
+        "aux_buffers": n_bufs,
+        "train_cfg": train_cfg,
+    }
+    h.update(json.dumps(payload, sort_keys=True).encode())
+    return h.hexdigest()[:24]
+
+
+def _cache_path(cache_dir: str, suite: str, mode: str, seed: int, model_name: str) -> str:
+    return os.path.join(cache_dir, f"{mode}_{_safe_name(suite)}_s{seed}_{_safe_name(model_name)}.json")
+
+
+def _load_cached_run(
+    cache_dir: str, suite: str, mode: str, seed: int, model_name: str, fp: str
+) -> Optional[Dict[str, Any]]:
+    p = _cache_path(cache_dir, suite, mode, seed, model_name)
+    if not os.path.isfile(p):
+        return None
+    try:
+        blob = json.load(open(p, encoding="utf-8"))
+        if blob.get("fingerprint") == fp and isinstance(blob.get("result"), dict):
+            return blob["result"]
+    except Exception:
+        return None
+    return None
+
+
+def _save_cached_run(
+    cache_dir: str, suite: str, mode: str, seed: int, model_name: str, fp: str, result: Dict[str, Any]
+) -> None:
+    os.makedirs(cache_dir, exist_ok=True)
+    p = _cache_path(cache_dir, suite, mode, seed, model_name)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"fingerprint": fp, "result": result}, f, indent=2)
+    os.replace(tmp, p)
+
+
+def _run_or_load(
+    dirs: Dict[str, str],
+    suite: str,
+    mode: str,
+    seed: int,
+    model_name: str,
+    model_obj: torch.nn.Module,
+    train_cfg: Dict[str, Any],
+    train_fn: Callable[[], Dict[str, Any]],
+    force: bool = False,
+) -> Dict[str, Any]:
+    cache_dir = os.path.join(dirs["results"], "cache")
+    fp = compute_run_fingerprint(suite, mode, seed, model_name, model_obj, train_cfg)
+    if not force:
+        cached = _load_cached_run(cache_dir, suite, mode, seed, model_name, fp)
+        if cached is not None:
+            print(f"[CACHE HIT - SKIP] {suite} | S{seed+1} | {model_name} (fp={fp[:10]})", flush=True)
+            return cached
+    res = _serialize_run(train_fn())
+    _save_cached_run(cache_dir, suite, mode, seed, model_name, fp, res)
+    return res
+
+
 def _aggregate(all_runs: Dict[str, List[Dict[str, Any]]], metric: str, ref_key: str) -> Dict[str, Dict[str, Any]]:
     summary: Dict[str, Dict[str, Any]] = {}
     ref_vals = [float(r[metric]) for r in all_runs[ref_key]] if ref_key in all_runs else []
@@ -84,7 +199,7 @@ def _aggregate(all_runs: Dict[str, List[Dict[str, Any]]], metric: str, ref_key: 
     return summary
 
 
-def run_track1a_static_iid(mode: str, dirs: Dict[str, str], device: torch.device) -> Dict[str, Any]:
+def run_track1a_static_iid(mode: str, dirs: Dict[str, str], device: torch.device, force: bool = False) -> Dict[str, Any]:
     """Track 1A: Static IID Universality & Efficiency across Vision, NLP, and Bio-Signal."""
     seeds = 1 if mode == "smoke" else 3
     epochs = 2 if mode == "smoke" else 25
@@ -119,14 +234,20 @@ def run_track1a_static_iid(mode: str, dirs: Dict[str, str], device: torch.device
         for seed in range(seeds):
             torch.manual_seed(seed)
             for name, model in builder().items():
-                res = eval_static_iid(model, X_tr, y_tr, X_te, y_te, epochs=epochs, batch_size=128, lr=2e-3, device=device)
-                runs.setdefault(name, []).append(_serialize_run(res))
-                st = res["audit_stamp"]
+                cfg = {"domain": dom_name, "epochs": epochs, "batch_size": 128, "lr": 2e-3}
+                res = _run_or_load(
+                    dirs, f"track1a_{dom_name}", mode, seed, name, model, cfg,
+                    lambda _m=model: eval_static_iid(_m, X_tr, y_tr, X_te, y_te, epochs=epochs, batch_size=128, lr=2e-3, device=device),
+                    force=force,
+                )
+                runs.setdefault(name, []).append(res)
+                st = res.get("audit_stamp", {})
                 print(
                     f"[track1a | {dom_name} | S{seed+1}] {name:<28} acc={res['iid_acc']*100:5.1f}% "
-                    f"ms={res['ms_per_step']:.2f} ep={st.epochs_completed} "
-                    f"tr={st.train_samples_seen}/{st.train_dataset_size} te={st.test_samples_eval}/{st.test_dataset_size} "
-                    f"loss={st.final_train_loss:.3f} ok={st.data_coverage_ok}",
+                    f"ms={res['ms_per_step']:.2f} ep={st.get('epochs_completed', '-')} "
+                    f"tr={st.get('train_samples_seen', '-')}/{st.get('train_dataset_size', '-')} "
+                    f"te={st.get('test_samples_eval', '-')}/{st.get('test_dataset_size', '-')} "
+                    f"loss={st.get('final_train_loss', 0.0):.3f} ok={st.get('data_coverage_ok', '-')}",
                     flush=True,
                 )
             _cleanup_gpu()
@@ -138,7 +259,7 @@ def run_track1a_static_iid(mode: str, dirs: Dict[str, str], device: torch.device
     return out
 
 
-def run_track1b_vision_cifar100(mode: str, dirs: Dict[str, str], device: torch.device) -> Dict[str, Any]:
+def run_track1b_vision_cifar100(mode: str, dirs: Dict[str, str], device: torch.device, force: bool = False) -> Dict[str, Any]:
     """Track 1B: Replay-Free Split CIFAR-100 (10 Tasks x 10 Classes, 100% Data, Full Epochs)."""
     seeds = 1 if mode == "smoke" else 3
     num_tasks = 2 if mode == "smoke" else 10
@@ -161,8 +282,13 @@ def run_track1b_vision_cifar100(mode: str, dirs: Dict[str, str], device: torch.d
             PRIMARY_KEY: tri,
         }
         for name, model in models.items():
-            res = eval_split_class_il(model, Z_tr, y_tr, Z_te, y_te, num_tasks=num_tasks, classes_per_task=10, epochs_per_task=epochs, device=device)
-            runs.setdefault(name, []).append(_serialize_run(res))
+            cfg = {"num_tasks": num_tasks, "classes_per_task": 10, "epochs_per_task": epochs, "batch_size": 128, "lr": 2e-3}
+            res = _run_or_load(
+                dirs, "track1b_vision_cifar100", mode, seed, name, model, cfg,
+                lambda _m=model: eval_split_class_il(_m, Z_tr, y_tr, Z_te, y_te, num_tasks=num_tasks, classes_per_task=10, epochs_per_task=epochs, device=device),
+                force=force,
+            )
+            runs.setdefault(name, []).append(res)
             print(f"[track1b_c100 | S{seed+1}] {name:<24} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}%", flush=True)
         _cleanup_gpu()
     summary = _aggregate(runs, "class_il_avg", PRIMARY_KEY)
@@ -171,7 +297,7 @@ def run_track1b_vision_cifar100(mode: str, dirs: Dict[str, str], device: torch.d
     return summary
 
 
-def run_track2_dropin(suite: str, mode: str, dirs: Dict[str, str], device: torch.device) -> Dict[str, Any]:
+def run_track2_dropin(suite: str, mode: str, dirs: Dict[str, str], device: torch.device, force: bool = False) -> Dict[str, Any]:
     """Track 2: Controlled Drop-In Astrocyte A/B Evaluation for MLP, StandardTransformer, and ResNet1D."""
     seeds = 1 if mode == "smoke" else 3
     epochs = 2 if mode == "smoke" else 15
@@ -210,8 +336,13 @@ def run_track2_dropin(suite: str, mode: str, dirs: Dict[str, str], device: torch
     for seed in range(seeds):
         torch.manual_seed(seed)
         for name, model in make_models().items():
-            res = eval_split_class_il(model, X_tr, y_tr, X_te, y_te, num_tasks=num_tasks, classes_per_task=cpt, epochs_per_task=epochs, device=device)
-            runs.setdefault(name, []).append(_serialize_run(res))
+            cfg = {"num_tasks": num_tasks, "classes_per_task": cpt, "epochs_per_task": epochs, "batch_size": 128, "lr": 2e-3}
+            res = _run_or_load(
+                dirs, suite, mode, seed, name, model, cfg,
+                lambda _m=model: eval_split_class_il(_m, X_tr, y_tr, X_te, y_te, num_tasks=num_tasks, classes_per_task=cpt, epochs_per_task=epochs, device=device),
+                force=force,
+            )
+            runs.setdefault(name, []).append(res)
             print(f"[{suite} | S{seed+1}] {name:<42} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}%", flush=True)
         _cleanup_gpu()
     summary = _aggregate(runs, "class_il_avg", ref)
@@ -220,7 +351,7 @@ def run_track2_dropin(suite: str, mode: str, dirs: Dict[str, str], device: torch
     return summary
 
 
-def run_track1b_permuted_mnist(mode: str, dirs: Dict[str, str], device: torch.device) -> Dict[str, Any]:
+def run_track1b_permuted_mnist(mode: str, dirs: Dict[str, str], device: torch.device, force: bool = False) -> Dict[str, Any]:
     """Track 1B: Long-Horizon Plasticity (Dohare Nature 2024: 1 full epoch/task, 100% test set)."""
     seeds = 1 if mode == "smoke" else 3
     num_tasks = 5 if mode == "smoke" else 100
@@ -239,8 +370,13 @@ def run_track1b_permuted_mnist(mode: str, dirs: Dict[str, str], device: torch.de
             PRIMARY_KEY: tri,
         }
         for name, model in models.items():
-            res = eval_plasticity_stress(model, X_tr, y_tr, X_te, y_te, perms, epochs_per_task=epochs_per_task, lr=1e-2, device=device)
-            runs.setdefault(name, []).append(_serialize_run(res))
+            cfg = {"num_tasks": num_tasks, "epochs_per_task": epochs_per_task, "batch_size": 128, "lr": 1e-2}
+            res = _run_or_load(
+                dirs, "track1b_permuted_mnist", mode, seed, name, model, cfg,
+                lambda _m=model: eval_plasticity_stress(_m, X_tr, y_tr, X_te, y_te, perms, epochs_per_task=epochs_per_task, lr=1e-2, device=device),
+                force=force,
+            )
+            runs.setdefault(name, []).append(res)
             print(f"[track1b_pmnist | S{seed+1}] {name:<24} LateP={res['late_plasticity']*100:5.1f}% Anchor={res['anchor_retention']*100:5.1f}%", flush=True)
         _cleanup_gpu()
     summary = _aggregate(runs, "late_plasticity", PRIMARY_KEY)
@@ -332,6 +468,7 @@ def main() -> None:
     parser.add_argument("--mode", choices=("smoke", "full"), default="smoke")
     parser.add_argument("--suites", nargs="+", default=list(ALL_SUITES))
     parser.add_argument("--drive_root", default="results/colab_runs")
+    parser.add_argument("--force", action="store_true", help="Ignore smart fingerprint cache and re-train all models")
     args = parser.parse_args()
 
     dirs = {
@@ -344,13 +481,13 @@ def main() -> None:
 
     for suite in args.suites:
         if suite == "track1a_static_iid":
-            run_track1a_static_iid(args.mode, dirs, device)
+            run_track1a_static_iid(args.mode, dirs, device, force=args.force)
         elif suite == "track1b_vision_cifar100":
-            run_track1b_vision_cifar100(args.mode, dirs, device)
+            run_track1b_vision_cifar100(args.mode, dirs, device, force=args.force)
         elif suite == "track1b_permuted_mnist":
-            run_track1b_permuted_mnist(args.mode, dirs, device)
+            run_track1b_permuted_mnist(args.mode, dirs, device, force=args.force)
         elif suite.startswith("track2_"):
-            run_track2_dropin(suite, args.mode, dirs, device)
+            run_track2_dropin(suite, args.mode, dirs, device, force=args.force)
 
     md_p, _ = export_compact_agent_summary(dirs, mode=args.mode)
     print(open(md_p, encoding="utf-8").read())
