@@ -18,6 +18,24 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def michaelis_menten_readout(u: torch.Tensor) -> torch.Tensor:
+    """Biological excitatory receptor readout psi_+(u) = max(0, u) / (1 + max(0, u)) in [0, 1) (Lean 4 D2)."""
+    pos = F.relu(u)
+    return pos / (1.0 + pos)
+
+
+class HomeostaticBioAct(nn.Module):
+    """Smooth non-dead homeostatic dendritic activation (Lean 4 D4): derivative >= eps_homeo everywhere, h(0)=0."""
+
+    def __init__(self, eps_homeo: float = 0.1) -> None:
+        super().__init__()
+        self.eps_homeo = eps_homeo
+        self._zero_shift = (1.0 - eps_homeo) * (math.log(2.0) / 2.0)
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        return (1.0 - self.eps_homeo) * F.softplus(z, beta=2.0) + self.eps_homeo * z - self._zero_shift
+
+
 class BioDivisiveNorm(nn.Module):
     """Parameter-free biologically motivated divisive normalization (Carandini & Heeger, 2012)."""
 
@@ -58,6 +76,9 @@ class TripartiteAstrocyteSyncytium(nn.Module):
         whitening_lambda: float = 1.0,
         use_neuromod_keys: bool = True,
         num_classes: int = 100,
+        loss_thresh: float = 0.8,
+        novelty_beta: float = 12.0,
+        novelty_thresh: float = 0.65,
     ) -> None:
         super().__init__()
         self.d_in = d_in
@@ -81,6 +102,9 @@ class TripartiteAstrocyteSyncytium(nn.Module):
         self.use_lateral_whitening = use_lateral_whitening
         self.whitening_lambda = whitening_lambda
         self.use_neuromod_keys = use_neuromod_keys
+        self.loss_thresh = loss_thresh
+        self.novelty_beta = novelty_beta
+        self.novelty_thresh = novelty_thresh
 
         # Cross-layer tripartite modulators: zero-init recovers exact static trunk (Lean 4 T1)
         self.u_gain = nn.Parameter(torch.zeros(num_layers, num_territories, d_model))
@@ -114,6 +138,9 @@ class TripartiteAstrocyteSyncytium(nn.Module):
         self.register_buffer("_cached_gamma", torch.ones(num_territories))
         self.register_buffer("_cached_eval_bias", torch.zeros(num_territories))
         self.register_buffer("_cached_train_bias", torch.zeros(num_territories))
+        # Surprise-gated consolidation (D3) & novelty overflow reference (D6)
+        self.register_buffer("loss_ema", torch.tensor(2.0))
+        self.register_buffer("locked_res_ema", torch.tensor(0.5))
 
         self._step_int: int = 0
         self._w_lat_dirty: bool = False
@@ -143,10 +170,18 @@ class TripartiteAstrocyteSyncytium(nn.Module):
         if float(self.cov_count.item()) < 2.0:
             return
         cov = self.cov_sum / self.cov_count.clamp(min=1.0)
-        cov = 0.5 * (cov + cov.t())
-        eigvals, eigvecs = torch.linalg.eigh(cov)
-        inv_sqrt = (eigvals.clamp(min=0.0) + self.whitening_lambda).rsqrt()
-        self.W_lat.copy_((eigvecs * inv_sqrt.unsqueeze(0)) @ eigvecs.t())
+        cov_reg = (0.5 * (cov + cov.t())).to(torch.float64) + self.whitening_lambda * torch.eye(
+            self.d_in, device=cov.device, dtype=torch.float64
+        )
+        try:
+            eigvals, eigvecs = torch.linalg.eigh(cov_reg)
+        except torch._C._LinAlgError:
+            eigvals, eigvecs = torch.linalg.eigh(cov_reg.cpu())
+            eigvals = eigvals.to(cov.device)
+            eigvecs = eigvecs.to(cov.device)
+        inv_sqrt = eigvals.clamp(min=1e-6).rsqrt()
+        w_new = (eigvecs * inv_sqrt.unsqueeze(0)) @ eigvecs.t()
+        self.W_lat.copy_(w_new.to(self.W_lat.dtype))
         self._w_lat_dirty = False
 
     @torch.no_grad()
@@ -249,12 +284,25 @@ class TripartiteAstrocyteSyncytium(nn.Module):
     def associative_readout(
         self, h_last: torch.Tensor, topk_pi: torch.Tensor, topk_idx: torch.Tensor
     ) -> torch.Tensor:
-        """Centered associative engram readout: sum_m pi_m * L_max * tanh(V_m h_last) (tanh(0)=0 -> T1)."""
+        """Excitatory Michaelis-Menten engram readout (Lean 4 D2: psi_+(0)=0, zero negative veto)."""
         if not self.use_astrocyte:
             return h_last.new_zeros((h_last.shape[0], self.d_out))
         V_sel = self.V_mem[topk_idx]
         logits_k = torch.einsum("nkod,nd->nko", V_sel, h_last)
-        return (self.readout_scale * torch.tanh(logits_k) * topk_pi.unsqueeze(-1)).sum(dim=1)
+        return (self.readout_scale * michaelis_menten_readout(logits_k) * topk_pi.unsqueeze(-1)).sum(dim=1)
+
+    @torch.no_grad()
+    def set_last_loss(self, loss_val: float) -> None:
+        """Update local prediction-error EMA for surprise-gated consolidation (Lean 4 D3)."""
+        self.loss_ema.mul_(0.9).add_(0.1 * float(loss_val))
+
+    @torch.no_grad()
+    def novelty_gate(self, x: torch.Tensor) -> torch.Tensor:
+        """Smooth novelty gate nu in [0, 1] (Lean 4 D6): ~0 on consolidated anchors, ~1 on novel inputs."""
+        x_c = x - self.pop_mean.unsqueeze(0)
+        sim = F.linear(F.normalize(x_c, dim=-1, eps=1e-6), self.keys)
+        s_max = sim.max(dim=-1, keepdim=True).values
+        return torch.sigmoid(self.novelty_beta * (self.novelty_thresh * self.locked_res_ema - s_max))
 
     @torch.no_grad()
     def post_backward_gate(self) -> None:
@@ -287,18 +335,23 @@ class TripartiteAstrocyteSyncytium(nn.Module):
         inv_tau = 1.0 / self.tau_a
         self.astro_ca.mul_(1.0 - inv_tau).add_(inv_tau * win_rate)
         if self.use_metabolic_gate:
-            spend = self.alpha_spend * (self.astro_ca * 2.5).clamp(max=1.0)
+            # Surprise-gated consolidation (Lean 4 D3): zero spend while loss_ema >= loss_thresh
+            surprise_gate = max(0.0, 1.0 - float(self.loss_ema.item()) / max(1e-6, self.loss_thresh))
+            spend = self.alpha_spend * (self.astro_ca * 2.5).clamp(max=1.0) * surprise_gate
             recover = self.alpha_rec * (1.0 - self.astro_ca)
             self.metabolic_budget.sub_(spend).add_(recover).clamp_(0.0, 1.0)
         self._refresh_caches()
 
-    def trunk_gamma(self, min_trunk_gamma: float = 0.05) -> float:
+    def trunk_gamma(self, min_trunk_gamma: float = 0.0) -> float:
+        """Zero-floor trunk brake after mastery (Lean 4 D1 & D5)."""
         if (not self.use_astrocyte) or (not self.use_metabolic_gate):
             return 1.0
         comm = self.key_committed > 0.5
         if not comm.any():
             return 1.0
         e_mean = float(self.metabolic_budget[comm].mean().item())
+        if e_mean < 0.25:
+            return min_trunk_gamma
         return max(min_trunk_gamma, e_mean)
 
     def is_saturated(self, threshold: float = 0.25) -> bool:

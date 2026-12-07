@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .syncytium import BioDivisiveNorm, TripartiteAstrocyteSyncytium
+from .syncytium import BioDivisiveNorm, HomeostaticBioAct, TripartiteAstrocyteSyncytium
 
 
 class ContinualModelBase(nn.Module):
@@ -31,6 +31,9 @@ class ContinualModelBase(nn.Module):
         pass
 
     def set_task_id(self, task_id: int) -> None:
+        pass
+
+    def set_last_loss(self, loss_val: float) -> None:
         pass
 
     def get_last_hidden(self) -> Optional[torch.Tensor]:
@@ -87,7 +90,7 @@ class TripartiteMGDANNet(ContinualModelBase):
         use_lateral_whitening: bool = True,
         use_neuromod_keys: bool = True,
         lock_trunk: bool = True,
-        min_trunk_gamma: float = 0.05,
+        min_trunk_gamma: float = 0.0,
         use_shared_readout: bool = False,
         d_plastic: int = 0,
     ) -> None:
@@ -103,20 +106,29 @@ class TripartiteMGDANNet(ContinualModelBase):
         self.use_shared_readout = use_shared_readout or (not use_astrocyte)
         self.use_neuromod_keys = use_neuromod_keys
         self.d_plastic = d_plastic
-        self._act_fn = F.relu if activation == "relu" else F.silu
+        if activation == "bio":
+            self._act_fn = HomeostaticBioAct(eps_homeo=0.1)
+        elif activation == "relu":
+            self._act_fn = F.relu
+        else:
+            self._act_fn = F.silu
 
         self.in_proj = nn.Linear(d_in, d_model)
         self.trunk = nn.ModuleList([nn.Linear(d_model, d_model) for _ in range(num_layers)])
         self.norms = nn.ModuleList([BioDivisiveNorm(d_model) for _ in range(num_layers)])
         self.shared_head = nn.Linear(d_model, d_out) if self.use_shared_readout else None
 
-        # Optional plastic overflow pathway for long-horizon plasticity (e.g. 200-task Permuted MNIST)
+        # Optional 2-layer HomeostaticBioAct plastic overflow pathway (Lean 4 D4 & D6)
         if d_plastic > 0:
-            self.plastic_fc1 = nn.Linear(d_in, d_plastic)
-            self.plastic_fc2 = nn.Linear(d_plastic, d_out)
+            self.plastic_net = nn.Sequential(
+                nn.Linear(d_in, d_plastic),
+                HomeostaticBioAct(eps_homeo=0.1),
+                nn.Linear(d_plastic, d_plastic),
+                HomeostaticBioAct(eps_homeo=0.1),
+                nn.Linear(d_plastic, d_out),
+            )
         else:
-            self.plastic_fc1 = None
-            self.plastic_fc2 = None
+            self.plastic_net = None
 
         self.syncytium = TripartiteAstrocyteSyncytium(
             d_in=d_in,
@@ -155,9 +167,13 @@ class TripartiteMGDANNet(ContinualModelBase):
             self._last_h = h.detach()
         y_astro = self.syncytium.associative_readout(h, pi, idx)
         logits = (self.shared_head(h) + y_astro) if self.shared_head is not None else y_astro
-        if self.plastic_fc1 is not None and self.plastic_fc2 is not None and self.syncytium.is_saturated():
-            logits = logits + self.plastic_fc2(self._act_fn(self.plastic_fc1(x)))
+        if self.plastic_net is not None and self.syncytium.is_saturated():
+            nu = self.syncytium.novelty_gate(x)
+            logits = (1.0 - nu) * logits + nu * self.plastic_net(x)
         return logits
+
+    def set_last_loss(self, loss_val: float) -> None:
+        self.syncytium.set_last_loss(loss_val)
 
     @torch.no_grad()
     def post_backward_gate(self) -> None:

@@ -42,8 +42,10 @@ def _train_step(
     loss.backward()
     model.post_backward_gate()
     optimizer.step()
+    loss_val = float(loss.detach().item())
+    model.set_last_loss(loss_val)
     model.post_step_update()
-    return float(loss.detach().item())
+    return loss_val
 
 
 @torch.no_grad()
@@ -162,7 +164,9 @@ def eval_split_class_il(
         n_t = int(Xt.shape[0])
         total_train_in_tasks += n_t
         steps_t = max(1, epochs_per_task * ((n_t + batch_size - 1) // batch_size))
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=steps_t)
+        for pg in optimizer.param_groups:
+            pg["lr"] = lr
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=steps_t, eta_min=lr * 0.05)
 
         model.train()
         for _ in range(epochs_per_task):

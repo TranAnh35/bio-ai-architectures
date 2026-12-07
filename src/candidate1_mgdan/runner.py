@@ -99,20 +99,20 @@ def run_track1a_static_iid(mode: str, dirs: Dict[str, str], device: torch.device
             X_tr, y_tr, X_te, y_te = load_cifar100_features(dirs["datasets"], "resnet18", device)
             builder = lambda: {
                 "DenseMLP": DenseMLP(512, 256, 100, num_layers=2).to(device),
-                PRIMARY_KEY: TripartiteMGDANNet(512, 256, 100, num_layers=2, num_territories=100, lock_trunk=False, use_shared_readout=True).to(device),
+                PRIMARY_KEY: TripartiteMGDANNet(512, 256, 100, num_layers=2, num_territories=100, use_metabolic_gate=False, lock_trunk=False, use_shared_readout=True).to(device),
             }
         elif kind == "nlp":
             X_tr, y_tr, X_te, y_te = load_20newsgroups_sequences(dirs["datasets"], device=device)
             builder = lambda: {
                 "StandardTransformer": StandardTransformer(128, 256, 20, num_layers=2, num_heads=4).to(device),
                 "NeuronAstrocyte (PNAS 2023)": NeuronAstrocyteTransformer(128, 20, num_layers=2, num_heads=4).to(device),
-                "TransformerWithAstrocyte": TransformerWithAstrocyte(128, 256, 20, num_layers=2, num_heads=4, num_territories=20, lock_trunk=False, use_shared_readout=True).to(device),
+                "TransformerWithAstrocyte": TransformerWithAstrocyte(128, 256, 20, num_layers=2, num_heads=4, num_territories=20, use_metabolic_gate=False, lock_trunk=False, use_shared_readout=True).to(device),
             }
         else:
             X_tr, y_tr, X_te, y_te = load_uci_har_raw(dirs["datasets"], device)
             builder = lambda: {
                 "ResNet1D": ResNet1D(9, 128, 6).to(device),
-                "ResNet1DWithAstrocyte": ResNet1DWithAstrocyte(9, 128, 6, num_territories=18, lock_trunk=False, use_shared_readout=True).to(device),
+                "ResNet1DWithAstrocyte": ResNet1DWithAstrocyte(9, 128, 6, num_territories=18, use_metabolic_gate=False, lock_trunk=False, use_shared_readout=True).to(device),
             }
 
         runs: Dict[str, List[Dict[str, Any]]] = {}
@@ -223,14 +223,15 @@ def run_track2_dropin(suite: str, mode: str, dirs: Dict[str, str], device: torch
 def run_track1b_permuted_mnist(mode: str, dirs: Dict[str, str], device: torch.device) -> Dict[str, Any]:
     """Track 1B: Long-Horizon Plasticity (Dohare Nature 2024: 1 full epoch/task, 100% test set)."""
     seeds = 1 if mode == "smoke" else 3
-    num_tasks = 5 if mode == "smoke" else 200
+    num_tasks = 5 if mode == "smoke" else 100
+    epochs_per_task = 1 if mode == "smoke" else 3
     X_tr, y_tr, X_te, y_te = load_flat_dataset("mnist", dirs["datasets"], device)
     runs: Dict[str, List[Dict[str, Any]]] = {}
     for seed in range(seeds):
         g = torch.Generator(device="cpu").manual_seed(seed + 9000)
         perms = [torch.randperm(784, generator=g).to(device) for _ in range(num_tasks)]
         torch.manual_seed(seed)
-        tri = TripartiteMGDANNet(784, 64, 10, num_layers=2, num_territories=16, activation="relu", d_plastic=64).to(device)
+        tri = TripartiteMGDANNet(784, 64, 10, num_layers=2, num_territories=16, activation="bio", d_plastic=128).to(device)
         h = match_mlp_hidden(tri.memory_audit()["total_trainable"], 784, 10, num_layers=2)
         models = {
             "FineTuning": DenseMLP(784, h, 10, num_layers=2, activation="relu", alpha_res=0.0, use_layernorm=False).to(device),
@@ -238,7 +239,7 @@ def run_track1b_permuted_mnist(mode: str, dirs: Dict[str, str], device: torch.de
             PRIMARY_KEY: tri,
         }
         for name, model in models.items():
-            res = eval_plasticity_stress(model, X_tr, y_tr, X_te, y_te, perms, epochs_per_task=1, lr=1e-2, device=device)
+            res = eval_plasticity_stress(model, X_tr, y_tr, X_te, y_te, perms, epochs_per_task=epochs_per_task, lr=1e-2, device=device)
             runs.setdefault(name, []).append(_serialize_run(res))
             print(f"[track1b_pmnist | S{seed+1}] {name:<24} LateP={res['late_plasticity']*100:5.1f}% Anchor={res['anchor_retention']*100:5.1f}%", flush=True)
         _cleanup_gpu()

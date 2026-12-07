@@ -117,3 +117,22 @@ def test_single_unified_architecture_and_track2_registry() -> None:
         assert legacy not in src, f"Legacy architecture '{legacy}' leaked into runner.py"
     for track2 in ("MLPWithAstrocyte", "TransformerWithAstrocyte", "ResNet1DWithAstrocyte"):
         assert track2 in src, f"Missing Track 2 Drop-In '{track2}' in runner.py"
+
+
+def test_split_class_il_trains_all_tasks_nonzero_lr() -> None:
+    """Contract: eval_split_class_il must reset LR per task so Task 1..T-1 actually train (catches lr=0 bug)."""
+    import torch.nn.functional as F
+    from src.candidate1_mgdan.models_native import DenseMLP
+    from src.candidate1_mgdan.protocols import eval_split_class_il
+
+    g = torch.Generator().manual_seed(609)
+    C = F.normalize(torch.randn(6, 16, generator=g), dim=-1) * 3.5
+    X_tr = torch.cat([C[c] + 0.35 * torch.randn(40, 16, generator=g) for c in range(6)])
+    y_tr = torch.cat([torch.full((40,), c, dtype=torch.long) for c in range(6)])
+    X_te = torch.cat([C[c] + 0.35 * torch.randn(20, 16, generator=g) for c in range(6)])
+    y_te = torch.cat([torch.full((20,), c, dtype=torch.long) for c in range(6)])
+    res = eval_split_class_il(
+        DenseMLP(16, 32, 6, num_layers=2), X_tr, y_tr, X_te, y_te,
+        num_tasks=3, classes_per_task=2, epochs_per_task=10, batch_size=32, lr=5e-3, device=torch.device("cpu"),
+    )
+    assert res["last_task_acc"] > 0.70, f"Task 2 did not train (lr=0 bug?): last_task_acc={res['last_task_acc']:.3f}"

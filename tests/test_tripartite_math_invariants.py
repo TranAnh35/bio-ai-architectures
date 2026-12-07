@@ -157,3 +157,84 @@ def test_strict_zero_label_zero_taskid_at_eval() -> None:
     assert torch.equal(net.syncytium.keys, keys_0)
     assert torch.equal(net.syncytium.raw_key_sum, sum_0)
     assert torch.equal(net.syncytium.metabolic_budget, bud_0)
+
+
+def test_d2_michaelis_menten_zero_init_and_nonneg() -> None:
+    """Lean 4 D2: Michaelis-Menten readout has psi_+(0)==0 (zero init bias) and 0 <= psi_+(u) < 1 (zero negative veto)."""
+    from src.candidate1_mgdan.syncytium import michaelis_menten_readout
+
+    assert float(michaelis_menten_readout(torch.tensor([0.0])).item()) == 0.0
+    u = torch.linspace(-10.0, 10.0, 201)
+    y = michaelis_menten_readout(u)
+    assert float(y.min().item()) >= 0.0 and float(y.max().item()) < 1.0
+
+
+def test_d3_surprise_gate_blocks_premature_lock() -> None:
+    """Lean 4 D3: When loss_ema >= loss_thresh (unconverged), metabolic_budget must NOT decay."""
+    from src.candidate1_mgdan.syncytium import TripartiteAstrocyteSyncytium
+
+    sync = TripartiteAstrocyteSyncytium(
+        d_in=16, d_model=16, d_out=4, num_layers=2, num_territories=4,
+        slow_update_every=1, loss_thresh=0.8, alpha_spend=0.2,
+    )
+    sync.train()
+    x = torch.randn(8, 16)
+    y = torch.randint(0, 4, (8,))
+    # High loss (>= 0.8) -> zero spend -> budget stays 1.0
+    sync.loss_ema.fill_(1.5)
+    for _ in range(5):
+        sync.route(x, targets=y)
+        sync.post_step_update()
+    assert float(sync.metabolic_budget.min().item()) == 1.0, "D3 violated: premature lock before mastery!"
+
+    # Low loss (< 0.8) -> surprise_gate > 0 -> consolidation engages
+    sync.loss_ema.fill_(0.1)
+    for _ in range(10):
+        sync.route(x, targets=y)
+        sync.post_step_update()
+    assert float(sync.metabolic_budget.min().item()) < 0.95, "D3 violated: failed to consolidate after mastery!"
+
+
+def test_d4_homeostatic_bio_act_non_dead_gradient() -> None:
+    """Lean 4 D4: HomeostaticBioAct maintains derivative >= eps_homeo even at z = -10 (unlike ReLU)."""
+    from src.candidate1_mgdan.syncytium import HomeostaticBioAct
+
+    act = HomeostaticBioAct(eps_homeo=0.1)
+    assert abs(float(act(torch.tensor(0.0)).item())) < 1e-6
+    z = torch.tensor([-10.0, -2.0, 0.0, 5.0], requires_grad=True)
+    act(z).sum().backward()
+    assert z.grad is not None and float(z.grad.min().item()) >= 0.1 - 1e-5
+
+
+def test_d5_d6_zero_trunk_floor_and_novelty_overflow() -> None:
+    """Lean 4 D5 & D6: trunk_gamma reaches 0.0 (zero constant drift floor) and novelty_gate isolates old vs novel."""
+    from src.candidate1_mgdan.models_native import TripartiteMGDANNet
+
+    torch.manual_seed(408)
+    net = TripartiteMGDANNet(
+        d_in=16, d_model=16, d_out=4, num_layers=2, num_territories=4,
+        min_trunk_gamma=0.0, d_plastic=32, activation="bio",
+    )
+    with torch.no_grad():
+        net.syncytium.key_committed.fill_(1.0)
+        net.syncytium.metabolic_budget.fill_(0.1)
+    assert net.syncytium.trunk_gamma(net.min_trunk_gamma) == 0.0, "D5 violated: trunk_gamma did not reach 0.0"
+
+    x_nov = torch.randn(4, 16)
+    nu = net.syncytium.novelty_gate(x_nov)
+    assert nu.shape == (4, 1) and float(nu.min().item()) >= 0.0 and float(nu.max().item()) <= 1.0
+
+
+def test_whitening_handles_degenerate_zero_border_covariance() -> None:
+    """Regression: _refresh_whitening must not crash with LinAlgError on degenerate zero-border inputs (MNIST)."""
+    from src.candidate1_mgdan.syncytium import TripartiteAstrocyteSyncytium
+
+    sync = TripartiteAstrocyteSyncytium(
+        d_in=64, d_model=32, d_out=4, num_layers=2, num_territories=4, use_lateral_whitening=True
+    )
+    x = torch.zeros(32, 64)
+    x[:, :16] = torch.randn(32, 16)  # 48 constant-zero border columns -> 48 repeated zero eigenvalues
+    sync.cov_sum.add_(x.t() @ x)
+    sync.cov_count.add_(32.0)
+    sync._refresh_whitening()
+    assert torch.isfinite(sync.W_lat).all(), "W_lat contains non-finite values after degenerate whitening"

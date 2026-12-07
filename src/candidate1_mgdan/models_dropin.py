@@ -98,6 +98,9 @@ class MLPWithAstrocyte(ContinualModelBase):
                     if p.grad is not None:
                         p.grad.mul_(gt)
 
+    def set_last_loss(self, loss_val: float) -> None:
+        self.syncytium.set_last_loss(loss_val)
+
     @torch.no_grad()
     def post_step_update(self) -> None:
         self.syncytium.post_step_update()
@@ -155,7 +158,7 @@ class TransformerWithAstrocyte(ContinualModelBase):
 
         # 2*num_layers modulation slots: [0..L-1] for attention output (d_model), [L..2L-1] for FFN output (d_model)
         self.syncytium = TripartiteAstrocyteSyncytium(
-            d_in=d_model,
+            d_in=2 * d_model,
             d_model=d_model,
             d_out=d_out,
             num_layers=2 * num_layers,
@@ -174,7 +177,7 @@ class TransformerWithAstrocyte(ContinualModelBase):
     def forward(self, x: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
         if (not self.training) and self.syncytium._w_lat_dirty:
             self.syncytium._refresh_whitening()
-        pooled_in = x.mean(dim=1)
+        pooled_in = torch.cat([x.mean(dim=1), x.max(dim=1).values], dim=-1)
         pi, idx = self.syncytium.route(pooled_in, targets=targets if self.training else None)
 
         h = x
@@ -208,6 +211,9 @@ class TransformerWithAstrocyte(ContinualModelBase):
                 for p in params:
                     if p.grad is not None:
                         p.grad.mul_(gt)
+
+    def set_last_loss(self, loss_val: float) -> None:
+        self.syncytium.set_last_loss(loss_val)
 
     @torch.no_grad()
     def post_step_update(self) -> None:
@@ -260,9 +266,9 @@ class ResNet1DWithAstrocyte(ContinualModelBase):
         self.pool = nn.AdaptiveAvgPool1d(1)
         self.shared_head = nn.Linear(d_model, d_out) if self.use_shared_readout else None
 
-        # Route using pooled raw channel statistics (mean + std across time -> 2*in_ch)
+        # Route using learned stem convolutional features pooled across time -> 32-D
         self.syncytium = TripartiteAstrocyteSyncytium(
-            d_in=2 * in_ch,
+            d_in=32,
             d_model=d_model,
             d_out=d_out,
             num_layers=2,
@@ -281,10 +287,11 @@ class ResNet1DWithAstrocyte(ContinualModelBase):
     def forward(self, x: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
         if (not self.training) and self.syncytium._w_lat_dirty:
             self.syncytium._refresh_whitening()
-        ctx = torch.cat([x.mean(dim=-1), x.std(dim=-1).clamp(min=1e-6)], dim=-1)  # [N, 2*in_ch]
+        h_stem = self.stem(x)
+        ctx = h_stem.mean(dim=-1).detach()  # [N, 32] learned conv stem features
         pi, idx = self.syncytium.route(ctx, targets=targets if self.training else None)
 
-        h = self.stage1(self.stem(x))
+        h = self.stage1(h_stem)
         h = self.stage2(h)
         g0, d0 = self.syncytium.layer_modulation(0, pi, idx)
         h = h * self.syncytium.compute_multiplicative_gate(g0).unsqueeze(-1) + d0.unsqueeze(-1)
@@ -309,6 +316,9 @@ class ResNet1DWithAstrocyte(ContinualModelBase):
                     for p in m.parameters():
                         if p.grad is not None:
                             p.grad.mul_(gt)
+
+    def set_last_loss(self, loss_val: float) -> None:
+        self.syncytium.set_last_loss(loss_val)
 
     @torch.no_grad()
     def post_step_update(self) -> None:
