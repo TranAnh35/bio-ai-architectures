@@ -8,6 +8,7 @@ import MGDAN.BioFirstClassILTheory
 import MGDAN.LateralWhiteningAndWelford
 import MGDAN.HomeostaticReplenishment
 import MGDAN.TripartiteSyncytium
+import MGDAN.DeepContinualBioTheory
 
 #print axioms MGDAN.astro_ca_in_unit_interval
 #print axioms MGDAN.confidence_mod_monotone
@@ -68,3 +69,13 @@ import MGDAN.TripartiteSyncytium
 #print axioms MGDAN.tripartite_forward_separation_lower_bound
 #print axioms MGDAN.tripartite_full_parameter_complexity_vs_dense_moe
 #print axioms MGDAN.vectorized_welford_finSum_equiv
+#print axioms MGDAN.constant_brake_cumulative_drift_lower_bound
+#print axioms MGDAN.mmReadout_zero_init
+#print axioms MGDAN.mmReadout_nonneg
+#print axioms MGDAN.mmReadout_bounded_unit
+#print axioms MGDAN.surprise_gate_zero_spend_before_mastery
+#print axioms MGDAN.surprise_gate_nonneg_at_mastery
+#print axioms MGDAN.homeostatic_bio_activation_non_dead_sensitivity
+#print axioms MGDAN.deep_multilayer_horizon_zero_drift_double_induction
+#print axioms MGDAN.novelty_overflow_zero_interference_on_anchor
+#print axioms MGDAN.novelty_overflow_full_plasticity_on_novel
