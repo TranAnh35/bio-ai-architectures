@@ -1,19 +1,31 @@
-"""Track 1 Native Architectures: TripartiteMGDANNet, DenseMLP, StandardTransformer, ResNet1D (Spec 01 & 02)."""
+"""Track 1 Native Architectures: Unified Domain-Tiled TripartiteMGDANNet, DenseMLP, StandardTransformer, ResNet1D."""
 
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .syncytium import BioDivisiveNorm, HomeostaticBioAct, TripartiteAstrocyteSyncytium
+from .syncytium import BoundedEnergyReadout, MetaplasticAdamW, TripartiteDendriticBlock
 
 
 class ContinualModelBase(nn.Module):
     """Unified interface for native architectures, drop-in wrappers, and CL baselines."""
+
+    def build_optimizer(
+        self, lr: float, weight_decay: float = 0.0, optimizer_type: str = "adamw"
+    ) -> torch.optim.Optimizer:
+        if optimizer_type == "sgd":
+            return torch.optim.SGD(self.parameters(), lr=lr, momentum=0.0, weight_decay=0.0)
+        if optimizer_type == "adam":
+            return torch.optim.Adam(self.parameters(), lr=lr, betas=(0.9, 0.999))
+        return torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=weight_decay)
+
+    def compute_task_loss(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return F.cross_entropy(logits, targets)
 
     def compute_extra_loss(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
         return logits.new_zeros(())
@@ -71,7 +83,11 @@ def match_mlp_hidden(
 
 
 class TripartiteMGDANNet(ContinualModelBase):
-    """Unified Native Tripartite-MGDAN across all vector/flat-image/feature domains."""
+    """Unified First-Principles Domain-Tiled Deep Dendritic-Astrocytic Network (1-to-1 with Lean 4).
+
+    Zero mutable shared trunk (`Layer 0` itself is domain-tiled), zero label shortcut (`forward`
+    ignores `targets` identically in train & eval), zero `V_mem` 52MB copy, zero `plastic_net` hack.
+    """
 
     def __init__(
         self,
@@ -79,129 +95,110 @@ class TripartiteMGDANNet(ContinualModelBase):
         d_model: int,
         d_out: int,
         num_layers: int = 2,
-        num_territories: int = 32,
+        num_territories: int = 16,
+        rank: Optional[int] = None,
         top_k: int = 4,
-        alpha_res: float = 0.5,
-        alpha_tri: float = 1.0,
-        activation: str = "silu",
+        alpha_res: float = 1.0,
         use_astrocyte: bool = True,
         use_forward_gain: bool = True,
         use_metabolic_gate: bool = True,
-        use_lateral_whitening: bool = True,
-        use_neuromod_keys: bool = True,
-        lock_trunk: bool = True,
-        min_trunk_gamma: float = 0.0,
-        use_shared_readout: bool = False,
-        d_plastic: int = 0,
+        use_energy_loss: bool = True,
+        s_max: float = 16.0,
+        energy_thresh: float = 0.25,
     ) -> None:
         super().__init__()
         self.d_in = d_in
         self.d_model = d_model
         self.d_out = d_out
         self.num_layers = num_layers
-        self.alpha_res = alpha_res
-        self.alpha_tri = alpha_tri
-        self.lock_trunk = lock_trunk
-        self.min_trunk_gamma = min_trunk_gamma
-        self.use_shared_readout = use_shared_readout or (not use_astrocyte)
-        self.use_neuromod_keys = use_neuromod_keys
-        self.d_plastic = d_plastic
-        if activation == "bio":
-            self._act_fn = HomeostaticBioAct(eps_homeo=0.1)
-        elif activation == "relu":
-            self._act_fn = F.relu
-        else:
-            self._act_fn = F.silu
+        self.num_territories = num_territories
+        self.top_k = min(top_k, num_territories)
+        self.rank = rank if rank is not None else max(8, d_model // max(1, num_territories))
+        self.use_astrocyte = use_astrocyte
+        self.use_forward_gain = use_forward_gain
+        self.use_metabolic_gate = use_metabolic_gate
+        self.use_energy_loss = use_energy_loss
 
-        self.in_proj = nn.Linear(d_in, d_model)
-        self.trunk = nn.ModuleList([nn.Linear(d_model, d_model) for _ in range(num_layers)])
-        self.norms = nn.ModuleList([BioDivisiveNorm(d_model) for _ in range(num_layers)])
-        self.shared_head = nn.Linear(d_model, d_out) if self.use_shared_readout else None
-
-        # Optional 2-layer HomeostaticBioAct plastic overflow pathway (Lean 4 D4 & D6)
-        if d_plastic > 0:
-            self.plastic_net = nn.Sequential(
-                nn.Linear(d_in, d_plastic),
-                HomeostaticBioAct(eps_homeo=0.1),
-                nn.Linear(d_plastic, d_plastic),
-                HomeostaticBioAct(eps_homeo=0.1),
-                nn.Linear(d_plastic, d_out),
+        blocks: List[TripartiteDendriticBlock] = []
+        for l in range(num_layers):
+            in_dim = d_in if l == 0 else d_model
+            blocks.append(
+                TripartiteDendriticBlock(
+                    d_in=in_dim,
+                    d_out=d_model,
+                    num_territories=num_territories,
+                    rank=self.rank,
+                    top_k=self.top_k,
+                    alpha_res=alpha_res,
+                    use_astrocyte=use_astrocyte,
+                    use_forward_gain=use_forward_gain,
+                    use_metabolic_gate=use_metabolic_gate,
+                    zero_init_up=False,
+                    residual=(l > 0),
+                )
             )
-        else:
-            self.plastic_net = None
-
-        self.syncytium = TripartiteAstrocyteSyncytium(
-            d_in=d_in,
+        self.blocks = nn.ModuleList(blocks)
+        self.readout = BoundedEnergyReadout(
             d_model=d_model,
             d_out=d_out,
-            num_layers=num_layers,
-            num_territories=num_territories,
-            top_k=top_k,
-            alpha_tri=alpha_tri,
-            use_astrocyte=use_astrocyte,
-            use_forward_gain=use_forward_gain,
-            use_metabolic_gate=use_metabolic_gate,
-            use_lateral_whitening=use_lateral_whitening,
-            use_neuromod_keys=use_neuromod_keys,
-            num_classes=d_out,
+            s_max=s_max,
+            energy_thresh=energy_thresh,
+            use_metabolic_gate=use_metabolic_gate and use_astrocyte,
         )
-        self.layers = [self.syncytium]
+        # Canonical handle for guardrail & knockout inspection (Layer 0 primary syncytium)
+        self.syncytium = self.blocks[0]
+        self.layers = list(self.blocks)
         self._last_h: Optional[torch.Tensor] = None
 
+    def build_optimizer(
+        self, lr: float, weight_decay: float = 0.0, optimizer_type: str = "adamw"
+    ) -> torch.optim.Optimizer:
+        del optimizer_type  # Unified co-designed MetaplasticAdamW (Lean OptimizerStep.lean O1)
+        gamma_map: Dict[int, Callable[[], torch.Tensor]] = {}
+        for blk in self.blocks:
+            for p, fn in blk.metaplastic_param_specs():
+                gamma_map[id(p)] = fn
+        for p, fn in self.readout.metaplastic_param_specs():
+            gamma_map[id(p)] = fn
+        return MetaplasticAdamW(self.parameters(), lr=lr, weight_decay=weight_decay, gamma_map=gamma_map)
+
+    def compute_task_loss(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        if self.use_energy_loss:
+            return self.readout.compute_energy_loss(logits, targets)
+        return F.cross_entropy(logits, targets)
+
     def forward(self, x: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
-        if (not self.training) and self.syncytium._w_lat_dirty:
-            self.syncytium._refresh_whitening()
-        t_use = targets if self.training else None
-        pi, idx = self.syncytium.route(x, targets=t_use)
-        h = self._act_fn(self.in_proj(x))
-        for l, (fc, norm) in enumerate(zip(self.trunk, self.norms)):
-            z = fc(h)
-            g_l, d_l = self.syncytium.layer_modulation(l, pi, idx)
-            gate = self.syncytium.compute_multiplicative_gate(g_l)
-            mod = z * gate + d_l
-            if self.alpha_res != 0.0:
-                h = norm(h + self.alpha_res * self._act_fn(mod))
-            else:
-                h = norm(self._act_fn(mod))
+        """Pure forward pass (Lean F1: `targets` strictly ignored in BOTH train() and eval()!)."""
+        del targets
+        h = x
+        prev_pi: Optional[torch.Tensor] = None
+        for blk in self.blocks:
+            h, prev_pi = blk(h, prev_pi=prev_pi)
         if not self.training:
             self._last_h = h.detach()
-        y_astro = self.syncytium.associative_readout(h, pi, idx)
-        logits = (self.shared_head(h) + y_astro) if self.shared_head is not None else y_astro
-        if self.plastic_net is not None and self.syncytium.is_saturated():
-            nu = self.syncytium.novelty_gate(x)
-            logits = (1.0 - nu) * logits + nu * self.plastic_net(x)
-        return logits
-
-    def set_last_loss(self, loss_val: float) -> None:
-        self.syncytium.set_last_loss(loss_val)
+        return self.readout(h)
 
     @torch.no_grad()
-    def post_backward_gate(self) -> None:
-        self.syncytium.post_backward_gate()
-        if self.lock_trunk:
-            gt = self.syncytium.trunk_gamma(self.min_trunk_gamma)
-            if gt < 0.999:
-                for p in list(self.in_proj.parameters()) + list(self.trunk.parameters()):
-                    if p.grad is not None:
-                        p.grad.mul_(gt)
+    def set_last_loss(self, loss_val: float) -> None:
+        for blk in self.blocks:
+            blk.set_last_loss(loss_val)
+        self.readout.set_last_loss(loss_val)
 
     @torch.no_grad()
     def post_step_update(self) -> None:
-        self.syncytium.post_step_update()
+        for blk in self.blocks:
+            blk.post_step_update()
+        self.readout.post_step_update()
 
     def get_last_hidden(self) -> Optional[torch.Tensor]:
         return self._last_h
 
     def get_layer_budgets(self) -> List[float]:
-        e = self.syncytium.metabolic_budget
+        e = self.blocks[0].metabolic_budget
         return [float(e.mean().item()), float(e.min().item()), float(e.max().item())]
 
     def flops_per_sample(self) -> int:
-        trunk = self.d_in * self.d_model + self.num_layers * self.d_model * self.d_model
-        route = self.syncytium.M * self.d_in
-        mod = self.num_layers * self.syncytium.top_k * self.d_model * 2
-        readout = self.syncytium.top_k * self.d_model * self.d_out
-        return 2 * (trunk + route + mod + readout)
+        return sum(blk.active_flops_per_sample() for blk in self.blocks) + 2 * self.d_model * self.d_out
 
 
 class DenseMLP(ContinualModelBase):
@@ -249,7 +246,11 @@ class DenseMLP(ContinualModelBase):
         return self._last_h
 
     def flops_per_sample(self) -> int:
-        return 2 * (self.d_in * self.d_hidden + (self.num_layers - 1) * self.d_hidden * self.d_hidden + self.d_hidden * self.d_out)
+        return 2 * (
+            self.d_in * self.d_hidden
+            + (self.num_layers - 1) * self.d_hidden * self.d_hidden
+            + self.d_hidden * self.d_out
+        )
 
 
 class StandardTransformer(ContinualModelBase):
@@ -286,7 +287,6 @@ class StandardTransformer(ContinualModelBase):
         self._last_h: Optional[torch.Tensor] = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: [N, L, d_model]
         h = x
         for attn, n1, ffn, n2 in zip(self.attns, self.norms1, self.ffns, self.norms2):
             attn_out, _ = attn(h, h, h, need_weights=False)
@@ -315,7 +315,10 @@ class _ResNet1DBlock(nn.Module):
         self.conv2 = nn.Conv1d(out_ch, out_ch, kernel_size=5, stride=1, padding=2, bias=False)
         self.gn2 = nn.GroupNorm(min(8, out_ch), out_ch)
         self.skip = (
-            nn.Sequential(nn.Conv1d(in_ch, out_ch, kernel_size=1, stride=stride, bias=False), nn.GroupNorm(min(8, out_ch), out_ch))
+            nn.Sequential(
+                nn.Conv1d(in_ch, out_ch, kernel_size=1, stride=stride, bias=False),
+                nn.GroupNorm(min(8, out_ch), out_ch),
+            )
             if (stride != 1 or in_ch != out_ch)
             else nn.Identity()
         )
@@ -357,4 +360,10 @@ class ResNet1D(ContinualModelBase):
         return self._last_h
 
     def flops_per_sample(self) -> int:
-        return 2 * (self.in_ch * 32 * 7 * 64 + 32 * 64 * 5 * 32 + 64 * self.d_model * 5 * 16 + self.d_model * self.d_model * 5 * 8 + self.d_model * self.d_out)
+        return 2 * (
+            self.in_ch * 32 * 7 * 64
+            + 32 * 64 * 5 * 32
+            + 64 * self.d_model * 5 * 16
+            + self.d_model * self.d_model * 5 * 8
+            + self.d_model * self.d_out
+        )

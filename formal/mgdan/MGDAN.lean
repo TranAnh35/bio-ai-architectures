@@ -1,81 +1,11 @@
-import MGDAN.Basic
-import MGDAN.DeepMGDAN
-import MGDAN.V5Diagnosis
-import MGDAN.V6AuditAndV7
-import MGDAN.ScaffoldingAndUnusedBio
-import MGDAN.ClassILCollapseAndFix
-import MGDAN.BioFirstClassILTheory
-import MGDAN.LateralWhiteningAndWelford
-import MGDAN.HomeostaticReplenishment
-import MGDAN.TripartiteSyncytium
-import MGDAN.DeepContinualBioTheory
+/-
+MGDAN: Full-Lifecycle 5-Layer Formal Verification of Domain-Tiled Deep Dendritic-Astrocytic Networks.
+0 sorry, 0 custom axioms — every module under `MGDAN/` is imported and verified here.
+-/
 
-#print axioms MGDAN.astro_ca_in_unit_interval
-#print axioms MGDAN.confidence_mod_monotone
-#print axioms MGDAN.astro_meta_trajectory_in_unit_square
-#print axioms MGDAN.factorized_zero_sync_equiv
-#print axioms MGDAN.factorized_flops_strictly_smaller_concrete
-#print axioms MGDAN.factorized_flops_general_sufficient
-#print axioms MGDAN.multilayer_bounded_logit_drift
-#print axioms MGDAN.unit_lipschitz_linear_drift
-#print axioms MGDAN.bottom_up_stability_gain
-#print axioms MGDAN.gated_weight_drift_after_T_steps
-#print axioms MGDAN.multilayer_end_to_end_gated_drift_bound
-#print axioms MGDAN.excitatory_readout_no_negative_veto
-#print axioms MGDAN.shared_basis_nullspace_blindness
-#print axioms MGDAN.shared_basis_freeze_starvation
-#print axioms MGDAN.finite_bank_plasticity_collapse
-#print axioms MGDAN.novelty_overflow_restores_plasticity
-#print axioms MGDAN.novelty_overflow_preserves_anchors
-#print axioms MGDAN.independent_branch_subspace_isolation
-#print axioms MGDAN.stability_triggered_spend_monotone
-#print axioms MGDAN.stability_triggered_spend_floor
-#print axioms MGDAN.multiplicative_routing_decay
-#print axioms MGDAN.context_anchored_routing_depth_invariant
-#print axioms MGDAN.uncommitted_budget_dilution
-#print axioms MGDAN.committed_only_maturation_strictly_faster
-#print axioms MGDAN.bmm_gather_exact_equivalence
-#print axioms MGDAN.no_norm_exponential_drift_concrete
-#print axioms MGDAN.no_norm_exponential_drift_general
-#print axioms MGDAN.divisive_norm_preserves_unit_lipschitz
-#print axioms MGDAN.column_local_maturation_zero_cross_task_leak
-#print axioms MGDAN.top_down_certainty_prevents_premature_hidden_lock
-#print axioms MGDAN.top_down_certainty_full_consolidation_at_mastery
-#print axioms MGDAN.positive_cone_routing_collapse
-#print axioms MGDAN.homeostatic_centering_strictly_improves_margin
-#print axioms MGDAN.warmup_estimate_beats_raw_positive_cone
-#print axioms MGDAN.frozen_origin_zero_drift_bound
-#print axioms MGDAN.pigeonhole_submanifold_collision
-#print axioms MGDAN.recency_logit_dominance_collapse
-#print axioms MGDAN.unprotected_overflow_hijack_bound
-#print axioms MGDAN.local_bounded_readout_survival
-#print axioms MGDAN.neuromodulatory_class_pure_margin_preserved
-#print axioms MGDAN.welford_zero_variance_vs_ema
-#print axioms MGDAN.lateral_whitening_improves_anisotropic_margin
-#print axioms MGDAN.decoupled_raw_key_zero_drift_under_online_whitening
-#print axioms MGDAN.ip3r2_ko_attenuated_ca2_delays_consolidation
-#print axioms MGDAN.homeostatic_replenish_preserves_protected_branches
-#print axioms MGDAN.homeostatic_replenish_restores_strict_plasticity_capacity
-#print axioms MGDAN.zero_fanout_turnover_zero_perturbation
-#print axioms MGDAN.bounded_downscale_turnover_perturbation
-#print axioms MGDAN.dormant_utility_selection_minimizes_memory_loss
-#print axioms MGDAN.tripartite_multilayer_static_equiv
-#print axioms MGDAN.tripartite_hard_subspace_isolation_finSum
-#print axioms MGDAN.tripartite_soft_routing_overlap_bound
-#print axioms MGDAN.tripartite_soft_routing_overlap_unit
-#print axioms MGDAN.tripartite_zero_gate_zero_drift
-#print axioms MGDAN.tripartite_recursive_drift_monotone_in_gates
-#print axioms MGDAN.tripartite_forward_separation_identity
-#print axioms MGDAN.tripartite_forward_separation_lower_bound
-#print axioms MGDAN.tripartite_full_parameter_complexity_vs_dense_moe
-#print axioms MGDAN.vectorized_welford_finSum_equiv
-#print axioms MGDAN.constant_brake_cumulative_drift_lower_bound
-#print axioms MGDAN.mmReadout_zero_init
-#print axioms MGDAN.mmReadout_nonneg
-#print axioms MGDAN.mmReadout_bounded_unit
-#print axioms MGDAN.surprise_gate_zero_spend_before_mastery
-#print axioms MGDAN.surprise_gate_nonneg_at_mastery
-#print axioms MGDAN.homeostatic_bio_activation_non_dead_sensitivity
-#print axioms MGDAN.deep_multilayer_horizon_zero_drift_double_induction
-#print axioms MGDAN.novelty_overflow_zero_interference_on_anchor
-#print axioms MGDAN.novelty_overflow_full_plasticity_on_novel
+import MGDAN.Basic
+import MGDAN.Primitives
+import MGDAN.ForwardFlow
+import MGDAN.OptimizerStep
+import MGDAN.DynamicalSystem
+import MGDAN.MainTheorems

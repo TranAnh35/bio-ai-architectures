@@ -5,6 +5,7 @@ Mechanically enforced contracts:
 - ZERO data truncation in on_task_end (100% of task Xt, yt passed).
 - ZERO test-set truncation (100% of X_te, y_te evaluated).
 - Mandatory frozen AuditStamp returned by every evaluator.
+- Co-designed `model.build_optimizer()` & `model.compute_task_loss()` hooks (baselines stay 100% standard).
 """
 
 from __future__ import annotations
@@ -13,7 +14,6 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 import torch
-import torch.nn.functional as F
 
 from .baselines_cl import CosineNCM, RanPAC
 from .diagnostics import (
@@ -34,11 +34,9 @@ def _train_step(
     if isinstance(model, (CosineNCM, RanPAC)):
         return 0.0
     optimizer.zero_grad(set_to_none=True)
-    if getattr(model, "use_neuromod_keys", False):
-        logits = model(xb, targets=yb)
-    else:
-        logits = model(xb)
-    loss = F.cross_entropy(logits, yb) + model.compute_extra_loss(xb, logits)
+    # Pure forward pass: ZERO target leakage into routing (Lean F1)
+    logits = model(xb)
+    loss = model.compute_task_loss(logits, yb) + model.compute_extra_loss(xb, logits)
     loss.backward()
     model.post_backward_gate()
     optimizer.step()
@@ -82,7 +80,7 @@ def eval_static_iid(
     device: torch.device = torch.device("cpu"),
 ) -> Dict[str, Any]:
     """Track 1A: Full-epoch Static IID benchmark with CosineAnnealingLR and AuditStamp."""
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    optimizer = model.build_optimizer(lr=lr, weight_decay=1e-4, optimizer_type="adamw")
     n_tr = int(X_tr.shape[0])
     steps_per_epoch = max(1, (n_tr + batch_size - 1) // batch_size)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs * steps_per_epoch))
@@ -144,7 +142,7 @@ def eval_split_class_il(
     progress_cb: Optional[Callable[[int, int, float, float], None]] = None,
 ) -> Dict[str, Any]:
     """Track 1B & Track 2: Strict Replay-Free Class-IL (full epochs, 100% on_task_end, 100% test set)."""
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
+    optimizer = model.build_optimizer(lr=lr, weight_decay=0.0, optimizer_type="adamw")
     task_splits = [(t * classes_per_task, (t + 1) * classes_per_task) for t in range(num_tasks)]
 
     if device.type == "cuda":
@@ -179,7 +177,6 @@ def eval_split_class_il(
                 train_samples_seen += int(idx.shape[0])
                 total_steps += 1
 
-        # 100% of task data passed to on_task_end (ZERO truncation!)
         model.on_task_end(Xt, yt)
         if progress_cb is not None:
             m_te = (y_te >= c_lo) & (y_te < c_hi)
@@ -208,7 +205,6 @@ def eval_split_class_il(
     mem = compute_total_memory_kb(model, optimizer)
     act_spars = float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0
 
-    # Match AuditStamp against the active task subset sizes
     active_tr = torch.empty(total_train_in_tasks)
     active_te = torch.empty(test_eval_total)
     stamp = audit_benchmark_run(
@@ -245,10 +241,7 @@ def eval_plasticity_stress(
     progress_cb: Optional[Callable[[int, int, float, float], None]] = None,
 ) -> Dict[str, Any]:
     """Long-Horizon Plasticity (Dohare et al., Nature 2024: 1 full epoch/task, 100% test set)."""
-    if optimizer_type == "adam":
-        optimizer: torch.optim.Optimizer = torch.optim.Adam(model.parameters(), lr=lr, betas=(0.9, 0.999))
-    else:
-        optimizer = torch.optim.SGD(model.parameters(), lr=lr, momentum=0.0, weight_decay=0.0)
+    optimizer = model.build_optimizer(lr=lr, weight_decay=0.0, optimizer_type=optimizer_type)
 
     n_tr = int(X_tr.shape[0])
     task_accs: List[float] = []

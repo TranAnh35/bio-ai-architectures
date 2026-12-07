@@ -1,7 +1,8 @@
 """Unified Track 1 (Native vs Native) & Track 2 (Drop-In Astrocyte) Benchmark Runner (Spec 03 & 05).
 
-Uses a single unified Tripartite-MGDAN architecture across all suites. Every run logs a frozen
-AuditStamp and runs `evaluate_gates()` to report FAILURES & WEAKNESSES first in the summary.
+Uses ONE single unified Domain-Tiled TripartiteMGDANNet across all suites (zero `plastic_net` hack,
+zero Track 1A special-case flags), logs full 4-axis Pareto metrics + AuditStamp, and reports
+FAILURES & WEAKNESSES first.
 """
 
 from __future__ import annotations
@@ -42,10 +43,10 @@ from .protocols import eval_plasticity_stress, eval_split_class_il, eval_static_
 ALL_SUITES = (
     "track1a_static_iid",
     "track1b_vision_cifar100",
+    "track1b_split_fmnist",
     "track1b_nlp_20ng",
     "track1b_biosignal_har",
     "track1b_permuted_mnist",
-    "track1b_split_fmnist",
     "track2_mlp_dropin",
     "track2_transformer_dropin",
     "track2_resnet1d_dropin",
@@ -85,11 +86,7 @@ def compute_run_fingerprint(
     model_obj: torch.nn.Module,
     train_cfg: Dict[str, Any],
 ) -> str:
-    """Deterministic SHA-256 fingerprint covering protocols, datasets, training config, and model code.
-
-    - Editing ONLY `syncytium.py` invalidates Tripartite/Astrocyte models while reusing unchanged baselines.
-    - Editing `protocols.py`, `datasets.py`, or any training hyperparameter invalidates ALL models in the track.
-    """
+    """Deterministic SHA-256 fingerprint covering protocols, datasets, training config, and model code."""
     pkg_dir = Path(__file__).resolve().parent
     h = hashlib.sha256()
     h.update(_file_sha256(str(pkg_dir / "protocols.py")).encode())
@@ -200,7 +197,7 @@ def _aggregate(all_runs: Dict[str, List[Dict[str, Any]]], metric: str, ref_key: 
 
 
 def run_track1a_static_iid(mode: str, dirs: Dict[str, str], device: torch.device, force: bool = False) -> Dict[str, Any]:
-    """Track 1A: Static IID Universality & Efficiency across Vision, NLP, and Bio-Signal."""
+    """Track 1A: Static IID Universality & 4-Axis Efficiency across Vision, NLP, and Bio-Signal."""
     seeds = 1 if mode == "smoke" else 3
     epochs = 2 if mode == "smoke" else 25
     domains = [("Vision_CIFAR100", "vision")] if mode == "smoke" else [
@@ -214,20 +211,20 @@ def run_track1a_static_iid(mode: str, dirs: Dict[str, str], device: torch.device
             X_tr, y_tr, X_te, y_te = load_cifar100_features(dirs["datasets"], "resnet18", device)
             builder = lambda: {
                 "DenseMLP": DenseMLP(512, 256, 100, num_layers=2).to(device),
-                PRIMARY_KEY: TripartiteMGDANNet(512, 256, 100, num_layers=2, num_territories=100, use_metabolic_gate=False, lock_trunk=False, use_shared_readout=True).to(device),
+                PRIMARY_KEY: TripartiteMGDANNet(512, 256, 100, num_layers=2, num_territories=16, rank=16, top_k=4).to(device),
             }
         elif kind == "nlp":
             X_tr, y_tr, X_te, y_te = load_20newsgroups_sequences(dirs["datasets"], device=device)
             builder = lambda: {
                 "StandardTransformer": StandardTransformer(128, 256, 20, num_layers=2, num_heads=4).to(device),
                 "NeuronAstrocyte (PNAS 2023)": NeuronAstrocyteTransformer(128, 20, num_layers=2, num_heads=4).to(device),
-                "TransformerWithAstrocyte": TransformerWithAstrocyte(128, 256, 20, num_layers=2, num_heads=4, num_territories=20, use_metabolic_gate=False, lock_trunk=False, use_shared_readout=True).to(device),
+                "TransformerWithAstrocyte": TransformerWithAstrocyte(128, 256, 20, num_layers=2, num_heads=4, num_territories=16, top_k=4).to(device),
             }
         else:
             X_tr, y_tr, X_te, y_te = load_uci_har_raw(dirs["datasets"], device)
             builder = lambda: {
                 "ResNet1D": ResNet1D(9, 128, 6).to(device),
-                "ResNet1DWithAstrocyte": ResNet1DWithAstrocyte(9, 128, 6, num_territories=18, use_metabolic_gate=False, lock_trunk=False, use_shared_readout=True).to(device),
+                "ResNet1DWithAstrocyte": ResNet1DWithAstrocyte(9, 128, 6, num_territories=12, top_k=3).to(device),
             }
 
         runs: Dict[str, List[Dict[str, Any]]] = {}
@@ -244,9 +241,7 @@ def run_track1a_static_iid(mode: str, dirs: Dict[str, str], device: torch.device
                 st = res.get("audit_stamp", {})
                 print(
                     f"[track1a | {dom_name} | S{seed+1}] {name:<28} acc={res['iid_acc']*100:5.1f}% "
-                    f"ms={res['ms_per_step']:.2f} ep={st.get('epochs_completed', '-')} "
-                    f"tr={st.get('train_samples_seen', '-')}/{st.get('train_dataset_size', '-')} "
-                    f"te={st.get('test_samples_eval', '-')}/{st.get('test_dataset_size', '-')} "
+                    f"ms={res['ms_per_step']:.2f} mem={res['total_mem_kb']:.0f}KB "
                     f"loss={st.get('final_train_loss', 0.0):.3f} ok={st.get('data_coverage_ok', '-')}",
                     flush=True,
                 )
@@ -269,7 +264,7 @@ def run_track1b_vision_cifar100(mode: str, dirs: Dict[str, str], device: torch.d
     runs: Dict[str, List[Dict[str, Any]]] = {}
     for seed in range(seeds):
         torch.manual_seed(seed)
-        tri = TripartiteMGDANNet(512, 256, 100, num_layers=2, num_territories=100, top_k=4).to(device)
+        tri = TripartiteMGDANNet(512, 256, 100, num_layers=2, num_territories=20, rank=16, top_k=4).to(device)
         h = match_mlp_hidden(tri.memory_audit()["total_trainable"], 512, 100, num_layers=2)
         models = {
             "FineTuning": DenseMLP(512, h, 100, num_layers=2).to(device),
@@ -289,10 +284,62 @@ def run_track1b_vision_cifar100(mode: str, dirs: Dict[str, str], device: torch.d
                 force=force,
             )
             runs.setdefault(name, []).append(res)
-            print(f"[track1b_c100 | S{seed+1}] {name:<24} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}%", flush=True)
+            print(f"[track1b_c100 | S{seed+1}] {name:<24} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}% Last={res['last_task_acc']*100:5.1f}%", flush=True)
         _cleanup_gpu()
     summary = _aggregate(runs, "class_il_avg", PRIMARY_KEY)
     with open(os.path.join(dirs["results"], f"{mode}_track1b_vision_cifar100_summary.json"), "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+    return summary
+
+
+def run_track1b_split_domain(suite: str, mode: str, dirs: Dict[str, str], device: torch.device, force: bool = False) -> Dict[str, Any]:
+    """Track 1B Native Class-IL on Split Fashion-MNIST, Split 20NG, or Split UCI HAR."""
+    seeds = 1 if mode == "smoke" else 3
+    epochs = 2 if mode == "smoke" else 15
+    runs: Dict[str, List[Dict[str, Any]]] = {}
+
+    if suite == "track1b_split_fmnist":
+        X_tr, y_tr, X_te, y_te = load_flat_dataset("fashion_mnist", dirs["datasets"], device)
+        num_tasks, cpt = (2, 2) if mode == "smoke" else (5, 2)
+        make_models = lambda: {
+            "FineTuning": DenseMLP(784, 256, 10, num_layers=2).to(device),
+            "Online-EWC": OnlineEWC(DenseMLP(784, 256, 10, num_layers=2), ewc_lambda=250.0).to(device),
+            "CosineNCM": CosineNCM(784, 10).to(device),
+            PRIMARY_KEY: TripartiteMGDANNet(784, 256, 10, num_layers=2, num_territories=20, rank=16, top_k=4).to(device),
+        }
+        ref = PRIMARY_KEY
+    elif suite == "track1b_nlp_20ng":
+        X_tr, y_tr, X_te, y_te = load_20newsgroups_sequences(dirs["datasets"], device=device)
+        num_tasks, cpt = (2, 4) if mode == "smoke" else (5, 4)
+        make_models = lambda: {
+            "StandardTransformer": StandardTransformer(128, 256, 20, num_layers=2, num_heads=4).to(device),
+            "NeuronAstrocyte (PNAS 2023)": NeuronAstrocyteTransformer(128, 20, num_layers=2, num_heads=4).to(device),
+            "TransformerWithAstrocyte": TransformerWithAstrocyte(128, 256, 20, num_layers=2, num_heads=4, num_territories=16, top_k=4).to(device),
+        }
+        ref = "TransformerWithAstrocyte"
+    else:
+        X_tr, y_tr, X_te, y_te = load_uci_har_raw(dirs["datasets"], device)
+        num_tasks, cpt = (2, 2) if mode == "smoke" else (3, 2)
+        make_models = lambda: {
+            "ResNet1D": ResNet1D(9, 128, 6).to(device),
+            "ResNet1DWithAstrocyte": ResNet1DWithAstrocyte(9, 128, 6, num_territories=12, top_k=3).to(device),
+        }
+        ref = "ResNet1DWithAstrocyte"
+
+    for seed in range(seeds):
+        torch.manual_seed(seed)
+        for name, model in make_models().items():
+            cfg = {"num_tasks": num_tasks, "classes_per_task": cpt, "epochs_per_task": epochs, "batch_size": 128, "lr": 2e-3}
+            res = _run_or_load(
+                dirs, suite, mode, seed, name, model, cfg,
+                lambda _m=model: eval_split_class_il(_m, X_tr, y_tr, X_te, y_te, num_tasks=num_tasks, classes_per_task=cpt, epochs_per_task=epochs, device=device),
+                force=force,
+            )
+            runs.setdefault(name, []).append(res)
+            print(f"[{suite} | S{seed+1}] {name:<28} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}% Last={res['last_task_acc']*100:5.1f}%", flush=True)
+        _cleanup_gpu()
+    summary = _aggregate(runs, "class_il_avg", ref)
+    with open(os.path.join(dirs["results"], f"{mode}_{suite}_summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     return summary
 
@@ -308,9 +355,9 @@ def run_track2_dropin(suite: str, mode: str, dirs: Dict[str, str], device: torch
         num_tasks, cpt = (2, 2) if mode == "smoke" else (5, 2)
         make_models = lambda: {
             "DenseMLP (Base)": DenseMLP(784, 256, 10, num_layers=2).to(device),
-            "MLPWithAstrocyte (w/o Forward Gain)": MLPWithAstrocyte(784, 256, 10, num_layers=2, num_territories=20, use_forward_gain=False).to(device),
-            "MLPWithAstrocyte (w/o Metabolic Lock)": MLPWithAstrocyte(784, 256, 10, num_layers=2, num_territories=20, use_metabolic_gate=False, lock_trunk=False).to(device),
-            "MLPWithAstrocyte (Full)": MLPWithAstrocyte(784, 256, 10, num_layers=2, num_territories=20).to(device),
+            "MLPWithAstrocyte (w/o Forward Gain)": MLPWithAstrocyte(784, 256, 10, num_layers=2, num_territories=16, use_forward_gain=False).to(device),
+            "MLPWithAstrocyte (w/o Metabolic Lock)": MLPWithAstrocyte(784, 256, 10, num_layers=2, num_territories=16, use_metabolic_gate=False).to(device),
+            "MLPWithAstrocyte (Full)": MLPWithAstrocyte(784, 256, 10, num_layers=2, num_territories=16).to(device),
         }
         ref = "MLPWithAstrocyte (Full)"
     elif suite == "track2_transformer_dropin":
@@ -319,8 +366,8 @@ def run_track2_dropin(suite: str, mode: str, dirs: Dict[str, str], device: torch
         make_models = lambda: {
             "StandardTransformer (Base)": StandardTransformer(128, 256, 20, num_layers=2, num_heads=4).to(device),
             "NeuronAstrocyte (PNAS 2023)": NeuronAstrocyteTransformer(128, 20, num_layers=2, num_heads=4).to(device),
-            "TransformerWithAstrocyte (FFN-only)": TransformerWithAstrocyte(128, 256, 20, num_layers=2, num_heads=4, num_territories=20, modulate_attention=False).to(device),
-            "TransformerWithAstrocyte (Full QKV+FFN)": TransformerWithAstrocyte(128, 256, 20, num_layers=2, num_heads=4, num_territories=20, modulate_attention=True).to(device),
+            "TransformerWithAstrocyte (FFN-only)": TransformerWithAstrocyte(128, 256, 20, num_layers=2, num_heads=4, num_territories=16, modulate_attention=False).to(device),
+            "TransformerWithAstrocyte (Full QKV+FFN)": TransformerWithAstrocyte(128, 256, 20, num_layers=2, num_heads=4, num_territories=16, modulate_attention=True).to(device),
         }
         ref = "TransformerWithAstrocyte (Full QKV+FFN)"
     else:
@@ -328,8 +375,8 @@ def run_track2_dropin(suite: str, mode: str, dirs: Dict[str, str], device: torch
         num_tasks, cpt = (2, 2) if mode == "smoke" else (3, 2)
         make_models = lambda: {
             "ResNet1D (Base)": ResNet1D(9, 128, 6).to(device),
-            "ResNet1DWithAstrocyte (w/o Metabolic Lock)": ResNet1DWithAstrocyte(9, 128, 6, num_territories=18, use_metabolic_gate=False, lock_trunk=False).to(device),
-            "ResNet1DWithAstrocyte (Full)": ResNet1DWithAstrocyte(9, 128, 6, num_territories=18).to(device),
+            "ResNet1DWithAstrocyte (w/o Metabolic Lock)": ResNet1DWithAstrocyte(9, 128, 6, num_territories=12, use_metabolic_gate=False).to(device),
+            "ResNet1DWithAstrocyte (Full)": ResNet1DWithAstrocyte(9, 128, 6, num_territories=12).to(device),
         }
         ref = "ResNet1DWithAstrocyte (Full)"
 
@@ -343,7 +390,7 @@ def run_track2_dropin(suite: str, mode: str, dirs: Dict[str, str], device: torch
                 force=force,
             )
             runs.setdefault(name, []).append(res)
-            print(f"[{suite} | S{seed+1}] {name:<42} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}%", flush=True)
+            print(f"[{suite} | S{seed+1}] {name:<42} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}% Last={res['last_task_acc']*100:5.1f}%", flush=True)
         _cleanup_gpu()
     summary = _aggregate(runs, "class_il_avg", ref)
     with open(os.path.join(dirs["results"], f"{mode}_{suite}_summary.json"), "w", encoding="utf-8") as f:
@@ -352,17 +399,18 @@ def run_track2_dropin(suite: str, mode: str, dirs: Dict[str, str], device: torch
 
 
 def run_track1b_permuted_mnist(mode: str, dirs: Dict[str, str], device: torch.device, force: bool = False) -> Dict[str, Any]:
-    """Track 1B: Long-Horizon Plasticity (Dohare Nature 2024: 1 full epoch/task, 100% test set)."""
+    """Track 1B: Long-Horizon Plasticity (Dohare Nature 2024: 200 tasks x 1 full epoch, unified architecture)."""
     seeds = 1 if mode == "smoke" else 3
-    num_tasks = 5 if mode == "smoke" else 100
-    epochs_per_task = 1 if mode == "smoke" else 3
+    num_tasks = 5 if mode == "smoke" else 200
+    epochs_per_task = 1
     X_tr, y_tr, X_te, y_te = load_flat_dataset("mnist", dirs["datasets"], device)
     runs: Dict[str, List[Dict[str, Any]]] = {}
     for seed in range(seeds):
         g = torch.Generator(device="cpu").manual_seed(seed + 9000)
         perms = [torch.randperm(784, generator=g).to(device) for _ in range(num_tasks)]
         torch.manual_seed(seed)
-        tri = TripartiteMGDANNet(784, 64, 10, num_layers=2, num_territories=16, activation="bio", d_plastic=128).to(device)
+        # EXACT SAME unified architecture (ZERO external `plastic_net`, homeostatic saturation recovery H1!)
+        tri = TripartiteMGDANNet(784, 128, 10, num_layers=2, num_territories=16, rank=16, top_k=4).to(device)
         h = match_mlp_hidden(tri.memory_audit()["total_trainable"], 784, 10, num_layers=2)
         models = {
             "FineTuning": DenseMLP(784, h, 10, num_layers=2, activation="relu", alpha_res=0.0, use_layernorm=False).to(device),
@@ -386,7 +434,7 @@ def run_track1b_permuted_mnist(mode: str, dirs: Dict[str, str], device: torch.de
 
 
 def export_compact_agent_summary(dirs: Dict[str, str], mode: str = "full") -> Tuple[str, str]:
-    """Export timestamped compact Markdown + JSON summary with automated FAILURES & WEAKNESSES first."""
+    """Export timestamped compact Markdown + JSON summary with 4-axis Pareto metrics & FAILURES first."""
     res_dir = dirs["results"]
     os.makedirs(res_dir, exist_ok=True)
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -403,11 +451,16 @@ def export_compact_agent_summary(dirs: Dict[str, str], mode: str = "full") -> Tu
     if os.path.exists(iid_p):
         iid_data = json.load(open(iid_p, encoding="utf-8"))
         compact["track1a_static_iid"] = iid_data
-        for dom, models_d in iid_data.items():
-            if PRIMARY_KEY in models_d and "DenseMLP" in models_d:
+        pairs = [
+            ("Vision_CIFAR100", PRIMARY_KEY, "DenseMLP"),
+            ("NLP_20NG", "TransformerWithAstrocyte", "StandardTransformer"),
+            ("BioSignal_HAR", "ResNet1DWithAstrocyte", "ResNet1D"),
+        ]
+        for dom, k_bio, k_base in pairs:
+            if dom in iid_data and k_bio in iid_data[dom] and k_base in iid_data[dom]:
                 g = evaluate_gates(
-                    models_d[PRIMARY_KEY]["iid_acc_mean"], models_d["DenseMLP"]["iid_acc_mean"],
-                    models_d[PRIMARY_KEY]["ms_per_step_mean"], models_d["DenseMLP"]["ms_per_step_mean"],
+                    iid_data[dom][k_bio]["iid_acc_mean"], iid_data[dom][k_base]["iid_acc_mean"],
+                    iid_data[dom][k_bio]["ms_per_step_mean"], iid_data[dom][k_base]["ms_per_step_mean"],
                     {"placeholder": 0.01},
                 )
                 all_failures.extend([f"[{dom}] {f}" for f in g["failures"]])
@@ -428,26 +481,29 @@ def export_compact_agent_summary(dirs: Dict[str, str], mode: str = "full") -> Tu
         compact[suite] = data
         md_lines.append(f"## {suite}")
         if suite == "track1a_static_iid":
-            md_lines.append("| Domain | Model | IID Acc | ms/st | Epochs | CoverageOK |")
-            md_lines.append("|---|---|---:|---:|---:|---|")
+            md_lines.append("| Domain | Model | IID Acc | ms/st | Mem(KB) | EffSynOps | Dormant | EffRank | CoverageOK |")
+            md_lines.append("|---|---|---:|---:|---:|---:|---:|---:|---|")
             for dom, md in data.items():
                 for m_name, agg in md.items():
                     st = agg.get("audit_stamp", {})
                     md_lines.append(
                         f"| {dom} | {m_name} | {agg['iid_acc_mean']*100:.1f}±{agg['iid_acc_std']*100:.1f}% | "
-                        f"{agg['ms_per_step_mean']:.2f} | {st.get('epochs_completed', '-')} | {st.get('data_coverage_ok', '-')} |"
+                        f"{agg['ms_per_step_mean']:.2f} | {agg.get('total_mem_kb_mean', 0):.0f} | "
+                        f"{agg.get('eff_synops_mean', 0):.2e} | {agg.get('dormant_ratio_mean', 0)*100:.1f}% | "
+                        f"{agg.get('effective_rank_mean', 0):.1f} | {st.get('data_coverage_ok', '-')} |"
                     )
         else:
             k1 = "late_plasticity" if "permuted_mnist" in suite else "class_il_avg"
             k2 = "anchor_retention" if "permuted_mnist" in suite else "old_tasks_ret"
-            md_lines.append("| Model | Primary | Secondary | p_vs_ref | ms/st | CoverageOK |")
-            md_lines.append("|---|---:|---:|---:|---:|---|")
+            md_lines.append("| Model | Primary | Secondary | p_vs_ref | ms/st | Mem(KB) | EffSynOps | CoverageOK |")
+            md_lines.append("|---|---:|---:|---:|---:|---:|---:|---|")
             for m_name, agg in data.items():
                 st = agg.get("audit_stamp", {})
                 md_lines.append(
                     f"| {m_name} | {agg.get(f'{k1}_mean', 0)*100:.1f}±{agg.get(f'{k1}_std', 0)*100:.1f}% | "
                     f"{agg.get(f'{k2}_mean', 0)*100:.1f}% | {agg.get('p_vs_ref', 1.0):.2e} | "
-                    f"{agg.get('ms_per_step_mean', 0):.2f} | {st.get('data_coverage_ok', '-')} |"
+                    f"{agg.get('ms_per_step_mean', 0):.2f} | {agg.get('total_mem_kb_mean', 0):.0f} | "
+                    f"{agg.get('eff_synops_mean', 0):.2e} | {st.get('data_coverage_ok', '-')} |"
                 )
         md_lines.append("")
 
@@ -484,6 +540,8 @@ def main() -> None:
             run_track1a_static_iid(args.mode, dirs, device, force=args.force)
         elif suite == "track1b_vision_cifar100":
             run_track1b_vision_cifar100(args.mode, dirs, device, force=args.force)
+        elif suite in ("track1b_split_fmnist", "track1b_nlp_20ng", "track1b_biosignal_har"):
+            run_track1b_split_domain(suite, args.mode, dirs, device, force=args.force)
         elif suite == "track1b_permuted_mnist":
             run_track1b_permuted_mnist(args.mode, dirs, device, force=args.force)
         elif suite.startswith("track2_"):
