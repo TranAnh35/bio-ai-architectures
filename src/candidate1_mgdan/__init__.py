@@ -5,7 +5,7 @@ from .models_native import DenseMLP, ResNet1D, StandardTransformer, TripartiteMG
 from .syncytium import (
     AstrocyticAssociativeReadout,
     BioDivisiveNorm,
-    BoundedEnergyReadout,
+    CascadeConfig,
     DynamicSpineSyncytiumLayer,
     HomeostaticBioAct,
     HomeostaticCascadeOptimizer,
@@ -16,13 +16,13 @@ from .syncytium import (
 
 __all__ = [
     "BioDivisiveNorm",
+    "CascadeConfig",
     "HomeostaticBioAct",
     "HomeostaticCascadeOptimizer",
     "DynamicSpineSyncytiumLayer",
     "TripartiteDendriticBlock",
     "TripartiteAstrocyteSyncytium",
     "AstrocyticAssociativeReadout",
-    "BoundedEnergyReadout",
     "MetaplasticAdamW",
     "TripartiteMGDANNet",
     "DenseMLP",

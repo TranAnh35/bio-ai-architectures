@@ -105,7 +105,7 @@ def welch_t_test_pvalue(a: List[float], b: List[float]) -> float:
 
 @dataclass(frozen=True)
 class AuditStamp:
-    """Immutable audit record capturing parameter/buffer counts and 100% data coverage."""
+    """Immutable audit record capturing parameter/buffer counts, 100% data coverage & runtime invariants."""
 
     model_class: str
     trainable_params: int
@@ -117,6 +117,8 @@ class AuditStamp:
     test_dataset_size: int
     final_train_loss: float
     data_coverage_ok: bool
+    finite_ok: bool = True
+    spine_conservation_ok: bool = True
 
 
 def audit_benchmark_run(
@@ -130,7 +132,7 @@ def audit_benchmark_run(
     test_samples_eval: int,
     final_train_loss: float,
 ) -> AuditStamp:
-    """Build an AuditStamp verifying full train/test sample coverage and model footprint."""
+    """Build an AuditStamp verifying full train/test sample coverage, finite state, and spine conservation."""
     del y_tr, y_te
     trainable_params = int(sum(p.numel() for p in model.parameters() if p.requires_grad))
     aux_buffers = int(sum(b.numel() for b in model.buffers()))
@@ -140,6 +142,22 @@ def audit_benchmark_run(
         train_samples_seen == epochs_completed * train_size
         and test_samples_eval == test_size
     )
+    finite_ok = bool(
+        math.isfinite(float(final_train_loss))
+        and all(bool(torch.isfinite(p.detach()).all().item()) for p in model.parameters())
+    )
+    spine_conservation_ok = True
+    for mod in model.modules():
+        if hasattr(mod, "A_owner") and hasattr(mod, "S"):
+            a_own = getattr(mod, "A_owner")
+            if isinstance(a_own, torch.Tensor):
+                col_sum = a_own.sum(dim=0)
+                non_overlap = float(col_sum.max().item()) <= 1.0 + 1e-5
+                alloc_plus_free = float(a_own.sum().item() + (1.0 - col_sum).clamp(min=0.0).sum().item())
+                conserved = abs(alloc_plus_free - float(getattr(mod, "S"))) <= 1e-4
+                if not (non_overlap and conserved):
+                    spine_conservation_ok = False
+                    break
     return AuditStamp(
         model_class=type(model).__name__,
         trainable_params=trainable_params,
@@ -151,6 +169,8 @@ def audit_benchmark_run(
         test_dataset_size=int(test_size),
         final_train_loss=float(final_train_loss),
         data_coverage_ok=coverage_ok,
+        finite_ok=finite_ok,
+        spine_conservation_ok=spine_conservation_ok,
     )
 
 

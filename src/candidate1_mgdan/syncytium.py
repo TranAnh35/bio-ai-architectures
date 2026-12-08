@@ -16,18 +16,47 @@ Exact 1-to-1 PyTorch translation of the 5-Layer Lean 4 formal specification (`fo
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Literal, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
-def michaelis_menten_readout(u: torch.Tensor) -> torch.Tensor:
-    """Bounded excitatory receptor readout psi_+(u) = max(0, u) / (1 + max(0, u)) in [0, 1) (Lean P3)."""
-    pos = F.relu(u)
-    return pos / (1.0 + pos)
+@dataclass(frozen=True)
+class CascadeConfig:
+    """Typed Benna–Fusi 3-compartment cascade configuration enforcing Lean `MC2` CFL stability at construction.
+
+    Makes unstable / non-Lyapunov cascade states unrepresentable:
+    - `c1, c2, c3 > 0`, `g12, g23 >= 0`, `omega_scale >= 0`, `cascade_stride >= 1`
+    - Exact CFL conditions (`MultiTimescaleCascade.lean` `MC2`):
+      `dt * g12 <= c1`, `dt * (g12 + g23) <= c2`, `dt * g23 <= c3` where `dt = float(cascade_stride)`.
+    """
+
+    omega_scale: float = 0.05
+    c1: float = 1.0
+    c2: float = 8.0
+    c3: float = 64.0
+    g12: float = 0.20
+    g23: float = 0.05
+    cascade_stride: int = 4
+
+    def __post_init__(self) -> None:
+        if self.c1 <= 0.0 or self.c2 <= 0.0 or self.c3 <= 0.0:
+            raise ValueError(f"Cascade capacities must be > 0, got ({self.c1}, {self.c2}, {self.c3})")
+        if self.g12 < 0.0 or self.g23 < 0.0 or self.omega_scale < 0.0:
+            raise ValueError("Cascade conductances and omega_scale must be >= 0")
+        if self.cascade_stride < 1:
+            raise ValueError(f"cascade_stride must be >= 1, got {self.cascade_stride}")
+        dt = float(self.cascade_stride)
+        if dt * self.g12 > self.c1 + 1e-9:
+            raise ValueError(f"Violates Lean MC2 CFL1: dt*g12={dt * self.g12} > c1={self.c1}")
+        if dt * (self.g12 + self.g23) > self.c2 + 1e-9:
+            raise ValueError(f"Violates Lean MC2 CFL2: dt*(g12+g23)={dt * (self.g12 + self.g23)} > c2={self.c2}")
+        if dt * self.g23 > self.c3 + 1e-9:
+            raise ValueError(f"Violates Lean MC2 CFL3: dt*g23={dt * self.g23} > c3={self.c3}")
 
 
 class HomeostaticBioAct(nn.Module):
@@ -74,7 +103,7 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         num_spines: Optional[int] = None,
         rank: Optional[int] = None,
         top_k: int = 4,
-        act_type: str = "zero",  # 'zero' (verified winner) | 'homeo'
+        act_type: Literal["zero", "homeo"] = "zero",
         dynamic_rank: bool = True,
         use_inter_laminar: bool = False,
         prev_territories: Optional[int] = None,
@@ -111,6 +140,8 @@ class DynamicSpineSyncytiumLayer(nn.Module):
             self.S = max(d_out, num_territories * 8)
         self.r = max(1, self.S // max(1, num_territories))
         self.top_k = min(top_k, num_territories)
+        if act_type not in ("zero", "homeo"):
+            raise ValueError(f"Illegal act_type={act_type!r}; expected 'zero' or 'homeo'")
         self.act_type = act_type
         self.dynamic_rank = dynamic_rank and use_astrocyte
         self.use_inter_laminar = use_inter_laminar and (prev_territories is not None)
@@ -638,103 +669,6 @@ class AstrocyticAssociativeReadout(nn.Module):
         self._solve_assoc()
 
 
-class BoundedEnergyReadout(nn.Module):
-    """Legacy-compatible Unit-Norm Prototype Bounded Energy Readout (Lean P3 & O3)."""
-
-    def __init__(
-        self,
-        d_model: int,
-        d_out: int,
-        s_max: float = 16.0,
-        energy_thresh: float = 0.25,
-        tau_c: float = 5.0,
-        theta_c: float = 0.02,
-        alpha_spend: float = 0.50,
-        loss_thresh: float = 0.75,
-        use_metabolic_gate: bool = True,
-    ) -> None:
-        super().__init__()
-        self.d_model = d_model
-        self.d_out = d_out
-        self.s_max = s_max
-        self.energy_thresh = energy_thresh
-        self.tau_c = tau_c
-        self.theta_c = theta_c
-        self.alpha_spend = alpha_spend
-        self.loss_thresh = loss_thresh
-        self.use_metabolic_gate = use_metabolic_gate
-
-        self.W_out = nn.Parameter(F.normalize(torch.randn(d_out, d_model), dim=-1, eps=1e-6))
-        self.register_buffer("class_ca", torch.zeros(d_out))
-        self.register_buffer("class_budget", torch.ones(d_out))
-        self.register_buffer("_cached_gamma", torch.ones(d_out))
-        self.register_buffer("_reset_mask", torch.zeros(d_out))
-        self.register_buffer("loss_ema", torch.tensor(2.0))
-        self._last_class_freq: Optional[torch.Tensor] = None
-        self._refresh_gamma()
-
-    @torch.no_grad()
-    def _refresh_gamma(self) -> None:
-        if not self.use_metabolic_gate:
-            self._cached_gamma.fill_(1.0)
-            return
-        self._cached_gamma.copy_(((self.class_budget - 0.05) / 0.50).clamp(0.0, 1.0))
-
-    def get_class_gammas(self) -> torch.Tensor:
-        return self._cached_gamma
-
-    def get_reset_mask(self) -> torch.Tensor:
-        return self._reset_mask
-
-    def metaplastic_param_specs(self):
-        return [(self.W_out, self.get_class_gammas, self.get_reset_mask)]
-
-    def forward(self, h: torch.Tensor) -> torch.Tensor:
-        h_hat = F.normalize(h, dim=-1, eps=1e-6)
-        w_hat = F.normalize(self.W_out, dim=-1, eps=1e-6)
-        return self.s_max * F.linear(h_hat, w_hat)
-
-    def compute_energy_loss(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        n, c = logits.shape
-        shifted = logits - (self.s_max * self.energy_thresh)
-        t_idx = targets.long()
-        pos_z = shifted[torch.arange(n, device=logits.device), t_idx]
-        pos_loss = F.softplus(-pos_z).mean()
-        neg_mask = torch.ones((n, c), device=logits.device, dtype=logits.dtype)
-        neg_mask.scatter_(1, t_idx.unsqueeze(1), 0.0)
-        neg_scale = max(1.0, math.log(float(max(2, c))))
-        neg_loss = (F.softplus(shifted) * neg_mask).sum(dim=-1).mean() / neg_scale
-        if self.training:
-            with torch.no_grad():
-                freq = torch.zeros(c, device=logits.device, dtype=logits.dtype)
-                freq.scatter_add_(0, t_idx, torch.ones(n, device=logits.device, dtype=logits.dtype))
-                self._last_class_freq = freq / float(max(1, n))
-        return pos_loss + neg_loss
-
-    @torch.no_grad()
-    def set_last_loss(self, loss_val: float | torch.Tensor) -> None:
-        if isinstance(loss_val, torch.Tensor):
-            self.loss_ema.mul_(0.9).add_(0.1 * loss_val.detach().to(self.loss_ema.dtype))
-        else:
-            self.loss_ema.mul_(0.9).add_(0.1 * float(loss_val))
-
-    @torch.no_grad()
-    def post_step_update(self) -> None:
-        if self._last_class_freq is None:
-            return
-        freq = self._last_class_freq
-        self._last_class_freq = None
-        inv_tau = 1.0 / self.tau_c
-        self.class_ca.mul_(1.0 - inv_tau).add_(inv_tau * freq)
-        if self.use_metabolic_gate:
-            surp = (1.0 - self.loss_ema / max(1e-6, self.loss_thresh)).clamp(min=0.0)
-            spend = self.alpha_spend * F.relu(self.class_ca - self.theta_c) * surp
-            do_rep = ((self.class_budget.max() < 0.20) & (self.loss_ema >= self.loss_thresh)).to(freq.dtype)
-            self.class_budget.sub_(spend).add_(do_rep * 0.80).clamp_(0.0, 1.0)
-            self.class_ca.mul_(1.0 - do_rep)
-        self._refresh_gamma()
-
-
 class MetaplasticAdamW(torch.optim.Optimizer):
     """Vectorized GPU `_foreach` Per-Spine Metaplastic AdamW with LC-NE State Reset (Lean O1 + O4 + O5).
 
@@ -885,20 +819,30 @@ class HomeostaticCascadeOptimizer(torch.optim.Optimizer):
         g23: float = 0.05,
         cascade_stride: int = 4,
         local_decay_k: float = 0.0,
+        cascade_cfg: Optional[CascadeConfig] = None,
         gamma_map: Optional[Dict[int, Callable[[], torch.Tensor]]] = None,
         reset_map: Optional[Dict[int, Callable[[], torch.Tensor]]] = None,
     ) -> None:
-        defaults = dict(
-            lr=lr,
-            betas=betas,
-            eps=eps,
+        cfg = cascade_cfg or CascadeConfig(
             omega_scale=omega_scale,
             c1=c1,
             c2=c2,
             c3=c3,
             g12=g12,
             g23=g23,
-            cascade_stride=max(1, cascade_stride),
+            cascade_stride=cascade_stride,
+        )
+        defaults = dict(
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            omega_scale=cfg.omega_scale,
+            c1=cfg.c1,
+            c2=cfg.c2,
+            c3=cfg.c3,
+            g12=cfg.g12,
+            g23=cfg.g23,
+            cascade_stride=cfg.cascade_stride,
             local_decay_k=local_decay_k,
         )
         super().__init__(params, defaults)

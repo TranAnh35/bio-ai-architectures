@@ -1,0 +1,246 @@
+"""Layer 3 & Layer 5 Harness Tests: Differential Equivalence, Property-Based Edge-Case Fuzzing & Runtime Invariants.
+
+1. Differential Test 1: Packed-1D `HomeostaticCascadeOptimizer` (fast GPU vectorized path) vs naive
+   scalar/elementwise reference directly implementing Lean 4 `VD1a + MC1/MC2 + O1/O4`.
+2. Differential Test 2: Vectorized `DynamicSpineSyncytiumLayer.forward()` vs naive explicit
+   per-territory / per-spine sum directly implementing Lean 4 `F5/F7/F8`.
+3. Property-Based Fuzzing: Randomized edge-case matrix across `(M, S, d_in, d_out, top_k, batch_size=1,
+   C, alpha_scale)` verifying `F5`, `F7`, `O1`, `P9b`, `OS1a`, `VD2`, and `CascadeConfig` CFL rejection.
+4. Runtime Assertions: `AuditStamp` detects NaN/Inf (`finite_ok=False`) and broken spine conservation
+   (`spine_conservation_ok=False`).
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from src.candidate1_mgdan.diagnostics import audit_benchmark_run
+from src.candidate1_mgdan.models_native import TripartiteMGDANNet
+from src.candidate1_mgdan.syncytium import (
+    CascadeConfig,
+    DynamicSpineSyncytiumLayer,
+    HomeostaticCascadeOptimizer,
+)
+
+
+def test_differential_homeostatic_cascade_packed_vs_naive_lean_reference() -> None:
+    """Differential Test: Packed-1D `_foreach` HomeostaticCascadeOptimizer matches naive 1-to-1 Lean formula < 1e-5."""
+    torch.manual_seed(101)
+    lr, beta1, beta2, eps = 5e-3, 0.9, 0.999, 1e-8
+    cfg = CascadeConfig(omega_scale=0.15, c1=1.0, c2=8.0, c3=64.0, g12=0.20, g23=0.05, cascade_stride=3)
+    decay_k = 1e-2
+
+    # Two spine-aligned params sharing one group + one un-gated head param
+    p1_fast = nn.Parameter(torch.randn(12, 8))
+    p2_fast = nn.Parameter(torch.randn(12))
+    p3_fast = nn.Parameter(torch.randn(5, 8))
+
+    p1_ref = p1_fast.detach().clone()
+    p2_ref = p2_fast.detach().clone()
+    p3_ref = p3_fast.detach().clone()
+
+    gamma = torch.tensor([0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 0.4, 0.0, 0.9, 1.0, 0.1])
+    reset = torch.zeros(12)
+
+    opt = HomeostaticCascadeOptimizer(
+        [p1_fast, p2_fast, p3_fast],
+        lr=lr,
+        betas=(beta1, beta2),
+        eps=eps,
+        cascade_cfg=cfg,
+        local_decay_k=decay_k,
+        gamma_map={id(p1_fast): lambda: gamma, id(p2_fast): lambda: gamma},
+        reset_map={id(p1_fast): lambda: reset, id(p2_fast): lambda: reset},
+    )
+
+    # Naive reference state (direct textbook translation of Lean VD1a + MC1/MC2 + O1/O4)
+    ref_state = {
+        "p1": dict(p=p1_ref, m=torch.zeros_like(p1_ref), v=torch.zeros_like(p1_ref), ta=p1_ref.clone(), tp=p1_ref.clone(), age=torch.zeros(12), meta=True),
+        "p2": dict(p=p2_ref, m=torch.zeros_like(p2_ref), v=torch.zeros_like(p2_ref), ta=p2_ref.clone(), tp=p2_ref.clone(), age=torch.zeros(12), meta=True),
+        "p3": dict(p=p3_ref, m=torch.zeros_like(p3_ref), v=torch.zeros_like(p3_ref), ta=None, tp=None, age=torch.zeros(1), meta=False),
+    }
+
+    for step_idx in range(1, 16):
+        # Trigger LC-NE / MEGF10 reset on steps 5 and 11
+        reset.zero_()
+        if step_idx in (5, 11):
+            reset[3:6] = 1.0
+
+        g1 = torch.randn_like(p1_fast)
+        g2 = torch.randn_like(p2_fast)
+        g3 = torch.randn_like(p3_fast)
+        p1_fast.grad = g1.clone()
+        p2_fast.grad = g2.clone()
+        p3_fast.grad = g3.clone()
+        opt.step()
+
+        # Naive step on reference
+        for key, grad in (("p1", g1), ("p2", g2), ("p3", g3)):
+            st = ref_state[key]
+            p = st["p"]
+            if st["meta"]:
+                gv = gamma
+                rv = reset
+                kp = 1.0 - rv
+                vshape = [12] + [1] * (p.ndim - 1)
+                # O4 reset
+                st["m"].mul_(kp.view(*vshape))
+                st["v"].mul_(kp.view(*vshape))
+                st["age"].mul_(kp)
+                st["ta"].copy_(st["ta"] * kp.view(*vshape) + p * rv.view(*vshape))
+                st["tp"].copy_(st["tp"] * kp.view(*vshape) + p * rv.view(*vshape))
+            else:
+                gv = torch.ones(1)
+                vshape = [1] * p.ndim
+
+            act = (gv > 0.0).float()
+            st["age"].add_(act)
+            bc1 = (1.0 - beta1 ** st["age"]).clamp(min=1e-6)
+            bc2 = (1.0 - beta2 ** st["age"]).clamp(min=1e-6)
+            eta = lr / (1.0 + decay_k * st["age"])
+
+            st["m"].copy_(gv.view(*vshape) * (beta1 * st["m"] + (1.0 - beta1) * grad))
+            st["v"].copy_(beta2 * st["v"] + (1.0 - beta2) * (grad * grad))
+            step_dir = (st["m"] / bc1.view(*vshape)) / (torch.sqrt(st["v"] / bc2.view(*vshape)) + eps)
+
+            if st["meta"]:
+                omega = cfg.omega_scale * (1.0 - gv)
+                eo = (eta * omega).view(*vshape)
+                p_prop = (p - eta.view(*vshape) * step_dir + eo * st["ta"]) / (1.0 + eo)
+                p.copy_(p + (p_prop - p) * act.view(*vshape))
+                if step_idx % cfg.cascade_stride == 0:
+                    dt = float(cfg.cascade_stride)
+                    j12 = dt * cfg.g12 * (p - st["ta"])
+                    j23 = dt * cfg.g23 * (st["ta"] - st["tp"])
+                    st["ta"].add_((j12 - j23) / cfg.c2)
+                    st["tp"].add_(j23 / cfg.c3)
+            else:
+                p.sub_(eta.view(*vshape) * step_dir * act.view(*vshape))
+
+    for p_fast, key in ((p1_fast, "p1"), (p2_fast, "p2"), (p3_fast, "p3")):
+        st = ref_state[key]
+        assert torch.allclose(p_fast.detach(), st["p"], atol=1e-5, rtol=1e-5), f"Weight mismatch on {key}"
+        assert torch.allclose(opt.state[p_fast]["exp_avg"], st["m"], atol=1e-5, rtol=1e-5)
+        assert torch.allclose(opt.state[p_fast]["exp_avg_sq"], st["v"], atol=1e-5, rtol=1e-5)
+        if st["meta"]:
+            assert torch.allclose(opt.state[p_fast]["theta_a"], st["ta"], atol=1e-5, rtol=1e-5)
+            assert torch.allclose(opt.state[p_fast]["theta_p"], st["tp"], atol=1e-5, rtol=1e-5)
+
+
+def test_differential_dynamic_spine_forward_vs_naive_lean_sum() -> None:
+    """Differential Test: Vectorized DynamicSpineSyncytiumLayer.forward matches naive explicit Lean F5/F7 sum."""
+    torch.manual_seed(102)
+    layer = DynamicSpineSyncytiumLayer(d_in=14, d_out=10, num_territories=5, num_spines=25, top_k=2, act_type="zero")
+    layer.eval()
+    x = torch.randn(7, 14)
+
+    with torch.no_grad():
+        out_vec, pi_vec, z_vec = layer(x, return_glia=True)
+
+        # Explicit naive per-sample, per-spine, per-territory loop (Lean ForwardFlow.lean definition)
+        z_ref = torch.zeros(7, 25)
+        comp_ref = torch.zeros(7, 10)
+        for n in range(7):
+            for s in range(25):
+                gate_s = sum(float(pi_vec[n, m] * layer.A_owner[m, s]) for m in range(5))
+                u_s = float(torch.dot(layer.W_down[s], x[n]) + layer.b_down[s])
+                z_ns = gate_s * u_s
+                z_ref[n, s] = z_ns
+                comp_ref[n] += z_ns * layer.W_up[s]
+        out_ref = layer.norm(comp_ref)
+
+    assert torch.allclose(z_vec, z_ref, atol=1e-5)
+    assert torch.allclose(out_vec, out_ref, atol=1e-5)
+
+
+def test_cascade_config_rejects_illegal_cfl_states() -> None:
+    """Layer 1: Illegal non-Lyapunov cascade configs (violating Lean MC2 CFL) are unrepresentable."""
+    # Valid config passes
+    valid = CascadeConfig(omega_scale=0.05, c1=1.0, c2=8.0, c3=64.0, g12=0.20, g23=0.05, cascade_stride=4)
+    assert valid.cascade_stride == 4
+
+    # CFL1 violation: dt * g12 = 10 * 0.2 = 2.0 > c1 = 1.0 -> MUST raise ValueError
+    with pytest.raises(ValueError, match="CFL1"):
+        CascadeConfig(c1=1.0, g12=0.20, cascade_stride=10)
+
+    # CFL2 violation: dt * (g12 + g23) > c2 -> MUST raise ValueError
+    with pytest.raises(ValueError, match="CFL2"):
+        CascadeConfig(c1=10.0, c2=0.5, c3=64.0, g12=0.20, g23=0.10, cascade_stride=2)
+
+    # Negative capacity -> MUST raise ValueError
+    with pytest.raises(ValueError):
+        CascadeConfig(c1=0.0)
+
+    # Illegal act_type -> MUST raise ValueError
+    with pytest.raises(ValueError, match="act_type"):
+        DynamicSpineSyncytiumLayer(d_in=8, d_out=8, num_territories=2, act_type="invalid")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "M,S,d_in,d_out,top_k,batch_size,C",
+    [
+        (1, 8, 8, 8, 1, 1, 2),       # Extreme edge: M=1, top_k=1, batch_size=1, binary C=2
+        (2, 16, 12, 12, 2, 3, 5),    # Full top_k == M, odd batch_size=3
+        (7, 56, 20, 16, 3, 17, 19),  # Prime dimensions everywhere
+        (16, 128, 32, 32, 4, 8, 100),  # Full 100-class multi-class regime
+    ],
+)
+def test_property_fuzz_edge_shapes_invariants(
+    M: int, S: int, d_in: int, d_out: int, top_k: int, batch_size: int, C: int
+) -> None:
+    """Property-Based Edge-Case Fuzzing: F5, F7, OS1a, P9b, and VD2 hold across all boundary shapes."""
+    torch.manual_seed(M * 1000 + S + batch_size + C)
+    net = TripartiteMGDANNet(d_in=d_in, d_model=d_out, d_out=C, num_layers=2, num_territories=M, num_spines=S, top_k=top_k)
+    opt = net.build_optimizer(lr=1e-2, weight_decay=1e-4)
+
+    x = torch.randn(batch_size, d_in)
+    y = torch.randint(0, C, (batch_size,))
+    net.train()
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        logits = net(x)
+        assert logits.shape == (batch_size, C) and torch.isfinite(logits).all()
+        loss = F.cross_entropy(logits, y)
+        loss.backward()
+        opt.step()
+        net.set_last_loss(loss.detach())
+        net.post_step_update()
+
+    # Lean F5 + F7 on every block
+    for blk in net.blocks:
+        col_sum = blk.A_owner.sum(dim=0)
+        assert float(col_sum.max().item()) <= 1.0 + 1e-5
+        _, _, _, r_free = blk.rank_stats()
+        assert int(blk.A_owner.sum().item()) + r_free == blk.S
+
+    # Lean OS1a zero-mean simplex targets for any C >= 2
+    y_simp = net.readout._build_targets(y, x.device, x.dtype)
+    assert float(y_simp.sum(dim=-1).abs().max().item()) < 1e-5
+
+    # Runtime AuditStamp checks pass cleanly
+    stamp = audit_benchmark_run(net, x, y, x, y, 3, 3 * batch_size, batch_size, float(loss.item()))
+    assert stamp.data_coverage_ok and stamp.finite_ok and stamp.spine_conservation_ok
+
+
+def test_runtime_audit_stamp_catches_nan_and_broken_conservation() -> None:
+    """Layer 5 Runtime Verification: AuditStamp immediately flags NaN weights/loss and broken F5 conservation."""
+    net = TripartiteMGDANNet(d_in=16, d_model=16, d_out=4, num_layers=2, num_territories=4, num_spines=32, top_k=2)
+    x = torch.randn(8, 16)
+    y = torch.randint(0, 4, (8,))
+
+    ok_stamp = audit_benchmark_run(net, x, y, x, y, 1, 8, 8, 0.5)
+    assert ok_stamp.finite_ok and ok_stamp.spine_conservation_ok
+
+    # NaN loss caught immediately
+    nan_stamp = audit_benchmark_run(net, x, y, x, y, 1, 8, 8, float("nan"))
+    assert not nan_stamp.finite_ok
+
+    # Broken spine overlap (double-owned spine violating F5/Bushong non-overlap) caught immediately
+    with torch.no_grad():
+        net.blocks[0].A_owner[0, 0] = 1.0
+        net.blocks[0].A_owner[1, 0] = 1.0
+    bad_cons_stamp = audit_benchmark_run(net, x, y, x, y, 1, 8, 8, 0.5)
+    assert not bad_cons_stamp.spine_conservation_ok

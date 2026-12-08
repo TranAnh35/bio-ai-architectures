@@ -27,7 +27,6 @@ from src.candidate1_mgdan.syncytium import (
     DynamicSpineSyncytiumLayer,
     HomeostaticCascadeOptimizer,
     MetaplasticAdamW,
-    TripartiteAstrocyteSyncytium,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -205,3 +204,38 @@ def test_no_legacy_research_md_bloat() -> None:
     legacy_dir = REPO_ROOT / "research" / "candidate1_dendritic_astrocyte"
     if legacy_dir.is_dir():
         assert len(list(legacy_dir.glob("*.md"))) == 0
+
+
+def test_architecture_import_boundaries_and_no_dead_legacy_apis() -> None:
+    """Enforce clean module boundaries (baselines isolated from syncytium; core ops isolated from datasets/runner)
+    and forbid dead legacy APIs (BoundedEnergyReadout) from creeping back into syncytium.py."""
+    pkg = REPO_ROOT / "src" / "candidate1_mgdan"
+
+    def _imported_modules(py_file: Path) -> set[str]:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        mods: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    mods.add(alias.name)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mods.add(node.module)
+        return mods
+
+    # 1. Core bio-operators must stay pure (no datasets, protocols, or runner dependencies)
+    sync_imports = _imported_modules(pkg / "syncytium.py")
+    for forbidden in ("datasets", "protocols", "runner"):
+        assert not any(forbidden in m for m in sync_imports), f"syncytium.py must not import {forbidden}: {sync_imports}"
+
+    # 2. All baseline modules must remain 100% isolated from candidate1 syncytium / drop-in wrappers
+    for base_file in sorted(pkg.glob("baselines_*.py")):
+        b_imports = _imported_modules(base_file)
+        for forbidden in ("syncytium", "models_dropin", "runner"):
+            assert not any(forbidden in m for m in b_imports), (
+                f"Baseline {base_file.name} leaked dependency on {forbidden}: {b_imports}"
+            )
+
+    # 3. Dead legacy APIs must not return to syncytium.py
+    sync_src = (pkg / "syncytium.py").read_text(encoding="utf-8")
+    assert "class BoundedEnergyReadout" not in sync_src, "Dead legacy BoundedEnergyReadout must stay deleted"
+    assert "def michaelis_menten_readout" not in sync_src, "Dead legacy michaelis_menten_readout must stay deleted"

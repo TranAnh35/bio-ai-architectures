@@ -40,7 +40,8 @@ try:
 except Exception:
     _HAS_RICH = False
 
-_CONSOLE = Console(force_terminal=True, force_interactive=sys.stdout.isatty()) if _HAS_RICH else None
+_IN_COLAB = bool("COLAB_GPU" in os.environ or "COLAB_RELEASE_TAG" in os.environ)
+_CONSOLE = Console(force_terminal=True, force_interactive=(sys.stdout.isatty() and not _IN_COLAB)) if _HAS_RICH else None
 
 
 def _fmt_eta(seconds: float) -> str:

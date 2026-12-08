@@ -34,12 +34,10 @@ from src.candidate1_mgdan.models_dropin import (
 from src.candidate1_mgdan.models_native import DenseMLP, TripartiteMGDANNet
 from src.candidate1_mgdan.syncytium import (
     AstrocyticAssociativeReadout,
-    BoundedEnergyReadout,
     DynamicSpineSyncytiumLayer,
     HomeostaticBioAct,
     HomeostaticCascadeOptimizer,
     MetaplasticAdamW,
-    michaelis_menten_readout,
 )
 
 
@@ -88,15 +86,15 @@ def test_p2_homeostatic_bio_act_non_dead_gradient() -> None:
 
 
 def test_p3_o3_bounded_energy_readout_and_no_scale_explosion() -> None:
-    """Lean P3 & O3: Michaelis-Menten readout in [0, 1) with zero bias at 0; BoundedEnergyReadout in [-s_max, s_max]."""
-    assert float(michaelis_menten_readout(torch.tensor(0.0)).item()) == 0.0
-    assert float(michaelis_menten_readout(torch.tensor(-5.0)).item()) == 0.0
-    mm_hi = float(michaelis_menten_readout(torch.tensor(1e6)).item())
-    assert 0.0 <= mm_hi <= 1.0
-
-    ro = BoundedEnergyReadout(d_model=32, d_out=10, s_max=16.0)
-    logits = ro(torch.randn(16, 32) * 100.0)
-    assert float(logits.abs().max().item()) <= 16.0 + 1e-4
+    """Lean P3 & O3: Column-normalized AstrocyticAssociativeReadout stays strictly bounded in [-(1+w), +(1+w)]."""
+    torch.manual_seed(13)
+    ro = AstrocyticAssociativeReadout(d_fast=32, d_sens=32, d_glia=24, d_out=10, glia_weight=0.5)
+    ro.consolidate_episode(torch.randn(40, 32), torch.randint(0, 10, (40,)), torch.randn(40, 24))
+    ro.eval()
+    with torch.no_grad():
+        logits = ro(torch.randn(16, 32), torch.randn(16, 32) * 1e4, torch.randn(16, 24) * 1e4)
+    # Unit-norm cosine readout prevents recency scale explosion regardless of input magnitude (Lean O3)
+    assert float(logits.abs().max().item()) <= 1.0 + 0.5 + 1e-4
 
 
 def test_p9_p10_assoc_readout_exact_task_order_commutativity() -> None:

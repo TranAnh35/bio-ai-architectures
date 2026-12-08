@@ -27,7 +27,6 @@ from .syncytium import (
     AstrocyticAssociativeReadout,
     DynamicSpineSyncytiumLayer,
     HomeostaticCascadeOptimizer,
-    MetaplasticAdamW,
 )
 
 

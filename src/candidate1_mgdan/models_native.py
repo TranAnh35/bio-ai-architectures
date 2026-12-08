@@ -14,7 +14,6 @@ from .syncytium import (
     BioDivisiveNorm,
     DynamicSpineSyncytiumLayer,
     HomeostaticCascadeOptimizer,
-    MetaplasticAdamW,
 )
 
 
