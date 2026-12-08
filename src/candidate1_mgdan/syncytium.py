@@ -178,6 +178,8 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         self.register_buffer("_frontier_tie", -1e-3 * torch.arange(num_territories, dtype=torch.float32).unsqueeze(0))
         self.register_buffer("_cached_uncomm_aff", torch.full((1, num_territories), -1.1 * inv_two_sigma_sq))
         self.register_buffer("_cached_is_comm", torch.zeros(1, num_territories, dtype=torch.bool))
+        self.register_buffer("_default_eff_r", torch.tensor(1.1))
+        self.register_buffer("_neg_inf_util", torch.full((self.S,), -1e9))
 
         # Inter-laminar Hebbian gap-junction coupling C [M_prev, M] (Lean F9)
         if self.use_inter_laminar and prev_territories is not None:
@@ -223,7 +225,7 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         bcm_r = (self.bcm_d2_mean + self.bcm_kappa * torch.sqrt(self.bcm_d2_var.clamp(min=1e-4))).clamp(0.20, 1.95)
         cnt = self.key_committed.sum()
         mean_r = (bcm_r * self.key_committed).sum() / cnt.clamp(min=1.0)
-        eff_r = torch.where(cnt > 0.5, mean_r, torch.tensor(1.1, device=self.keys.device, dtype=self.keys.dtype))
+        eff_r = torch.where(cnt > 0.5, mean_r, self._default_eff_r)
         self._cached_uncomm_aff.copy_((-eff_r * self.inv_two_sigma_sq) + self._frontier_tie)
 
     def get_domain_gammas(self) -> torch.Tensor:
@@ -287,10 +289,14 @@ class DynamicSpineSyncytiumLayer(nn.Module):
 
     @torch.no_grad()
     def _vectorized_key_update(self, h_hat: torch.Tensor, pi_full: torch.Tensor) -> None:
-        """Unsupervised BCM-adaptive OOD-cluster recruitment & WTA refinement (ZERO host sync, ZERO targets)."""
+        """Error-guided BCM-adaptive OOD-cluster recruitment & WTA refinement (Lean E3 + R1, ZERO host sync)."""
         comm_mask = self.key_committed > 0.5
         dist_sq = (2.0 * (1.0 - F.linear(h_hat, self.keys))).clamp(min=0.0)
-        bcm_r = (self.bcm_d2_mean + self.bcm_kappa * torch.sqrt(self.bcm_d2_var.clamp(min=1e-4))).clamp(0.20, 1.95)
+        # Error-guided territory splitting (Lean E3): tighten BCM radius during high residual error spikes
+        # so entangled intra-territory clusters recruit a fresh territory instead of staying linear!
+        err_spike = (self.loss_fast > 1.25 * self.loss_slow).to(h_hat.dtype)
+        eff_kappa = self.bcm_kappa * (1.0 - 0.35 * err_spike)
+        bcm_r = (self.bcm_d2_mean + eff_kappa * torch.sqrt(self.bcm_d2_var.clamp(min=1e-4))).clamp(0.20, 1.95)
 
         excess = torch.where(comm_mask.unsqueeze(0), dist_sq - bcm_r.unsqueeze(0), torch.full_like(dist_sq, 4.0))
         min_ex = excess.min(dim=-1).values
@@ -448,7 +454,7 @@ class DynamicSpineSyncytiumLayer(nn.Module):
             elig_m = ((self._cached_gamma > 0.5) & (self.A_owner.sum(dim=1) > float(self.r_min + 2))).to(h_hat.dtype)
             elig_s = ((elig_m @ self.A_owner) > 0.5) & (self.spine_age > 12.0)
             do_prune = ((free_frac < 0.10) & elig_s.any()).to(h_hat.dtype)
-            p_s = torch.where(elig_s, -self.spine_util, torch.full_like(self.spine_util, -1e9)).argmax()
+            p_s = torch.where(elig_s, -self.spine_util, self._neg_inf_util).argmax()
             p_oh = F.one_hot(p_s, num_classes=self.S).to(h_hat.dtype)
             self.A_owner.mul_(1.0 - (do_prune * p_oh).unsqueeze(0))
             self.W_up.mul_((1.0 - do_prune * p_oh).unsqueeze(-1))
@@ -463,7 +469,7 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         self.last_active_step.copy_(
             torch.where(
                 pi_bar_comm > self.theta_a,
-                torch.full_like(self.last_active_step, float(self._step_int)),
+                self.last_active_step.new_tensor(float(self._step_int)),
                 self.last_active_step,
             )
         )
@@ -526,6 +532,7 @@ class AstrocyticAssociativeReadout(nn.Module):
         ridge_min: float = 1.0,
         glia_weight: float = 0.65,
         use_associative_eval: bool = True,
+        use_zero_mean_targets: bool = True,
     ) -> None:
         super().__init__()
         self.d_fast = d_fast
@@ -537,6 +544,7 @@ class AstrocyticAssociativeReadout(nn.Module):
         self.ridge_min = ridge_min
         self.glia_weight = glia_weight
         self.use_associative_eval = use_associative_eval
+        self.use_zero_mean_targets = use_zero_mean_targets
 
         self.W_fast = nn.Parameter(torch.empty(d_out, d_fast))
         self.b_fast = nn.Parameter(torch.zeros(d_out))
@@ -558,6 +566,7 @@ class AstrocyticAssociativeReadout(nn.Module):
             self.W_glia_cache = None
 
         self.register_buffer("assoc_samples", torch.tensor(0.0))
+        self._has_assoc: bool = False
         self._assoc_dirty: bool = False
 
     def forward(
@@ -566,7 +575,7 @@ class AstrocyticAssociativeReadout(nn.Module):
         f_sens: Optional[torch.Tensor] = None,
         f_glia: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if self.training or (not self.use_associative_eval) or (f_sens is None) or (self.assoc_samples.item() <= 0.5):
+        if self.training or (not self.use_associative_eval) or (f_sens is None) or (not self._has_assoc):
             return F.linear(h_fast, self.W_fast, self.b_fast)
         if self._assoc_dirty:
             self._solve_assoc()
@@ -596,20 +605,36 @@ class AstrocyticAssociativeReadout(nn.Module):
         self._assoc_dirty = False
 
     @torch.no_grad()
+    def _build_targets(self, y_all: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        """Equiangular Zero-Mean Multi-Class Targets (Lean OS1a: zero sum, margin 1 for every C >= 2)."""
+        y_oh = F.one_hot(y_all.long(), num_classes=self.d_out).to(device=device, dtype=dtype)
+        if self.use_zero_mean_targets and self.d_out >= 2:
+            y_oh = y_oh - (1.0 / float(self.d_out))
+        return y_oh
+
+    @torch.no_grad()
+    def online_hebbian_capture(
+        self, f_sens_batch: torch.Tensor, y_batch: torch.Tensor, f_glia_batch: Optional[torch.Tensor] = None
+    ) -> None:
+        """Streaming mini-batch Hebbian accumulation bit-identical to full-task consolidation (Lean MG3b)."""
+        fs = F.normalize(f_sens_batch.detach(), dim=-1, eps=1e-6)
+        y_t = self._build_targets(y_batch, fs.device, fs.dtype)
+        self.G_gram.add_(fs.t() @ fs)
+        self.M_assoc.add_(fs.t() @ y_t)
+        if self.d_glia > 0 and f_glia_batch is not None and self.G_glia is not None and self.M_glia is not None:
+            fg = F.normalize(f_glia_batch.detach(), dim=-1, eps=1e-6)
+            self.G_glia.add_(fg.t() @ fg)
+            self.M_glia.add_(fg.t() @ y_t)
+        self.assoc_samples.add_(float(fs.shape[0]))
+        self._has_assoc = True
+        self._assoc_dirty = True
+
+    @torch.no_grad()
     def consolidate_episode(
         self, f_sens_all: torch.Tensor, y_all: torch.Tensor, f_glia_all: Optional[torch.Tensor] = None
     ) -> None:
-        """Exact replay-free additive Hebbian capture (Lean P9a/P9b commutative in task order!)."""
-        fs = F.normalize(f_sens_all, dim=-1, eps=1e-6)
-        y_oh = F.one_hot(y_all.long(), num_classes=self.d_out).to(device=fs.device, dtype=fs.dtype)
-        self.G_gram.add_(fs.t() @ fs)
-        self.M_assoc.add_(fs.t() @ y_oh)
-        if self.d_glia > 0 and f_glia_all is not None and self.G_glia is not None and self.M_glia is not None:
-            fg = F.normalize(f_glia_all, dim=-1, eps=1e-6)
-            self.G_glia.add_(fg.t() @ fg)
-            self.M_glia.add_(fg.t() @ y_oh)
-        self.assoc_samples.add_(float(fs.shape[0]))
-        self._assoc_dirty = True
+        """Exact replay-free additive Hebbian capture (Lean P9a/P9b + OS1a + MG3a/MG3b)."""
+        self.online_hebbian_capture(f_sens_all, y_all, f_glia_all)
         self._solve_assoc()
 
 
@@ -766,25 +791,28 @@ class MetaplasticAdamW(torch.optim.Optimizer):
                     st["step"] = 0
                     st["exp_avg"] = torch.zeros_like(p)
                     st["exp_avg_sq"] = torch.zeros_like(p)
+                    st["_ones"] = torch.ones([1] * p.ndim, device=p.device, dtype=p.dtype)
                 st["step"] += 1
                 step_val = st["step"]
 
                 g_fn = self._gamma_map.get(id(p))
                 if g_fn is not None:
-                    gv = g_fn().to(device=p.device, dtype=p.dtype)
-                    vshape = [gv.shape[0]] + [1] * (p.ndim - 1)
-                    gammas.append(gv.view(*vshape))
+                    gv = g_fn()
+                    if gv.device != p.device or gv.dtype != p.dtype:
+                        gv = gv.to(device=p.device, dtype=p.dtype)
+                    gammas.append(gv.view([gv.shape[0]] + [1] * (p.ndim - 1)))
                 else:
-                    gammas.append(p.new_ones([1] * p.ndim))
+                    gammas.append(st["_ones"])
 
                 r_fn = self._reset_map.get(id(p))
                 if r_fn is not None:
-                    rv = r_fn().to(device=p.device, dtype=p.dtype)
-                    rshape = [rv.shape[0]] + [1] * (p.ndim - 1)
-                    keeps.append((1.0 - rv).view(*rshape))
+                    rv = r_fn()
+                    if rv.device != p.device or rv.dtype != p.dtype:
+                        rv = rv.to(device=p.device, dtype=p.dtype)
+                    keeps.append((1.0 - rv).view([rv.shape[0]] + [1] * (p.ndim - 1)))
                     has_any_reset = True
                 else:
-                    keeps.append(p.new_ones([1] * p.ndim))
+                    keeps.append(st["_ones"])
 
                 ps.append(p)
                 gs.append(p.grad)
@@ -822,6 +850,297 @@ class MetaplasticAdamW(torch.optim.Optimizer):
             # Exact Lean O1: theta' = theta - lr * (gamma * upd)
             torch._foreach_mul_(steps, gammas)
             torch._foreach_add_(ps, steps, alpha=-lr)
+
+        return loss
+
+
+class HomeostaticCascadeOptimizer(torch.optim.Optimizer):
+    """Group-Vectorized Local-Clock Homeostatic Benna–Fusi Cascade Optimizer (1-to-1 with Lean 4).
+
+    Direct PyTorch realization of Level 3–4 Mathlib4 theorems:
+    - `VD1a/VD1b`: Closed-form unique variational minimizer `(θ - η·g + η·ω·θ_a) / (1 + η·ω)`.
+    - `VD1c`: Eliminates static weight decay toward `0` (strictly zero forgetting drift at anchor).
+    - `VD1d & LoP3`: Endogenous per-spine biological age clock (`local_age`, reset on MEGF10/LC-NE),
+      removing dependence on static global `CosineAnnealingLR(T_max)`.
+    - `MC1/MC2/MC3`: CFL-safe strided 3-compartment conservative cascade (`θ ↔ θ_a ↔ θ_p`).
+    - `OS2a/OS2b`: `ω = 0` when unlocked (`γ = 1`) -> ZERO Static IID bias!
+    - `O1/O4/O5`: Bit-exact `γ = 0 -> m' = 0, θ' = θ` and LC-NE reset clearing `m`, `v`, and `local_age`.
+
+    GPU Optimization: Shares per-block `(gamma_getter, reset_getter)` scalar computations once per
+    unique group (2–3 groups total instead of per-parameter launches) and runs fused `torch._foreach_*`
+    kernels with CFL-safe strided cascade diffusion (`cascade_stride = 4`) — zero `.item()` syncs!
+    """
+
+    def __init__(
+        self,
+        params: Iterable[nn.Parameter],
+        lr: float = 2e-3,
+        betas: Tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        omega_scale: float = 0.05,
+        c1: float = 1.0,
+        c2: float = 8.0,
+        c3: float = 64.0,
+        g12: float = 0.20,
+        g23: float = 0.05,
+        cascade_stride: int = 4,
+        local_decay_k: float = 0.0,
+        gamma_map: Optional[Dict[int, Callable[[], torch.Tensor]]] = None,
+        reset_map: Optional[Dict[int, Callable[[], torch.Tensor]]] = None,
+    ) -> None:
+        defaults = dict(
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            omega_scale=omega_scale,
+            c1=c1,
+            c2=c2,
+            c3=c3,
+            g12=g12,
+            g23=g23,
+            cascade_stride=max(1, cascade_stride),
+            local_decay_k=local_decay_k,
+        )
+        super().__init__(params, defaults)
+        self._gamma_map: Dict[int, Callable[[], torch.Tensor]] = gamma_map or {}
+        self._reset_map: Dict[int, Callable[[], torch.Tensor]] = reset_map or {}
+        self._packed_state: Dict[Tuple[int, torch.device, torch.dtype], Dict[str, object]] = {}
+        self._step_count: int = 0
+
+    def extra_memory_bytes(self) -> int:
+        """Exact auxiliary memory bytes in packed 1D clock/power state for honest 4-axis Pareto accounting."""
+        total = 0
+        for pst in self._packed_state.values():
+            for v in pst.values():
+                if isinstance(v, torch.Tensor):
+                    total += v.numel() * v.element_size()
+        return total
+
+    @torch.no_grad()
+    def step(self, closure: Optional[Callable[[], float]] = None) -> Optional[float]:
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        self._step_count += 1
+
+        for g_idx, group in enumerate(self.param_groups):
+            lr = group["lr"]
+            beta1, beta2 = group["betas"]
+            eps = group["eps"]
+            omega_scale = group["omega_scale"]
+            c2, c3 = group["c2"], group["c3"]
+            g12, g23 = group["g12"], group["g23"]
+            c_stride = group["cascade_stride"]
+            decay_k = group["local_decay_k"]
+            do_diffuse = (omega_scale > 0.0) and (self._step_count % c_stride == 0)
+            dt = float(c_stride)
+
+            # Collect active params and unique (gamma_getter, reset_getter) descriptors
+            ps: List[torch.Tensor] = []
+            gs: List[torch.Tensor] = []
+            ms: List[torch.Tensor] = []
+            vs: List[torch.Tensor] = []
+            p_grp_idx: List[int] = []
+            p_has_meta: List[bool] = []
+            p_has_reset: List[bool] = []
+
+            uniq_keys: List[Tuple[int, int]] = []
+            uniq_key_to_idx: Dict[Tuple[int, int], int] = {}
+            uniq_g_fns: List[Optional[Callable[[], torch.Tensor]]] = []
+            uniq_r_fns: List[Optional[Callable[[], torch.Tensor]]] = []
+            uniq_has_meta: List[bool] = []
+
+            ref_dev: Optional[torch.device] = None
+            ref_dtype: Optional[torch.dtype] = None
+
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                if ref_dev is None:
+                    ref_dev, ref_dtype = p.device, p.dtype
+                g_fn = self._gamma_map.get(id(p))
+                r_fn = self._reset_map.get(id(p))
+                has_meta = g_fn is not None
+
+                st = self.state[p]
+                if len(st) == 0:
+                    st["exp_avg"] = torch.zeros_like(p)
+                    st["exp_avg_sq"] = torch.zeros_like(p)
+                    if has_meta:
+                        st["theta_a"] = p.detach().clone()
+                        st["theta_p"] = p.detach().clone()
+
+                ukey = (id(g_fn) if g_fn is not None else 0, id(r_fn) if r_fn is not None else 0)
+                uidx = uniq_key_to_idx.get(ukey)
+                if uidx is None:
+                    uidx = len(uniq_keys)
+                    uniq_key_to_idx[ukey] = uidx
+                    uniq_keys.append(ukey)
+                    uniq_g_fns.append(g_fn)
+                    uniq_r_fns.append(r_fn)
+                    uniq_has_meta.append(has_meta)
+
+                ps.append(p)
+                gs.append(p.grad)
+                ms.append(st["exp_avg"])
+                vs.append(st["exp_avg_sq"])
+                p_grp_idx.append(uidx)
+                p_has_meta.append(has_meta)
+                p_has_reset.append(r_fn is not None)
+
+            if not ps or ref_dev is None or ref_dtype is None:
+                continue
+
+            # Pack ALL unique groups' 1D vectors into ONE single contiguous [total_S] buffer!
+            # Cuts ~99 tiny per-group WDDM kernel launches down to ~14 total launches (exact same math!).
+            g_vecs: List[torch.Tensor] = []
+            r_vecs: List[torch.Tensor] = []
+            slices: List[Tuple[int, int]] = []
+            offset = 0
+            any_reset = False
+            for g_fn, r_fn in zip(uniq_g_fns, uniq_r_fns):
+                if g_fn is not None:
+                    gv = g_fn()
+                    if gv.device != ref_dev or gv.dtype != ref_dtype:
+                        gv = gv.to(device=ref_dev, dtype=ref_dtype)
+                else:
+                    gv = torch.ones(1, device=ref_dev, dtype=ref_dtype)
+                n_u = int(gv.shape[0])
+                g_vecs.append(gv)
+                if r_fn is not None:
+                    rv = r_fn()
+                    if rv.device != ref_dev or rv.dtype != ref_dtype:
+                        rv = rv.to(device=ref_dev, dtype=ref_dtype)
+                    r_vecs.append(rv)
+                    any_reset = True
+                else:
+                    r_vecs.append(torch.zeros(n_u, device=ref_dev, dtype=ref_dtype))
+                slices.append((offset, offset + n_u))
+                offset += n_u
+
+            pkey = (g_idx, ref_dev, ref_dtype)
+            pst = self._packed_state.get(pkey)
+            if pst is None or int(pst["total"]) != offset or pst["keys"] != uniq_keys:
+                meta_mask = torch.zeros(offset, device=ref_dev, dtype=ref_dtype)
+                for (lo, hi), hm in zip(slices, uniq_has_meta):
+                    if hm:
+                        meta_mask[lo:hi] = 1.0
+                pst = {
+                    "total": offset,
+                    "keys": list(uniq_keys),
+                    "age": torch.zeros(offset, device=ref_dev, dtype=ref_dtype),
+                    "b_pow": torch.ones(2, offset, device=ref_dev, dtype=ref_dtype),
+                    "betas_col": torch.tensor([[beta1], [beta2]], device=ref_dev, dtype=ref_dtype),
+                    "meta_mask": meta_mask,
+                }
+                self._packed_state[pkey] = pst
+
+            g_all = torch.cat(g_vecs, dim=0)
+            r_all = torch.cat(r_vecs, dim=0) if any_reset else None
+            age_all: torch.Tensor = pst["age"]  # type: ignore[assignment]
+            b_pow: torch.Tensor = pst["b_pow"]  # type: ignore[assignment]
+            betas_col: torch.Tensor = pst["betas_col"]  # type: ignore[assignment]
+            meta_mask: torch.Tensor = pst["meta_mask"]  # type: ignore[assignment]
+
+            if r_all is not None:
+                k_all = 1.0 - r_all
+                age_all.mul_(k_all)
+                b_pow.mul_(k_all).add_(r_all)
+            else:
+                k_all = None
+
+            act_all = (g_all > 0.0).to(ref_dtype)
+            age_all.add_(act_all)
+            # Single fused 2-row power update for BOTH beta1^age and beta2^age!
+            b_pow.mul_(1.0 - (1.0 - betas_col) * act_all)
+            bc_all = (1.0 - b_pow).clamp(min=1e-6)
+            inv_bc1_all = 1.0 / bc_all[0]
+            inv_sbc2_all = torch.rsqrt(bc_all[1])
+            eta_all = (lr / (1.0 + decay_k * age_all)) if decay_k > 0.0 else lr
+
+            if omega_scale > 0.0:
+                eo_all = eta_all * (omega_scale * meta_mask * (1.0 - g_all))
+                inv_den_all = act_all / (1.0 + eo_all)
+                step_scale_all = -(eta_all * inv_bc1_all * inv_den_all)
+                pull_all = eo_all * inv_den_all
+            else:
+                step_scale_all = -(eta_all * inv_bc1_all * act_all)
+                pull_all = None
+
+            # Slice zero-cost views into per-param broadcast shapes
+            gammas: List[torch.Tensor] = []
+            inv_sbc2s: List[torch.Tensor] = []
+            step_scales: List[torch.Tensor] = []
+            reset_ms: List[torch.Tensor] = []
+            reset_vs: List[torch.Tensor] = []
+            reset_keeps: List[torch.Tensor] = []
+            reset_meta_ps: List[torch.Tensor] = []
+            reset_tas: List[torch.Tensor] = []
+            reset_tps: List[torch.Tensor] = []
+            reset_meta_invs: List[torch.Tensor] = []
+            cas_ps: List[torch.Tensor] = []
+            cas_tas: List[torch.Tensor] = []
+            cas_tps: List[torch.Tensor] = []
+            cas_pulls: List[torch.Tensor] = []
+
+            for p, m, v, uidx, has_meta, has_rst in zip(ps, ms, vs, p_grp_idx, p_has_meta, p_has_reset):
+                lo, hi = slices[uidx]
+                vshape = [hi - lo] + [1] * (p.ndim - 1)
+                gammas.append(g_all[lo:hi].view(*vshape))
+                inv_sbc2s.append(inv_sbc2_all[lo:hi].view(*vshape))
+                step_scales.append(step_scale_all[lo:hi].view(*vshape))
+
+                if has_rst and k_all is not None and r_all is not None:
+                    reset_ms.append(m)
+                    reset_vs.append(v)
+                    reset_keeps.append(k_all[lo:hi].view(*vshape))
+                    if has_meta:
+                        st_p = self.state[p]
+                        reset_meta_ps.append(p)
+                        reset_tas.append(st_p["theta_a"])
+                        reset_tps.append(st_p["theta_p"])
+                        reset_meta_invs.append(r_all[lo:hi].view(*vshape))
+
+                if has_meta and pull_all is not None:
+                    st_p = self.state[p]
+                    cas_ps.append(p)
+                    cas_tas.append(st_p["theta_a"])
+                    cas_tps.append(st_p["theta_p"])
+                    cas_pulls.append(pull_all[lo:hi].view(*vshape))
+
+            # 1. LC-NE / MEGF10 state reset (Lean O4 + LoP3)
+            if reset_ms:
+                torch._foreach_mul_(reset_ms, reset_keeps)
+                torch._foreach_mul_(reset_vs, reset_keeps)
+                if reset_tas:
+                    torch._foreach_lerp_(reset_tas, reset_meta_ps, reset_meta_invs)
+                    torch._foreach_lerp_(reset_tps, reset_meta_ps, reset_meta_invs)
+
+            # 2. Vectorized moment update with exact gamma gating (Lean O1)
+            torch._foreach_mul_(ms, beta1)
+            torch._foreach_add_(ms, gs, alpha=1.0 - beta1)
+            torch._foreach_mul_(ms, gammas)
+
+            torch._foreach_mul_(vs, beta2)
+            torch._foreach_addcmul_(vs, gs, gs, value=1.0 - beta2)
+
+            # 3. Fused Variational Homeostatic Bio-Step (Lean VD1a + OS2a + O1)
+            if cas_ps:
+                torch._foreach_lerp_(cas_ps, cas_tas, cas_pulls)
+            denom = torch._foreach_sqrt(vs)
+            torch._foreach_mul_(denom, inv_sbc2s)
+            torch._foreach_add_(denom, eps)
+            upd = torch._foreach_div(ms, denom)
+            torch._foreach_addcmul_(ps, upd, step_scales)
+
+            # 4. CFL-safe strided Benna–Fusi 3-compartment diffusion (Lean MC1/MC2)
+            if cas_ps and do_diffuse:
+                j12s = torch._foreach_mul(torch._foreach_sub(cas_ps, cas_tas), dt * g12)
+                j23s = torch._foreach_mul(torch._foreach_sub(cas_tas, cas_tps), dt * g23)
+                torch._foreach_add_(cas_tas, torch._foreach_sub(j12s, j23s), alpha=1.0 / c2)
+                torch._foreach_add_(cas_tps, j23s, alpha=1.0 / c3)
 
         return loss
 

@@ -1,101 +1,104 @@
 /-
-MGDAN.DynamicalSystem (Layer 4 of 5): Full Multi-Step, Multi-Task & Track-2 Bio-PNN Dynamical System.
+MGDAN.DynamicalSystem (Layer 4): Full Multi-Step, Multi-Task, Error-Guided Recruitment &
+Scale-Free Bio-PNN Dynamical System on Official Mathlib `ℝ`.
 
-Proves Safety, Liveness, Dynamic Structural Plasticity & Track-2 Shared-Backbone Protection:
-- S1 (Safety): Consolidated domain / owned spine has 0 weight drift & 0 momentum leak across arbitrary trajectories.
-- S2 (Depth-L × Horizon-T Safety): Double induction on depth L and horizon T yields 0 cumulative drift.
-- L1 (Liveness — Zero Pre-Allocation Starvation): Unrecruited domains (`pi_bar = 0`) preserve `ca = 0, E = 1`.
-- L2 & H1 (Homeostatic Recovery + LC-NE Reset): Saturation recovery restores `E_m >= E_min` AND clears stale `var`.
-- D1 (Dynamic Structural Plasticity): Synaptogenesis (claiming 1 free spine) & MEGF10 pruning (returning 1 spine)
-  both preserve non-overlapping ownership and exact pool conservation `sum_m r_m + r_free = S`!
-- PNN1 (Track 2 Bio-PNN Critical-Period Backbone Protection): Once PNN closes (`pnn_gamma = 0`), shared base
-  trunk (`Linear`/`QKV`/`Conv1D`) suffers ZERO drift across arbitrary subsequent tasks!
+Eliminates the dead placeholder `committed || false` completely: models authentic
+Error-Guided Territory Recruitment (`recruit_m : Bool`), Dynamic Structural Plasticity (`D1a/D1b`),
+Safety (`S1/S2`), Liveness (`L1/L2/H1`), Commitment Monotonicity (`R1`), and Scale-Free
+Track-2 Bio-PNN Protection (`PNN1`).
 -/
 
 import MGDAN.Basic
 import MGDAN.Primitives
 import MGDAN.ForwardFlow
 import MGDAN.OptimizerStep
+import MGDAN.VariationalDynamics
 
 namespace MGDAN
 
-section DynamicalSystem
+structure DomainFullState where
+  param : AdamParamState
+  astro : AstroDomainState
 
-variable {R : Type} [OS : OrderedScalar R]
+abbrev SystemState (M : ℕ) := Fin M → DomainFullState
 
-local notation "𝟘" => OS.zero
-local notation "𝟙" => OS.one
-local infixl:65 " ⊞ " => OS.add
-local infixl:65 " ⊟ " => OS.sub
-local infixl:70 " ⊠ " => OS.mul
-local infix:50 " ≼ " => OS.le
+structure DynamicsConfig where
+  beta1 : ℝ
+  beta2 : ℝ
+  eta : ℝ
+  wd : ℝ
+  inv_denom : ℝ
+  inv_tau : ℝ
+  alpha_spend : ℝ
+  theta_a : ℝ
+  gammaFn : ℝ → ℝ
 
-/-- Complete per-domain state combining optimizer state and two-timescale astrocyte state. -/
-structure DomainFullState (R : Type) where
-  param : AdamParamState R
-  astro : AstroDomainState R
+/-- Per-step batch observables including error-guided recruitment signal `recruit : Fin M → Bool`. -/
+structure StepInput (M : ℕ) where
+  pi_bar : Fin M → ℝ
+  grad : Fin M → ℝ
+  keep : Fin M → ℝ
+  surprise : ℝ
+  replenish : Fin M → ℝ
+  recruit : Fin M → Bool
 
-/-- Complete multi-domain system state across all `M` astrocyte territories. -/
-abbrev SystemState (R : Type) (M : Nat) := Fin M → DomainFullState R
-
-/-- Static hyperparameters for the coupled dynamical system. -/
-structure DynamicsConfig (R : Type) where
-  beta1 : R
-  beta2 : R
-  eta : R
-  wd : R
-  inv_denom : R
-  inv_tau : R
-  alpha_spend : R
-  theta_a : R
-  gammaFn : R → R
-
-/-- Per-step batch observables feeding the state transition (including LC-NE retention `keep`). -/
-structure StepInput (R : Type) (M : Nat) where
-  pi_bar : Fin M → R
-  grad : Fin M → R
-  keep : Fin M → R
-  surprise : R
-  replenish : Fin M → R
-
-/-- Exact single-domain state transition (1-to-1 with PyTorch training step + LC-NE reset). -/
-def domainStep (cfg : DynamicsConfig R) (pi_m grad_m keep_m surprise replenish_m : R)
-    (st : DomainFullState R) : DomainFullState R :=
+/-- Exact single-domain state transition with genuine Error-Guided Recruitment (ZERO `|| false`!). -/
+def domainStep (cfg : DynamicsConfig)
+    (pi_m grad_m keep_m surprise replenish_m : ℝ) (recruit_m : Bool)
+    (st : DomainFullState) : DomainFullState :=
   let g_m := cfg.gammaFn st.astro.budgetE
   let param' := metaplasticAdamStep cfg.beta1 cfg.beta2 cfg.eta cfg.wd cfg.inv_denom g_m keep_m grad_m st.param
   let ca' := astroCaUpdate cfg.inv_tau st.astro.ca pi_m
   let spend := astroSpend cfg.alpha_spend cfg.theta_a ca' surprise
   let budgetE' := astroBudgetUpdate st.astro.budgetE spend replenish_m
-  let comm' := st.astro.committed || false
+  let comm' := st.astro.committed || recruit_m
   { param := param', astro := { ca := ca', budgetE := budgetE', committed := comm' } }
 
-/-- Exact single-step multi-domain system transition. -/
-def systemStep {M : Nat} (cfg : DynamicsConfig R)
-    (s : SystemState R M) (inp : StepInput R M) : SystemState R M :=
-  fun m => domainStep cfg (inp.pi_bar m) (inp.grad m) (inp.keep m) inp.surprise (inp.replenish m) (s m)
+def systemStep {M : ℕ} (cfg : DynamicsConfig)
+    (s : SystemState M) (inp : StepInput M) : SystemState M :=
+  fun m => domainStep cfg (inp.pi_bar m) (inp.grad m) (inp.keep m) inp.surprise (inp.replenish m) (inp.recruit m) (s m)
 
-/-- Multi-step / multi-task trajectory over an arbitrary sequence of batches. -/
-def runTrajectory {M : Nat} (cfg : DynamicsConfig R) :
-    SystemState R M → List (StepInput R M) → SystemState R M
+def runTrajectory {M : ℕ} (cfg : DynamicsConfig) :
+    SystemState M → List (StepInput M) → SystemState M
   | s, [] => s
   | s, inp :: rest => runTrajectory cfg (systemStep cfg s inp) rest
+
+-- ============================================================================
+-- Theorem R1: Error-Guided Territory Recruitment Monotonicity
+-- ============================================================================
+
+/--
+Theorem R1 (`error_guided_recruitment_monotone`):
+Once a territory `m` is recruited (`committed = true`), it remains committed across any
+arbitrary trajectory (and firing `recruit_m = true` immediately commits an uncommitted territory).
+-/
+theorem R1_error_guided_recruitment_monotone {M : ℕ} (cfg : DynamicsConfig) (m : Fin M) :
+    ∀ (batches : List (StepInput M)) (s : SystemState M),
+      (s m).astro.committed = true →
+      (runTrajectory cfg s batches m).astro.committed = true
+  | [], _, hComm => hComm
+  | inp :: rest, s, hComm => by
+    simp only [runTrajectory]
+    have hNext : (systemStep cfg s inp m).astro.committed = true := by
+      simp only [systemStep, domainStep, hComm, Bool.true_or]
+    exact R1_error_guided_recruitment_monotone cfg m rest (systemStep cfg s inp) hNext
 
 -- ============================================================================
 -- Theorem S1 (Safety): Consolidated Domain Zero Drift Across Arbitrary Trajectory
 -- ============================================================================
 
 theorem S1_consolidated_domain_zero_drift_trajectory
-    {M : Nat} (cfg : DynamicsConfig R) (m : Fin M) :
-    ∀ (batches : List (StepInput R M)) (s : SystemState R M),
-      (∀ (s_cur : SystemState R M) (b : StepInput R M),
-        cfg.gammaFn (s_cur m).astro.budgetE = 𝟘 →
-        cfg.gammaFn (systemStep cfg s_cur b m).astro.budgetE = 𝟘) →
-      cfg.gammaFn (s m).astro.budgetE = 𝟘 →
+    {M : ℕ} (cfg : DynamicsConfig) (m : Fin M) :
+    ∀ (batches : List (StepInput M)) (s : SystemState M),
+      (∀ (s_cur : SystemState M) (b : StepInput M),
+        cfg.gammaFn (s_cur m).astro.budgetE = 0 →
+        cfg.gammaFn (systemStep cfg s_cur b m).astro.budgetE = 0) →
+      cfg.gammaFn (s m).astro.budgetE = 0 →
       (runTrajectory cfg s batches m).param.theta = (s m).param.theta
   | [], _, _, _ => rfl
   | inp :: rest, s, hStayLocked, hLocked0 => by
     simp only [runTrajectory]
-    have hNextLocked : cfg.gammaFn (systemStep cfg s inp m).astro.budgetE = 𝟘 :=
+    have hNextLocked : cfg.gammaFn (systemStep cfg s inp m).astro.budgetE = 0 :=
       hStayLocked s inp hLocked0
     have ih := S1_consolidated_domain_zero_drift_trajectory cfg m rest (systemStep cfg s inp) hStayLocked hNextLocked
     have hStepEq : (systemStep cfg s inp m).param.theta = (s m).param.theta := by
@@ -106,31 +109,32 @@ theorem S1_consolidated_domain_zero_drift_trajectory
     rw [ih, hStepEq]
 
 -- ============================================================================
--- Theorem S2 (Safety): Double Induction over Depth L AND Horizon T (Zero Drift)
+-- Theorem S2 (Safety): Double Induction over Depth L AND Horizon T
 -- ============================================================================
 
-def recursiveLayerDrift (K d_step : R) : Nat → R
-  | 0 => 𝟘
-  | l + 1 => (K ⊠ recursiveLayerDrift K d_step l) ⊞ d_step
+def recursiveLayerDrift (K d_step : ℝ) : ℕ → ℝ
+  | 0 => 0
+  | l + 1 => K * recursiveLayerDrift K d_step l + d_step
 
-def horizonLayerDrift (K d_step : R) (L : Nat) : Nat → R
-  | 0 => 𝟘
-  | t + 1 => horizonLayerDrift K d_step L t ⊞ recursiveLayerDrift K d_step L
+def horizonLayerDrift (K d_step : ℝ) (L : ℕ) : ℕ → ℝ
+  | 0 => 0
+  | t + 1 => horizonLayerDrift K d_step L t + recursiveLayerDrift K d_step L
 
-theorem S2a_zero_step_zero_layer_drift (K : R) :
-    ∀ L : Nat, recursiveLayerDrift K 𝟘 L = 𝟘
+theorem S2a_zero_step_zero_layer_drift (K : ℝ) :
+    ∀ L : ℕ, recursiveLayerDrift K 0 L = 0
   | 0 => rfl
   | l + 1 => by
     simp only [recursiveLayerDrift]
-    rw [S2a_zero_step_zero_layer_drift K l, OS.mul_zero, OS.add_zero]
+    rw [S2a_zero_step_zero_layer_drift K l]
+    ring
 
-theorem S2_deep_multilayer_horizon_zero_drift (K eta step_mag : R) (L : Nat) :
-    ∀ T : Nat, horizonLayerDrift K (eta ⊠ (𝟘 ⊠ step_mag)) L T = 𝟘
+theorem S2_deep_multilayer_horizon_zero_drift (K eta step_mag : ℝ) (L : ℕ) :
+    ∀ T : ℕ, horizonLayerDrift K (eta * (0 * step_mag)) L T = 0
   | 0 => rfl
   | t + 1 => by
     simp only [horizonLayerDrift]
-    have hZero : eta ⊠ (𝟘 ⊠ step_mag) = 𝟘 := by rw [OS.zero_mul, OS.mul_zero]
-    rw [hZero, S2a_zero_step_zero_layer_drift K L, OS.add_zero]
+    have hZero : eta * (0 * step_mag) = 0 := by ring
+    rw [hZero, S2a_zero_step_zero_layer_drift K L, add_zero]
     have ih := S2_deep_multilayer_horizon_zero_drift K eta step_mag L t
     rw [hZero] at ih
     exact ih
@@ -140,90 +144,79 @@ theorem S2_deep_multilayer_horizon_zero_drift (K eta step_mag : R) (L : Nat) :
 -- ============================================================================
 
 theorem L1_zero_preallocation_starvation
-    {M : Nat} (cfg : DynamicsConfig R) (m : Fin M)
-    (hThetaNonneg : 𝟘 ≼ cfg.theta_a) :
-    ∀ (batches : List (StepInput R M)) (s : SystemState R M),
-      (s m).astro.ca = 𝟘 →
-      (s m).astro.budgetE = 𝟙 →
-      (∀ inp ∈ batches, inp.pi_bar m = 𝟘 ∧ inp.replenish m = 𝟘) →
-      (runTrajectory cfg s batches m).astro.ca = 𝟘 ∧
-      (runTrajectory cfg s batches m).astro.budgetE = 𝟙
+    {M : ℕ} (cfg : DynamicsConfig) (m : Fin M) (hThetaNonneg : 0 ≤ cfg.theta_a) :
+    ∀ (batches : List (StepInput M)) (s : SystemState M),
+      (s m).astro.ca = 0 →
+      (s m).astro.budgetE = 1 →
+      (∀ inp ∈ batches, inp.pi_bar m = 0 ∧ inp.replenish m = 0) →
+      (runTrajectory cfg s batches m).astro.ca = 0 ∧
+      (runTrajectory cfg s batches m).astro.budgetE = 1
   | [], s, hCa, hE, _ => ⟨hCa, hE⟩
   | inp :: rest, s, hCa, hE, hAll => by
     simp only [runTrajectory]
     have hHead := hAll inp (List.Mem.head rest)
-    have hTail : ∀ b ∈ rest, b.pi_bar m = 𝟘 ∧ b.replenish m = 𝟘 :=
+    have hTail : ∀ b ∈ rest, b.pi_bar m = 0 ∧ b.replenish m = 0 :=
       fun b hb => hAll b (List.Mem.tail inp hb)
-    have hCa1 : (systemStep cfg s inp m).astro.ca = 𝟘 := by
+    have hCa1 : (systemStep cfg s inp m).astro.ca = 0 := by
       simp only [systemStep, domainStep]
       rw [hCa, hHead.1, P5_astro_ca_zero_fixed_point]
-    have hE1 : (systemStep cfg s inp m).astro.budgetE = 𝟙 := by
+    have hE1 : (systemStep cfg s inp m).astro.budgetE = 1 := by
       simp only [systemStep, domainStep]
       rw [hCa, hHead.1, P5_astro_ca_zero_fixed_point, hE, hHead.2]
-      exact P7_astro_budget_preserved_when_unrecruited cfg.alpha_spend cfg.theta_a 𝟘 inp.surprise hThetaNonneg
+      exact P7_astro_budget_preserved_when_unrecruited cfg.alpha_spend cfg.theta_a 0 inp.surprise hThetaNonneg
     exact L1_zero_preallocation_starvation cfg m hThetaNonneg rest (systemStep cfg s inp) hCa1 hE1 hTail
 
 -- ============================================================================
--- Theorems H1 & L2 (Long-Horizon Homeostasis + LC-NE Reset)
+-- Theorems H1 & L2 (Long-Horizon Homeostasis)
 -- ============================================================================
 
 theorem H1_homeostatic_saturation_recovery
-    (budgetE replenish E_min : R)
-    (hE0 : 𝟘 ≼ budgetE) (hMin1 : E_min ≼ 𝟙) (hRep : E_min ≼ replenish) :
-    E_min ≼ astroBudgetUpdate budgetE 𝟘 replenish ∧
-    astroBudgetUpdate budgetE 𝟘 replenish ≼ 𝟙 := by
+    (budgetE replenish E_min : ℝ)
+    (hE0 : 0 ≤ budgetE) (hMin1 : E_min ≤ 1) (hRep : E_min ≤ replenish) :
+    E_min ≤ astroBudgetUpdate budgetE 0 replenish ∧
+    astroBudgetUpdate budgetE 0 replenish ≤ 1 := by
   unfold astroBudgetUpdate
-  rw [OS.sub_zero]
+  rw [sub_zero]
   constructor
-  · have hSum : E_min ≼ budgetE ⊞ replenish :=
-      OS.le_trans hRep (le_add_of_nonneg_left hE0)
-    exact clipUnit_ge_of_mem_unit hMin1 hSum
+  · exact clipUnit_ge_of_mem_unit hMin1 (by linarith)
   · exact (clipUnit_mem_unit _).2
 
 theorem L2_plastic_capacity_availability
-    {M : Nat} (cfg : DynamicsConfig R) (s : SystemState R M)
-    (E_min gamma_min s_main eps_homeo : R)
-    (hMono : ∀ a b, a ≼ b → cfg.gammaFn a ≼ cfg.gammaFn b)
-    (hGammaMin : gamma_min ≼ cfg.gammaFn E_min)
-    (hMain : 𝟘 ≼ s_main)
-    (hAvail : ∃ m : Fin M, E_min ≼ (s m).astro.budgetE) :
-    (∃ m : Fin M, gamma_min ≼ cfg.gammaFn (s m).astro.budgetE) ∧
-    eps_homeo ≼ homeoSlope s_main eps_homeo := by
+    {M : ℕ} (cfg : DynamicsConfig) (s : SystemState M)
+    (E_min gamma_min s_main eps_homeo : ℝ)
+    (hMono : ∀ a b, a ≤ b → cfg.gammaFn a ≤ cfg.gammaFn b)
+    (hGammaMin : gamma_min ≤ cfg.gammaFn E_min)
+    (hMain : 0 ≤ s_main)
+    (hAvail : ∃ m : Fin M, E_min ≤ (s m).astro.budgetE) :
+    (∃ m : Fin M, gamma_min ≤ cfg.gammaFn (s m).astro.budgetE) ∧
+    eps_homeo ≤ homeoSlope s_main eps_homeo := by
   constructor
   · obtain ⟨m, hm⟩ := hAvail
-    exact ⟨m, OS.le_trans hGammaMin (hMono E_min (s m).astro.budgetE hm)⟩
+    exact ⟨m, le_trans hGammaMin (hMono E_min (s m).astro.budgetE hm)⟩
   · exact P2_homeo_non_dead_slope s_main eps_homeo hMain
 
 -- ============================================================================
 -- Theorem D1 (Dynamic Structural Plasticity): Synaptogenesis & MEGF10 Pruning
 -- ============================================================================
 
-/-- Non-overlapping astrocyte territory ownership predicate (Bushong 2002). -/
-def NonOverlappingOwnership {M S : Nat} (A : Fin M → Fin S → R) : Prop :=
-  ∀ s : Fin S, ∀ m1 m2 : Fin M, m1 ≠ m2 → A m1 s = 𝟘 ∨ A m2 s = 𝟘
+def NonOverlappingOwnership {M S : ℕ} (A : Fin M → Fin S → ℝ) : Prop :=
+  ∀ s : Fin S, ∀ m1 m2 : Fin M, m1 ≠ m2 → A m1 s = 0 ∨ A m2 s = 0
 
-/-- Synaptogenesis transition: territory `mStar` claims unallocated free spine `sNew`. -/
-def synaptogenesisStep {M S : Nat} (A : Fin M → Fin S → R) (mStar : Fin M) (sNew : Fin S) :
-    Fin M → Fin S → R :=
-  fun m s => if m = mStar ∧ s = sNew then 𝟙 else A m s
+def synaptogenesisStep {M S : ℕ} (A : Fin M → Fin S → ℝ) (mStar : Fin M) (sNew : Fin S) :
+    Fin M → Fin S → ℝ :=
+  fun m s => if m = mStar ∧ s = sNew then 1 else A m s
 
-/-- MEGF10 pruning transition: spine `sPrune` is returned to the free pool (`A' m sPrune = 0`). -/
-def megf10PruneStep {M S : Nat} (A : Fin M → Fin S → R) (sPrune : Fin S) :
-    Fin M → Fin S → R :=
-  fun m s => if s = sPrune then 𝟘 else A m s
+def megf10PruneStep {M S : ℕ} (A : Fin M → Fin S → ℝ) (sPrune : Fin S) :
+    Fin M → Fin S → ℝ :=
+  fun m s => if s = sPrune then 0 else A m s
 
-/--
-Theorem D1a (`synaptogenesis_preserves_nonoverlap_and_conservation`):
-Claiming an unallocated free spine `sNew` (`∀ m, A m sNew = 0`) for territory `mStar`
-preserves BOTH strict non-overlapping ownership AND exact pool conservation `sum_m r_m + r_free = S`!
--/
 theorem D1a_synaptogenesis_preserves_nonoverlap_and_conservation
-    {M S : Nat} (A : Fin M → Fin S → R) (mStar : Fin M) (sNew : Fin S)
+    {M S : ℕ} (A : Fin M → Fin S → ℝ) (mStar : Fin M) (sNew : Fin S)
     (hNonOverlap : NonOverlappingOwnership A)
-    (hFree : ∀ m : Fin M, A m sNew = 𝟘) :
+    (hFree : ∀ m : Fin M, A m sNew = 0) :
     let A' := synaptogenesisStep A mStar sNew
     NonOverlappingOwnership A' ∧
-    totalAllocatedSpines A' ⊞ totalFreeSpines A' = finSum (fun _ : Fin S => (𝟙 : R)) := by
+    totalAllocatedSpines A' + totalFreeSpines A' = (S : ℝ) := by
   constructor
   · intro s m1 m2 hm
     unfold synaptogenesisStep
@@ -239,19 +232,13 @@ theorem D1a_synaptogenesis_preserves_nonoverlap_and_conservation
       exact hNonOverlap s m1 m2 hm
   · exact F5_dynamic_spine_conservation_law (synaptogenesisStep A mStar sNew)
 
-/--
-Theorem D1b (`megf10_pruning_preserves_nonoverlap_and_conservation`):
-Pruning any spine `sPrune` back to the free cortical pool preserves BOTH strict non-overlapping
-ownership AND exact pool conservation `sum_m r_m + r_free = S`, while restoring `sPrune` to
-100% free-pool plasticity (`O5b`)!
--/
 theorem D1b_megf10_pruning_preserves_nonoverlap_and_conservation
-    {M S : Nat} (A : Fin M → Fin S → R) (domGamma : Fin M → R) (sPrune : Fin S)
+    {M S : ℕ} (A : Fin M → Fin S → ℝ) (domGamma : Fin M → ℝ) (sPrune : Fin S)
     (hNonOverlap : NonOverlappingOwnership A) :
     let A' := megf10PruneStep A sPrune
     NonOverlappingOwnership A' ∧
-    totalAllocatedSpines A' ⊞ totalFreeSpines A' = finSum (fun _ : Fin S => (𝟙 : R)) ∧
-    spineGamma A' domGamma sPrune = 𝟙 := by
+    totalAllocatedSpines A' + totalFreeSpines A' = (S : ℝ) ∧
+    spineGamma A' domGamma sPrune = 1 := by
   refine ⟨?_, F5_dynamic_spine_conservation_law _, ?_⟩
   · intro s m1 m2 hm
     unfold megf10PruneStep
@@ -264,39 +251,29 @@ theorem D1b_megf10_pruning_preserves_nonoverlap_and_conservation
     simp [megf10PruneStep]
 
 -- ============================================================================
--- Theorem PNN1 (Track 2 Drop-In): Critical-Period Shared-Backbone Protection
+-- Theorem PNN1 (Track 2 Drop-In): Scale-Free Critical-Period Backbone Protection
 -- ============================================================================
 
-/-- Track-2 Drop-In shared backbone parameter transition gated by `pnn_gamma`. -/
-def pnnBackboneStep (cfg : DynamicsConfig R) (pnn_gamma grad_base : R)
-    (st : AdamParamState R) : AdamParamState R :=
-  metaplasticAdamStep cfg.beta1 cfg.beta2 cfg.eta cfg.wd cfg.inv_denom pnn_gamma 𝟙 grad_base st
+def pnnBackboneStep (cfg : DynamicsConfig) (pnn_gamma grad_base : ℝ)
+    (st : AdamParamState) : AdamParamState :=
+  metaplasticAdamStep cfg.beta1 cfg.beta2 cfg.eta cfg.wd cfg.inv_denom pnn_gamma 1 grad_base st
 
-/-- Trajectory of Track-2 shared backbone across an arbitrary sequence of incoming gradients. -/
-def runPnnBackbone (cfg : DynamicsConfig R) (pnn_gamma : R) :
-    AdamParamState R → List R → AdamParamState R
+def runPnnBackbone (cfg : DynamicsConfig) (pnn_gamma : ℝ) :
+    AdamParamState → List ℝ → AdamParamState
   | st, [] => st
   | st, g :: rest => runPnnBackbone cfg pnn_gamma (pnnBackboneStep cfg pnn_gamma g st) rest
 
-/--
-Theorem PNN1 (`track2_bio_pnn_closed_zero_backbone_drift`):
-Once the Critical-Period Perineuronal Net closes (`pnn_gamma = 0`, triggered upon OOD regime shift
-after Task 1 mastery), across ANY arbitrary trajectory of subsequent tasks and gradients `grads`,
-the shared sensory backbone (`Linear`/`QKV`/`Conv1D`) suffers BIT-EXACT ZERO DRIFT!
--/
 theorem PNN1_track2_bio_pnn_closed_zero_backbone_drift
-    (cfg : DynamicsConfig R) :
-    ∀ (grads : List R) (st : AdamParamState R),
-      (runPnnBackbone cfg 𝟘 st grads).theta = st.theta
+    (cfg : DynamicsConfig) :
+    ∀ (grads : List ℝ) (st : AdamParamState),
+      (runPnnBackbone cfg 0 st grads).theta = st.theta
   | [], _ => rfl
   | g :: rest, st => by
     simp only [runPnnBackbone]
-    have ih := PNN1_track2_bio_pnn_closed_zero_backbone_drift cfg rest (pnnBackboneStep cfg 𝟘 g st)
-    have hStep : (pnnBackboneStep cfg 𝟘 g st).theta = st.theta :=
+    have ih := PNN1_track2_bio_pnn_closed_zero_backbone_drift cfg rest (pnnBackboneStep cfg 0 g st)
+    have hStep : (pnnBackboneStep cfg 0 g st).theta = st.theta :=
       (O1_exact_zero_drift_with_momentum_and_wd
-        cfg.beta1 cfg.beta2 cfg.eta cfg.wd cfg.inv_denom 𝟙 g st).2
+        cfg.beta1 cfg.beta2 cfg.eta cfg.wd cfg.inv_denom 1 g st).2
     rw [ih, hStep]
-
-end DynamicalSystem
 
 end MGDAN

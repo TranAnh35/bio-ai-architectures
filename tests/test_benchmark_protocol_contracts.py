@@ -156,3 +156,38 @@ def test_smart_cache_skips_unchanged_and_invalidates_on_cfg_change() -> None:
         _save_cached_run(tmp, "track1a", "full", 0, "DenseMLP", fp1, {"iid_acc": 0.91})
         assert _load_cached_run(tmp, "track1a", "full", 0, "DenseMLP", fp1) == {"iid_acc": 0.91}
         assert _load_cached_run(tmp, "track1a", "full", 0, "DenseMLP", fp2) is None
+
+
+def test_benchmark_audit_fixes_pure_timing_memory_and_no_placeholder_gate2() -> None:
+    """Verify benchmark audit fixes: pure train ms/step + consolidation_ms, packed opt memory, no placeholder Gate 2."""
+    from pathlib import Path
+    from src.candidate1_mgdan.diagnostics import compute_total_memory_kb
+    from src.candidate1_mgdan.models_native import TripartiteMGDANNet
+    from src.candidate1_mgdan.protocols import eval_static_iid
+
+    # 1. Pure train timing + separate consolidation_ms
+    torch.manual_seed(7)
+    X_tr = torch.randn(32, 16)
+    y_tr = torch.randint(0, 4, (32,))
+    X_te = torch.randn(16, 16)
+    y_te = torch.randint(0, 4, (16,))
+    net = TripartiteMGDANNet(d_in=16, d_model=16, d_out=4, num_layers=2, num_territories=4, top_k=2)
+    res = eval_static_iid(net, X_tr, y_tr, X_te, y_te, epochs=1, batch_size=16, lr=1e-2)
+    assert "consolidation_ms" in res and res["consolidation_ms"] >= 0.0
+
+    # 2. Packed optimizer memory bytes accounted honestly in compute_total_memory_kb
+    opt = net.build_optimizer(lr=1e-2, weight_decay=1e-4)
+    net.train()
+    loss = torch.nn.functional.cross_entropy(net(X_tr[:16]), y_tr[:16])
+    loss.backward()
+    opt.step()
+    assert opt.extra_memory_bytes() > 0
+    mem = compute_total_memory_kb(net, opt)
+    assert mem["opt_and_grad_kb"] > opt.extra_memory_bytes() / 1024.0
+
+    # 3. Zero fake {"placeholder": 0.01} in runner.py & valid Colab notebook JSON
+    runner_src = (Path(__file__).resolve().parent.parent / "src" / "candidate1_mgdan" / "runner.py").read_text(encoding="utf-8")
+    assert '"placeholder": 0.01' not in runner_src
+    import json
+    nb = json.load((Path(__file__).resolve().parent.parent / "notebooks" / "mgdan_colab_benchmarks.ipynb").open(encoding="utf-8"))
+    assert len(nb["cells"]) == 9

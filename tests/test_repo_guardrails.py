@@ -12,15 +12,23 @@ Mechanically enforces:
 
 from __future__ import annotations
 
+import ast
 import inspect
 import re
+import textwrap
 from pathlib import Path
 
 import torch
 
-from src.candidate1_mgdan import diagnostics
+from src.candidate1_mgdan import diagnostics, protocols
 from src.candidate1_mgdan.models_native import TripartiteMGDANNet
-from src.candidate1_mgdan.syncytium import TripartiteAstrocyteSyncytium
+from src.candidate1_mgdan.syncytium import (
+    AstrocyticAssociativeReadout,
+    DynamicSpineSyncytiumLayer,
+    HomeostaticCascadeOptimizer,
+    MetaplasticAdamW,
+    TripartiteAstrocyteSyncytium,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -43,26 +51,56 @@ def test_rule8_no_versioned_duplicate_modules_in_src() -> None:
 
 
 def test_rule10_lean4_zero_sorry_zero_custom_axioms_and_all_imported() -> None:
-    """Lean 4 files must have 0 sorry/admit, 0 custom axioms, and full import coverage."""
+    """Lean 4 + Mathlib files must have 0 sorry/admit, 0 custom axioms, 0 dead placeholders,
+    use official Mathlib ℝ (no toy OrderedScalar), and import all Level 2-3 modules."""
     formal_root = REPO_ROOT / "formal" / "mgdan"
+    lakefile = (formal_root / "lakefile.toml").read_text(encoding="utf-8")
+    assert 'name = "mathlib"' in lakefile, "formal/mgdan/lakefile.toml must depend on official Mathlib"
+
     root_lean = formal_root / "MGDAN.lean"
     mod_dir = formal_root / "MGDAN"
     lean_files = [root_lean] + sorted(mod_dir.glob("*.lean"))
     assert len(lean_files) > 1
 
-    sorry_hits, axiom_hits = [], []
+    sorry_hits, axiom_hits, placeholder_hits, toy_ring_hits = [], [], [], []
     for lf in lean_files:
         cleaned = _strip_lean_comments(lf.read_text(encoding="utf-8"))
+        rel = str(lf.relative_to(REPO_ROOT))
         if re.search(r"\b(sorry|admit)\b", cleaned):
-            sorry_hits.append(str(lf.relative_to(REPO_ROOT)))
+            sorry_hits.append(rel)
         if re.search(r"^\s*axiom\b", cleaned, flags=re.MULTILINE):
-            axiom_hits.append(str(lf.relative_to(REPO_ROOT)))
+            axiom_hits.append(rel)
+        if re.search(r"\|\|\s*false\b|&&\s*true\b", cleaned):
+            placeholder_hits.append(rel)
+        if re.search(r"\bclass\s+OrderedScalar\b", cleaned):
+            toy_ring_hits.append(rel)
     assert not sorry_hits, f"Lean 4 sorry/admit found in: {sorry_hits}"
     assert not axiom_hits, f"Custom Lean 4 axiom found in: {axiom_hits}"
+    assert not placeholder_hits, f"Dead placeholder boolean logic found in Lean: {placeholder_hits}"
+    assert not toy_ring_hits, f"Custom toy OrderedScalar ring forbidden; use Mathlib ℝ: {toy_ring_hits}"
+
+    basic_cleaned = _strip_lean_comments((mod_dir / "Basic.lean").read_text(encoding="utf-8"))
+    assert "import Mathlib" in basic_cleaned, "MGDAN/Basic.lean must import Mathlib"
+
+    prim_cleaned = _strip_lean_comments((mod_dir / "Primitives.lean").read_text(encoding="utf-8"))
+    assert "hSubAdd" not in prim_cleaned, "Tautological cancellation hypothesis hSubAdd forbidden on Mathlib ℝ"
 
     root_text = _strip_lean_comments(root_lean.read_text(encoding="utf-8"))
     missing = [f"import MGDAN.{lf.stem}" for lf in sorted(mod_dir.glob("*.lean")) if f"import MGDAN.{lf.stem}" not in root_text]
     assert not missing, f"Lean modules missing from MGDAN.lean: {missing}"
+
+    for required_mod in (
+        "Expressivity",
+        "MemoryGeometry",
+        "HigherOrderMemory",
+        "VariationalDynamics",
+        "MultiTimescaleCascade",
+        "PlasticityStability",
+        "ContractionDynamics",
+        "OptimizationAndScaling",
+    ):
+        assert (mod_dir / f"{required_mod}.lean").is_file(), f"Missing Level 2-4 Lean module: {required_mod}.lean"
+        assert f"import MGDAN.{required_mod}" in root_text, f"{required_mod} not imported in MGDAN.lean"
 
 
 def test_rule3_auxiliary_buffers_included_in_memory_footprint() -> None:
@@ -95,9 +133,58 @@ def test_always_loaded_rules_size_budget() -> None:
 
 
 def test_tripartite_zero_item_in_route() -> None:
-    """Mechanically enforce zero .item() CUDA syncs inside TripartiteAstrocyteSyncytium hot routing."""
-    for fn in (TripartiteAstrocyteSyncytium.route, TripartiteAstrocyteSyncytium._vectorized_key_update):
-        assert ".item()" not in inspect.getsource(fn), f"Forbidden .item() CUDA sync in {fn.__qualname__}"
+    """Mechanically enforce zero host-device sync calls (.item/.tolist/.cpu/.numpy) across ALL hot paths."""
+    forbidden_syncs = {"item", "tolist", "cpu", "numpy"}
+    for fn in (
+        DynamicSpineSyncytiumLayer.route,
+        DynamicSpineSyncytiumLayer._vectorized_key_update,
+        DynamicSpineSyncytiumLayer.forward,
+        DynamicSpineSyncytiumLayer.post_step_update,
+        AstrocyticAssociativeReadout.forward,
+        MetaplasticAdamW.step,
+        HomeostaticCascadeOptimizer.step,
+        protocols._train_step,
+    ):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        sync_calls = [
+            (node.lineno, node.func.attr)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in forbidden_syncs
+        ]
+        assert not sync_calls, f"Forbidden host-device sync in {fn.__qualname__}: {sync_calls}"
+
+
+def test_no_deprecated_or_unvectorized_hot_path_patterns() -> None:
+    """Mechanically enforce modern vectorized PyTorch (zero legacy .data/Variable & zero Python loops in hot layer ops)."""
+    for rel in ("syncytium.py", "models_native.py", "models_dropin.py"):
+        src_path = REPO_ROOT / "src" / "candidate1_mgdan" / rel
+        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        legacy_hits = [
+            (node.lineno, ".data")
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute) and node.attr == "data"
+        ]
+        var_hits = [
+            (node.lineno, "Variable")
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and ((isinstance(node.func, ast.Name) and node.func.id == "Variable")
+                 or (isinstance(node.func, ast.Attribute) and node.func.attr == "Variable"))
+        ]
+        assert not legacy_hits, f"Deprecated .data access in {rel}: {legacy_hits}"
+        assert not var_hits, f"Deprecated torch.autograd.Variable in {rel}: {var_hits}"
+
+    for fn in (
+        DynamicSpineSyncytiumLayer.route,
+        DynamicSpineSyncytiumLayer._vectorized_key_update,
+        DynamicSpineSyncytiumLayer.forward,
+        DynamicSpineSyncytiumLayer.post_step_update,
+    ):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        for_loops = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.For)]
+        assert not for_loops, f"Unvectorized Python for-loop in hot path {fn.__qualname__} at lines {for_loops}"
 
 
 def test_tripartite_eval_ignores_targets_bit_exact() -> None:

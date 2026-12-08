@@ -26,19 +26,34 @@ from .models_native import ContinualModelBase, _ResNet1DBlock
 from .syncytium import (
     AstrocyticAssociativeReadout,
     DynamicSpineSyncytiumLayer,
+    HomeostaticCascadeOptimizer,
     MetaplasticAdamW,
 )
 
 
 class _BioPNNMixin(ContinualModelBase):
-    """Shared OOD-Gated Critical-Period Bio-PNN state machine (1-to-1 with Lean `PNN1`, ZERO `.item()`)."""
+    """Scale-Free OOD-Gated Critical-Period Bio-PNN state machine (1-to-1 with Lean `PNN1` + `VD2`, ZERO `.item()`).
 
-    def _init_pnn(self, enable_pnn: bool, mastery_thresh: float = 0.45, shift_delta: float = 0.75) -> None:
+    Eliminates dataset-specific hard loss thresholds (`0.45`, `0.85`, `0.35`): uses dimensionless
+    positive-scale-invariant ratios `pnn_loss_min / pnn_loss_init < mastery_ratio` and
+    `loss_cur / pnn_loss_min > shift_ratio` (Lean `VD2_scale_free_pnn_closure_invariance`).
+    """
+
+    uses_endogenous_clock: bool = True
+
+    def _init_pnn(
+        self,
+        enable_pnn: bool,
+        mastery_ratio: float = 0.45,
+        shift_ratio: float = 2.5,
+    ) -> None:
         self._enable_pnn = enable_pnn
-        self._pnn_mastery_thresh = mastery_thresh
-        self._pnn_shift_delta = shift_delta
-        self.register_buffer("pnn_loss_slow", torch.tensor(2.0))
-        self.register_buffer("pnn_loss_min", torch.tensor(2.0))
+        self._pnn_mastery_ratio = mastery_ratio
+        self._pnn_shift_ratio = shift_ratio
+        self.register_buffer("pnn_loss_init", torch.tensor(0.0))
+        self.register_buffer("pnn_loss_slow", torch.tensor(0.0))
+        self.register_buffer("pnn_loss_min", torch.tensor(0.0))
+        self.register_buffer("pnn_initialized", torch.tensor(0.0))
         self.register_buffer("pnn_gamma", torch.ones(1))
         self.register_buffer("pnn_reset", torch.zeros(1))
 
@@ -53,14 +68,23 @@ class _BioPNNMixin(ContinualModelBase):
         if isinstance(loss_val, torch.Tensor):
             l_t = loss_val.detach().to(device=self.pnn_loss_slow.device, dtype=self.pnn_loss_slow.dtype)
         else:
-            l_t = torch.tensor(float(loss_val), device=self.pnn_loss_slow.device, dtype=self.pnn_loss_slow.dtype)
-        self.pnn_loss_slow.mul_(0.9).add_(0.1 * l_t)
-        self.pnn_loss_min.copy_(torch.minimum(self.pnn_loss_min, self.pnn_loss_slow))
+            l_t = self.pnn_loss_slow.new_tensor(float(loss_val))
+
+        is_init = self.pnn_initialized > 0.5
+        self.pnn_loss_init.copy_(torch.where(is_init, self.pnn_loss_init, l_t.clamp(min=1e-6)))
+        slow_next = torch.where(is_init, 0.9 * self.pnn_loss_slow + 0.1 * l_t, l_t)
+        self.pnn_loss_slow.copy_(slow_next)
+        min_next = torch.where(is_init, torch.minimum(self.pnn_loss_min, slow_next), l_t.clamp(min=1e-6))
+        self.pnn_loss_min.copy_(min_next)
+        self.pnn_initialized.fill_(1.0)
+
         if self._enable_pnn:
-            # Close PNN ONLY after initial mastery + sudden regime shift (stays 1.0 throughout Static IID!)
-            regime_shift = (self.pnn_loss_min < self._pnn_mastery_thresh) & (
-                l_t > self.pnn_loss_min + self._pnn_shift_delta
-            )
+            # Exact Lean VD2 scale-free ratios: invariant to multiplying ALL losses by any alpha > 0!
+            base_min = self.pnn_loss_min.clamp(min=1e-6)
+            base_init = self.pnn_loss_init.clamp(min=1e-6)
+            mastered = (base_min / base_init) < self._pnn_mastery_ratio
+            shifted = (l_t / base_min) > self._pnn_shift_ratio
+            regime_shift = is_init & mastered & shifted
             self.pnn_gamma.copy_(torch.where(regime_shift, torch.zeros_like(self.pnn_gamma), self.pnn_gamma))
 
 
@@ -135,7 +159,7 @@ class MLPWithAstrocyte(_BioPNNMixin):
             glia_weight=0.65,
             use_associative_eval=use_astrocyte and use_metabolic_gate,
         )
-        self._init_pnn(enable_pnn=use_astrocyte and use_metabolic_gate, mastery_thresh=0.45, shift_delta=0.75)
+        self._init_pnn(enable_pnn=use_astrocyte and use_metabolic_gate, mastery_ratio=0.45, shift_ratio=2.5)
         self.syncytium = self.astro_blocks[0]
         self.layers = list(self.astro_blocks)
         self._last_h: Optional[torch.Tensor] = None
@@ -160,8 +184,15 @@ class MLPWithAstrocyte(_BioPNNMixin):
             for p in base_params:
                 gamma_map[id(p)] = self.get_pnn_gamma
                 reset_map[id(p)] = self.get_pnn_reset
-        return MetaplasticAdamW(
-            self.parameters(), lr=lr, weight_decay=weight_decay, gamma_map=gamma_map, reset_map=reset_map
+        local_decay_k = 3e-4 if weight_decay > 0.0 else 0.0
+        return HomeostaticCascadeOptimizer(
+            self.parameters(),
+            lr=lr,
+            omega_scale=0.05,
+            cascade_stride=4,
+            local_decay_k=local_decay_k,
+            gamma_map=gamma_map,
+            reset_map=reset_map,
         )
 
     def encode_glia(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -292,8 +323,8 @@ class TransformerWithAstrocyte(_BioPNNMixin):
             glia_weight=0.65,
             use_associative_eval=use_astrocyte and use_metabolic_gate,
         )
-        # NLP 20NG cross-entropy has higher mastery floor (~0.75) than vision -> calibrated mastery_thresh
-        self._init_pnn(enable_pnn=use_astrocyte and use_metabolic_gate, mastery_thresh=0.85, shift_delta=0.80)
+        # Scale-free Bio-PNN (Lean VD2): exact same dimensionless ratio across Vision, NLP 20NG & HAR!
+        self._init_pnn(enable_pnn=use_astrocyte and use_metabolic_gate, mastery_ratio=0.45, shift_ratio=2.5)
         self.syncytium = self.astro_blocks[0]
         self.layers = list(self.astro_blocks)
         self._last_h: Optional[torch.Tensor] = None
@@ -315,8 +346,15 @@ class TransformerWithAstrocyte(_BioPNNMixin):
             for p in base_params:
                 gamma_map[id(p)] = self.get_pnn_gamma
                 reset_map[id(p)] = self.get_pnn_reset
-        return MetaplasticAdamW(
-            self.parameters(), lr=lr, weight_decay=weight_decay, gamma_map=gamma_map, reset_map=reset_map
+        local_decay_k = 3e-4 if weight_decay > 0.0 else 0.0
+        return HomeostaticCascadeOptimizer(
+            self.parameters(),
+            lr=lr,
+            omega_scale=0.05,
+            cascade_stride=4,
+            local_decay_k=local_decay_k,
+            gamma_map=gamma_map,
+            reset_map=reset_map,
         )
 
     def encode_glia(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -450,7 +488,7 @@ class ResNet1DWithAstrocyte(_BioPNNMixin):
             glia_weight=0.65,
             use_associative_eval=use_astrocyte and use_metabolic_gate,
         )
-        self._init_pnn(enable_pnn=use_astrocyte and use_metabolic_gate, mastery_thresh=0.35, shift_delta=0.75)
+        self._init_pnn(enable_pnn=use_astrocyte and use_metabolic_gate, mastery_ratio=0.45, shift_ratio=2.5)
         self.syncytium = self.astro_blocks[0]
         self.layers = list(self.astro_blocks)
         self._last_h: Optional[torch.Tensor] = None
@@ -470,8 +508,15 @@ class ResNet1DWithAstrocyte(_BioPNNMixin):
                 for p in m.parameters():
                     gamma_map[id(p)] = self.get_pnn_gamma
                     reset_map[id(p)] = self.get_pnn_reset
-        return MetaplasticAdamW(
-            self.parameters(), lr=lr, weight_decay=weight_decay, gamma_map=gamma_map, reset_map=reset_map
+        local_decay_k = 3e-4 if weight_decay > 0.0 else 0.0
+        return HomeostaticCascadeOptimizer(
+            self.parameters(),
+            lr=lr,
+            omega_scale=0.05,
+            cascade_stride=4,
+            local_decay_k=local_decay_k,
+            gamma_map=gamma_map,
+            reset_map=reset_map,
         )
 
     def encode_glia(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:

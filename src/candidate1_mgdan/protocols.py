@@ -83,7 +83,14 @@ def eval_static_iid(
     optimizer = model.build_optimizer(lr=lr, weight_decay=1e-4, optimizer_type="adamw")
     n_tr = int(X_tr.shape[0])
     steps_per_epoch = max(1, (n_tr + batch_size - 1) // batch_size)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs * steps_per_epoch))
+    use_external_sched = (not isinstance(model, (CosineNCM, RanPAC))) and (
+        not getattr(model, "uses_endogenous_clock", False)
+    )
+    scheduler = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs * steps_per_epoch))
+        if use_external_sched
+        else None
+    )
 
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -98,15 +105,20 @@ def eval_static_iid(
         for i in range(0, n_tr, batch_size):
             idx = perm[i : i + batch_size]
             last_loss_t = _train_step(model, optimizer, X_tr[idx], y_tr[idx])
-            if not isinstance(model, (CosineNCM, RanPAC)):
+            if scheduler is not None:
                 scheduler.step()
             train_samples_seen += int(idx.shape[0])
             total_steps += 1
-    model.on_task_end(X_tr, y_tr)
 
     if device.type == "cuda":
         torch.cuda.synchronize()
-    ms_per_step = ((time.perf_counter() - t0) * 1000.0) / max(1, total_steps)
+    t_train_end = time.perf_counter()
+    ms_per_step = ((t_train_end - t0) * 1000.0) / max(1, total_steps)
+
+    model.on_task_end(X_tr, y_tr)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    consolidation_ms = (time.perf_counter() - t_train_end) * 1000.0
     last_loss = float(last_loss_t.item())
 
     iid_acc, test_eval_count, h_cat = _eval_full_tensor(model, X_te, y_te)
@@ -118,6 +130,7 @@ def eval_static_iid(
     return {
         "iid_acc": iid_acc,
         "ms_per_step": ms_per_step,
+        "consolidation_ms": consolidation_ms,
         "total_mem_kb": mem["total_kb"],
         "flops_per_sample": float(model.flops_per_sample()),
         "eff_synops": float(model.effective_synops_per_sample(act_spars)),
@@ -146,10 +159,9 @@ def eval_split_class_il(
     optimizer = model.build_optimizer(lr=lr, weight_decay=0.0, optimizer_type="adamw")
     task_splits = [(t * classes_per_task, (t + 1) * classes_per_task) for t in range(num_tasks)]
 
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    t0 = time.perf_counter()
-
+    t_wall0 = time.perf_counter()
+    train_sec = 0.0
+    consolidation_sec = 0.0
     total_steps = 0
     train_samples_seen = 0
     total_train_in_tasks = 0
@@ -163,30 +175,47 @@ def eval_split_class_il(
         n_t = int(Xt.shape[0])
         total_train_in_tasks += n_t
         steps_t = max(1, epochs_per_task * ((n_t + batch_size - 1) // batch_size))
+        use_external_sched = (not isinstance(model, (CosineNCM, RanPAC))) and (
+            not getattr(model, "uses_endogenous_clock", False)
+        )
         for pg in optimizer.param_groups:
             pg["lr"] = lr
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=steps_t, eta_min=lr * 0.05)
+        scheduler = (
+            torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=steps_t, eta_min=lr * 0.05)
+            if use_external_sched
+            else None
+        )
 
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t_tr0 = time.perf_counter()
         model.train()
         for _ in range(epochs_per_task):
             perm = torch.randperm(n_t, device=device)
             for i in range(0, n_t, batch_size):
                 idx = perm[i : i + batch_size]
                 last_loss_t = _train_step(model, optimizer, Xt[idx], yt[idx])
-                if not isinstance(model, (CosineNCM, RanPAC)):
+                if scheduler is not None:
                     scheduler.step()
                 train_samples_seen += int(idx.shape[0])
                 total_steps += 1
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t_tr1 = time.perf_counter()
+        train_sec += t_tr1 - t_tr0
 
         model.on_task_end(Xt, yt)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        consolidation_sec += time.perf_counter() - t_tr1
+
         if progress_cb is not None:
             m_te = (y_te >= c_lo) & (y_te < c_hi)
             t_acc, _, _ = _eval_full_tensor(model, X_te[m_te], y_te[m_te])
-            progress_cb(t_idx + 1, len(task_splits), t_acc, time.perf_counter() - t0)
+            progress_cb(t_idx + 1, len(task_splits), t_acc, time.perf_counter() - t_wall0)
 
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    ms_per_step = ((time.perf_counter() - t0) * 1000.0) / max(1, total_steps)
+    ms_per_step = (train_sec * 1000.0) / max(1, total_steps)
+    consolidation_ms = consolidation_sec * 1000.0
     last_loss = float(last_loss_t.item())
 
     per_task_acc: List[float] = []
@@ -218,6 +247,7 @@ def eval_split_class_il(
         "old_tasks_ret": old_ret,
         "last_task_acc": per_task_acc[-1],
         "ms_per_step": ms_per_step,
+        "consolidation_ms": consolidation_ms,
         "total_mem_kb": mem["total_kb"],
         "flops_per_sample": float(model.flops_per_sample()),
         "eff_synops": float(model.effective_synops_per_sample(act_spars)),
@@ -251,29 +281,34 @@ def eval_plasticity_stress(
     train_samples_seen = 0
     last_loss_t = torch.tensor(0.0, device=device)
 
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    t0 = time.perf_counter()
-
+    t_wall0 = time.perf_counter()
+    train_sec = 0.0
     n_perms = len(perms)
     report_every = max(1, min(25, n_perms // 5)) if n_perms >= 20 else max(1, n_perms // 2)
     for t_idx, perm in enumerate(perms):
+        # Pre-permute task inputs once per task (bit-exact vs per-batch gather, avoids 93k wasted copies!)
+        X_tr_p = X_tr[:, perm]
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t_tr0 = time.perf_counter()
         model.train()
         for _ in range(epochs_per_task):
             order = torch.randperm(n_tr, device=device)
             for i in range(0, n_tr, batch_size):
                 idx = order[i : i + batch_size]
-                last_loss_t = _train_step(model, optimizer, X_tr[idx][:, perm], y_tr[idx])
+                last_loss_t = _train_step(model, optimizer, X_tr_p[idx], y_tr[idx])
                 train_samples_seen += int(idx.shape[0])
                 total_steps += 1
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        train_sec += time.perf_counter() - t_tr0
+
         acc_t, _, _ = _eval_full_tensor(model, X_te[:, perm], y_te)
         task_accs.append(acc_t)
         if progress_cb is not None and ((t_idx + 1) % report_every == 0 or (t_idx + 1) == n_perms):
-            progress_cb(t_idx + 1, n_perms, acc_t, time.perf_counter() - t0)
+            progress_cb(t_idx + 1, n_perms, acc_t, time.perf_counter() - t_wall0)
 
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    ms_per_step = ((time.perf_counter() - t0) * 1000.0) / max(1, total_steps)
+    ms_per_step = (train_sec * 1000.0) / max(1, total_steps)
     last_loss = float(last_loss_t.item())
 
     anchor_accs: List[float] = []

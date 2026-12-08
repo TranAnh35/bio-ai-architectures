@@ -8,6 +8,7 @@ from .syncytium import (
     BoundedEnergyReadout,
     DynamicSpineSyncytiumLayer,
     HomeostaticBioAct,
+    HomeostaticCascadeOptimizer,
     MetaplasticAdamW,
     TripartiteAstrocyteSyncytium,
     TripartiteDendriticBlock,
@@ -16,6 +17,7 @@ from .syncytium import (
 __all__ = [
     "BioDivisiveNorm",
     "HomeostaticBioAct",
+    "HomeostaticCascadeOptimizer",
     "DynamicSpineSyncytiumLayer",
     "TripartiteDendriticBlock",
     "TripartiteAstrocyteSyncytium",

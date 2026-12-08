@@ -1,243 +1,229 @@
 /-
-MGDAN.Primitives (Layer 1 of 5): Atomic Deep-Bio Operators — 1-to-1 with PyTorch Primitives.
+MGDAN.Primitives (Layer 1): Atomic Deep-Bio Operators on Official Mathlib `ℝ`.
 
-Formalizes the irreducible biological primitives of the Dynamic-Spine Deep Dendritic-Astrocytic
-architecture (0 sorry, 0 custom axioms):
-1. PV+ Feedforward Lateral Centering (`P0`: exact positive-orthant shift invariance) &
-   Localized Dendritic Affinity + BCM Sliding Receptive Radius (`P1`, `P1c`)
-2. Homeostatic Non-Dead Dendritic Sensitivity (`P2`) & Bounded Energy Readout (`P3`)
-3. Two-Timescale Continuous-Mass Astrocytic State `(ca, budgetE)` (`P4`–`P8`)
-4. Commutative Astrocytic Hebbian Associative Memory (`P9`–`P10`: exact task-order invariance!)
+Upgraded from abstract scalar rings to genuine Mathlib `ℝ` and `Fin d → ℝ`:
+1. PV+ Feedforward Lateral Centering (`P0a`, `P0b`, `P0c`): genuine vector sample-mean removal,
+   exact zero-sum orthogonality to the DC cone axis, and the Euclidean Cone-Energy Decomposition
+   explaining positive-orthant ReLU feature cone collapse!
+2. Localized Dendritic Affinity & BCM Sliding Receptive Radius (`P1`, `P1b`, `P1c`)
+3. Homeostatic Non-Dead Dendritic Sensitivity (`P2`) & Bounded Energy Readout (`P3a`, `P3b`)
+4. Two-Timescale Continuous-Mass Astrocytic State (`P4`–`P8`)
+5. Commutative Astrocytic Hebbian Associative Memory (`P9a`, `P9b`, `P10`)
 -/
 
 import MGDAN.Basic
 
 namespace MGDAN
 
-section Primitives
-
-variable {R : Type} [OS : OrderedScalar R]
-
-local notation "𝟘" => OS.zero
-local notation "𝟙" => OS.one
-local infixl:65 " ⊞ " => OS.add
-local infixl:65 " ⊟ " => OS.sub
-local infixl:70 " ⊠ " => OS.mul
-local infix:50 " ≼ " => OS.le
-
 -- ============================================================================
--- Primitive 0: PV+ Feedforward Lateral Centering (Positive-Cone Shift Invariance)
+-- Primitive 0: PV+ Feedforward Lateral Centering on `ℝ^d` (Cone-Projection Geometry)
 -- ============================================================================
 
-/-- Instantaneous PV+ lateral centering `x_i - mean_x` (zero mutable state -> zero CL drift). -/
-def pvLateralCenter (x_i mean_x : R) : R :=
-  x_i ⊟ mean_x
+/-- Sample mean `μ(x) = (1/d) ∑_i x_i` of a feature vector `x ∈ ℝ^d`. -/
+noncomputable def vecMean {d : ℕ} (x : Fin d → ℝ) : ℝ :=
+  (∑ i : Fin d, x i) / (d : ℝ)
+
+/-- Instantaneous zero-state PV+ feedforward lateral centering `x_hat_i = x_i - μ(x)`. -/
+noncomputable def pvLateralCenter {d : ℕ} (x : Fin d → ℝ) : Fin d → ℝ :=
+  fun i => x i - vecMean x
 
 /--
-Theorem P0 (`pv_lateral_center_shift_invariant`):
-Adding any positive-orthant constant DC offset `c` (e.g., ReLU feature cone bias) to both
-every coordinate `x_i` and the sample mean `mean_x` leaves `pvLateralCenter` BIT-EXACTLY invariant:
-`(x_i + c) - (mean_x + c) = x_i - mean_x` (assuming cancellation `a + c - (b + c) = a - b`,
-proved algebraically from `OrderedScalar` via `sub_add_cancel` and `add_comm`).
+Theorem P0a (`pv_lateral_center_shift_invariant`):
+Adding ANY constant positive-orthant DC cone offset `c ∈ ℝ` to every coordinate of `x ∈ ℝ^d`
+(`d > 0`) leaves `pvLateralCenter` BIT-EXACTLY invariant — proved directly from Mathlib `ℝ`
+with ZERO extra cancellation hypotheses!
 -/
-theorem P0_pv_lateral_center_shift_invariant
-    (x_i mean_x c : R)
-    (hSubAdd : ∀ a b d : R, (a ⊞ d) ⊟ (b ⊞ d) = a ⊟ b) :
-    pvLateralCenter (x_i ⊞ c) (mean_x ⊞ c) = pvLateralCenter x_i mean_x := by
-  unfold pvLateralCenter
-  exact hSubAdd x_i mean_x c
+theorem P0a_pv_lateral_center_shift_invariant
+    {d : ℕ} (hd : 0 < d) (x : Fin d → ℝ) (c : ℝ) :
+    pvLateralCenter (fun i => x i + c) = pvLateralCenter x := by
+  have hd_ne : (d : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (Nat.pos_iff_ne_zero.mp hd)
+  funext i
+  unfold pvLateralCenter vecMean
+  rw [Finset.sum_add_distrib, Finset.sum_const, Finset.card_univ, Fintype.card_fin, nsmul_eq_mul]
+  field_simp [hd_ne]
+  ring
+
+/--
+Theorem P0b (`pv_lateral_center_orthogonal_to_cone_axis`):
+The centered representation `pvLateralCenter x` has EXACT zero sum (`⟨x_hat, 1⟩ = 0`),
+i.e., it lies strictly in the `(d - 1)`-dimensional hyperplane orthogonal to the positive-orthant
+all-ones cone axis `1 ∈ ℝ^d`.
+-/
+theorem P0b_pv_lateral_center_orthogonal_to_cone_axis
+    {d : ℕ} (hd : 0 < d) (x : Fin d → ℝ) :
+    ∑ i : Fin d, pvLateralCenter x i = 0 := by
+  have hd_ne : (d : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (Nat.pos_iff_ne_zero.mp hd)
+  unfold pvLateralCenter vecMean
+  rw [Finset.sum_sub_distrib, Finset.sum_const, Finset.card_univ, Fintype.card_fin, nsmul_eq_mul]
+  field_simp [hd_ne]
+  ring
+
+/--
+Theorem P0c (`pv_cone_energy_pythagorean_decomposition`):
+Pythagorean decomposition along the DC cone axis:
+  `‖x + c·1‖² = ‖pvLateralCenter x‖² + d · (μ(x) + c)²`.
+Mathematically proves WHY positive-orthant ReLU features (`c > 0`, large `μ(x)`) inflate raw
+vector energy `‖x‖²` with a shared cone bias `d · (μ + c)²` that collapses pairwise cosine
+distances, and why PV+ centering removes 100% of that shared DC cone energy!
+-/
+theorem P0c_pv_cone_energy_pythagorean_decomposition
+    {d : ℕ} (hd : 0 < d) (x : Fin d → ℝ) (c : ℝ) :
+    vecNormSq (fun i => x i + c) =
+    vecNormSq (pvLateralCenter x) + (d : ℝ) * (vecMean x + c) ^ 2 := by
+  have hOrtho := P0b_pv_lateral_center_orthogonal_to_cone_axis hd x
+  have hDecomp : ∀ i : Fin d, x i + c = pvLateralCenter x i + (vecMean x + c) := by
+    intro i
+    unfold pvLateralCenter
+    ring
+  unfold vecNormSq
+  simp_rw [hDecomp]
+  have hSq : ∀ i : Fin d,
+      (pvLateralCenter x i + (vecMean x + c)) ^ 2 =
+      (pvLateralCenter x i) ^ 2 + 2 * (vecMean x + c) * pvLateralCenter x i + (vecMean x + c) ^ 2 := by
+    intro i; ring
+  simp_rw [hSq, Finset.sum_add_distrib, ← Finset.mul_sum, hOrtho, mul_zero, add_zero,
+           Finset.sum_const, Finset.card_univ, Fintype.card_fin, nsmul_eq_mul]
 
 -- ============================================================================
 -- Primitive 1: Localized Dendritic Affinity & BCM Sliding Receptive Radius
 -- ============================================================================
 
-/-- Localized radial-cosine affinity `s(d^2) = - d^2 * invTwoSigmaSq` peaking at `0` for `d^2 = 0`. -/
-def dendriticAffinity (distSq invTwoSigmaSq : R) : R :=
-  𝟘 ⊟ (distSq ⊠ invTwoSigmaSq)
+/-- Localized radial-cosine affinity `s(d^2) = - d^2 * invTwoSigmaSq` peaking at `0`. -/
+def dendriticAffinity (distSq invTwoSigmaSq : ℝ) : ℝ :=
+  -(distSq * invTwoSigmaSq)
 
-/-- BCM sliding vigilance radius `r_bcm = d2_mean + kappa * d2_std` (Bienenstock, Cooper & Munro 1982). -/
-def bcmSlidingRadius (d2_mean kappa d2_std : R) : R :=
-  d2_mean ⊞ (kappa ⊠ d2_std)
+/-- BCM sliding vigilance radius `r_bcm = d2_mean + kappa * d2_std`. -/
+def bcmSlidingRadius (d2_mean kappa d2_std : ℝ) : ℝ :=
+  d2_mean + kappa * d2_std
 
-/--
-Theorem P1 (`dendritic_ood_attenuation`):
-For any positive precision `invTwoSigmaSq >= 0`, moving farther from a domain's dendritic receptive
-center (`distSq1 <= distSq2`) monotonically decreases affinity (`affinity(distSq2) <= affinity(distSq1)`),
-peaking at `0` when `distSq = 0`.
--/
 theorem P1_dendritic_ood_attenuation
-    (distSq1 distSq2 invTwoSigmaSq : R)
-    (hInv : 𝟘 ≼ invTwoSigmaSq)
-    (hDist : distSq1 ≼ distSq2) :
-    dendriticAffinity distSq2 invTwoSigmaSq ≼ dendriticAffinity distSq1 invTwoSigmaSq := by
+    (distSq1 distSq2 invTwoSigmaSq : ℝ)
+    (hInv : 0 ≤ invTwoSigmaSq)
+    (hDist : distSq1 ≤ distSq2) :
+    dendriticAffinity distSq2 invTwoSigmaSq ≤ dendriticAffinity distSq1 invTwoSigmaSq := by
   unfold dendriticAffinity
-  have hMul : distSq1 ⊠ invTwoSigmaSq ≼ distSq2 ⊠ invTwoSigmaSq :=
-    OS.mul_le_mul_of_nonneg_right hDist hInv
-  exact OS.sub_le_sub_left hMul
+  nlinarith
 
-theorem P1b_dendritic_affinity_peak_zero (invTwoSigmaSq : R) :
-    dendriticAffinity 𝟘 invTwoSigmaSq = 𝟘 := by
+theorem P1b_dendritic_affinity_peak_zero (invTwoSigmaSq : ℝ) :
+    dendriticAffinity 0 invTwoSigmaSq = 0 := by
   unfold dendriticAffinity
-  rw [OS.zero_mul, OS.sub_zero]
+  ring
 
-/--
-Theorem P1c (`bcm_sliding_radius_dominates_mean_and_monotone`):
-For any non-negative margin `kappa >= 0` and spread `d2_std >= 0`, the adaptive BCM vigilance
-radius `d2_mean + kappa * d2_std` always encloses the territory's intra-domain mean `d2_mean`
-and expands monotonically with cluster spread `d2_std`.
--/
 theorem P1c_bcm_sliding_radius_dominates_mean_and_monotone
-    (d2_mean kappa std1 std2 : R)
-    (hKappa : 𝟘 ≼ kappa)
-    (hStd1 : 𝟘 ≼ std1)
-    (hStdLe : std1 ≼ std2) :
-    d2_mean ≼ bcmSlidingRadius d2_mean kappa std1 ∧
-    bcmSlidingRadius d2_mean kappa std1 ≼ bcmSlidingRadius d2_mean kappa std2 := by
+    (d2_mean kappa std1 std2 : ℝ)
+    (hKappa : 0 ≤ kappa) (hStd1 : 0 ≤ std1) (hStdLe : std1 ≤ std2) :
+    d2_mean ≤ bcmSlidingRadius d2_mean kappa std1 ∧
+    bcmSlidingRadius d2_mean kappa std1 ≤ bcmSlidingRadius d2_mean kappa std2 := by
   unfold bcmSlidingRadius
-  constructor
-  · exact le_add_of_nonneg_right (mul_nonneg hKappa hStd1)
-  · exact OS.add_le_add (OS.le_refl d2_mean) (OS.mul_le_mul_of_nonneg_left hStdLe hKappa)
+  constructor <;> nlinarith
 
 -- ============================================================================
 -- Primitive 2: Homeostatic Dendritic Slope & Bounded Energy Readout
 -- ============================================================================
 
-/-- Non-dead homeostatic dendritic slope `s_main + eps_homeo`. -/
-def homeoSlope (s_main eps_homeo : R) : R :=
-  s_main ⊞ eps_homeo
+def homeoSlope (s_main eps_homeo : ℝ) : ℝ :=
+  s_main + eps_homeo
 
-/-- Theorem P2 (`homeo_non_dead_slope`): Derivative is bounded below by `eps_homeo` everywhere. -/
-theorem P2_homeo_non_dead_slope (s_main eps_homeo : R) (hMain : 𝟘 ≼ s_main) :
-    eps_homeo ≼ homeoSlope s_main eps_homeo :=
-  le_add_of_nonneg_left hMain
+theorem P2_homeo_non_dead_slope (s_main eps_homeo : ℝ) (hMain : 0 ≤ s_main) :
+    eps_homeo ≤ homeoSlope s_main eps_homeo := by
+  unfold homeoSlope
+  linarith
 
-/-- Bounded excitatory energy readout `s_max * (relu(u) * inv_denom)` in `[0, s_max]`. -/
-def boundedEnergyReadout (s_max u inv_denom : R) : R :=
-  s_max ⊠ (relu u ⊠ inv_denom)
+def boundedEnergyReadout (s_max u inv_denom : ℝ) : ℝ :=
+  s_max * (relu u * inv_denom)
 
-/-- Theorem P3a (`bounded_readout_zero_on_nonpos`): Zero init bias & zero negative veto for `u <= 0`. -/
 theorem P3a_bounded_readout_zero_on_nonpos
-    (s_max u inv_denom : R) (hu : u ≼ 𝟘) :
-    boundedEnergyReadout s_max u inv_denom = 𝟘 := by
+    (s_max u inv_denom : ℝ) (hu : u ≤ 0) :
+    boundedEnergyReadout s_max u inv_denom = 0 := by
   unfold boundedEnergyReadout
-  rw [relu_eq_zero_of_le_zero hu, OS.zero_mul, OS.mul_zero]
+  rw [relu_eq_zero_of_le_zero hu]
+  ring
 
-/-- Theorem P3b (`bounded_readout_in_box`): Output lies strictly in `[0, s_max]`. -/
 theorem P3b_bounded_readout_in_box
-    (s_max u inv_denom : R)
-    (hs : 𝟘 ≼ s_max)
-    (hInv : 𝟘 ≼ inv_denom)
-    (hUnit : relu u ⊠ inv_denom ≼ 𝟙) :
-    𝟘 ≼ boundedEnergyReadout s_max u inv_denom ∧
-    boundedEnergyReadout s_max u inv_denom ≼ s_max := by
+    (s_max u inv_denom : ℝ)
+    (hs : 0 ≤ s_max) (hInv : 0 ≤ inv_denom) (hUnit : relu u * inv_denom ≤ 1) :
+    0 ≤ boundedEnergyReadout s_max u inv_denom ∧
+    boundedEnergyReadout s_max u inv_denom ≤ s_max := by
   unfold boundedEnergyReadout
+  have hRelu := relu_nonneg u
   constructor
-  · exact mul_nonneg hs (mul_nonneg (relu_nonneg u) hInv)
-  · have h1 := OS.mul_le_mul_of_nonneg_left hUnit hs
-    rw [OS.mul_one] at h1
-    exact h1
+  · exact mul_nonneg hs (mul_nonneg hRelu hInv)
+  · nlinarith
 
 -- ============================================================================
 -- Primitive 3: Two-Timescale Continuous-Mass Astrocytic State
 -- ============================================================================
 
-/-- Exact per-domain astrocyte state matching PyTorch buffers `(astro_ca, metabolic_budget, committed)`. -/
-structure AstroDomainState (R : Type) where
-  ca : R
-  budgetE : R
+structure AstroDomainState where
+  ca : ℝ
+  budgetE : ℝ
   committed : Bool
 
-/-- Fast-medium Ca2+ integrator driven by continuous routing mass `pi_bar` (NEVER binary `> 0`). -/
-def astroCaUpdate (inv_tau ca pi_bar : R) : R :=
-  ((𝟙 ⊟ inv_tau) ⊠ ca) ⊞ (inv_tau ⊠ pi_bar)
+def astroCaUpdate (inv_tau ca pi_bar : ℝ) : ℝ :=
+  (1 - inv_tau) * ca + inv_tau * pi_bar
 
-/-- Thresholded, surprise-gated metaplastic budget spend `alpha_spend * (relu(ca - theta_a) * surprise)`. -/
-def astroSpend (alpha_spend theta_a ca surprise : R) : R :=
-  alpha_spend ⊠ (relu (ca ⊟ theta_a) ⊠ surprise)
+def astroSpend (alpha_spend theta_a ca surprise : ℝ) : ℝ :=
+  alpha_spend * (relu (ca - theta_a) * surprise)
 
-/-- Clipped slow metaplastic budget update with optional saturation replenishment. -/
-def astroBudgetUpdate (budgetE spend replenish : R) : R :=
-  clipUnit ((budgetE ⊟ spend) ⊞ replenish)
+def astroBudgetUpdate (budgetE spend replenish : ℝ) : ℝ :=
+  clipUnit (budgetE - spend + replenish)
 
-/-- Theorem P4 (`astro_ca_mem_unit`): Continuous Ca2+ trace always remains inside `[0, 1]`. -/
 theorem P4_astro_ca_mem_unit
-    (inv_tau ca pi_bar : R)
-    (ht0 : 𝟘 ≼ inv_tau) (ht1 : inv_tau ≼ 𝟙)
-    (hca0 : 𝟘 ≼ ca) (hca1 : ca ≼ 𝟙)
-    (hpi0 : 𝟘 ≼ pi_bar) (hpi1 : pi_bar ≼ 𝟙) :
-    𝟘 ≼ astroCaUpdate inv_tau ca pi_bar ∧ astroCaUpdate inv_tau ca pi_bar ≼ 𝟙 :=
+    (inv_tau ca pi_bar : ℝ)
+    (ht0 : 0 ≤ inv_tau) (ht1 : inv_tau ≤ 1)
+    (hca0 : 0 ≤ ca) (hca1 : ca ≤ 1)
+    (hpi0 : 0 ≤ pi_bar) (hpi1 : pi_bar ≤ 1) :
+    0 ≤ astroCaUpdate inv_tau ca pi_bar ∧ astroCaUpdate inv_tau ca pi_bar ≤ 1 :=
   convex_comb_mem_unit ht0 ht1 hca0 hca1 hpi0 hpi1
 
-/-- Theorem P5 (`astro_ca_zero_fixed_point`): Zero routing mass preserves `ca = 0` identically. -/
-theorem P5_astro_ca_zero_fixed_point (inv_tau : R) :
-    astroCaUpdate inv_tau 𝟘 𝟘 = 𝟘 := by
+theorem P5_astro_ca_zero_fixed_point (inv_tau : ℝ) :
+    astroCaUpdate inv_tau 0 0 = 0 := by
   unfold astroCaUpdate
-  rw [OS.mul_zero, OS.mul_zero, OS.add_zero]
+  ring
 
-/-- Theorem P6 (`astro_spend_zero_below_threshold`): Any domain with `ca <= theta_a` has `spend = 0`. -/
 theorem P6_astro_spend_zero_below_threshold
-    (alpha_spend theta_a ca surprise : R)
-    (hBelow : ca ≼ theta_a) :
-    astroSpend alpha_spend theta_a ca surprise = 𝟘 := by
+    (alpha_spend theta_a ca surprise : ℝ) (hBelow : ca ≤ theta_a) :
+    astroSpend alpha_spend theta_a ca surprise = 0 := by
   unfold astroSpend
-  have hSub : ca ⊟ theta_a ≼ 𝟘 := sub_le_zero_of_le hBelow
-  rw [relu_eq_zero_of_le_zero hSub, OS.zero_mul, OS.mul_zero]
+  rw [relu_eq_zero_of_le_zero (by linarith)]
+  ring
 
-/-- Theorem P7 (`astro_budget_preserved_when_unrecruited`):
-An unrecruited domain (`E = 1`, `ca <= theta_a`, `replenish = 0`) preserves `E = 1` identically. -/
 theorem P7_astro_budget_preserved_when_unrecruited
-    (alpha_spend theta_a ca surprise : R)
-    (hBelow : ca ≼ theta_a) :
-    astroBudgetUpdate 𝟙 (astroSpend alpha_spend theta_a ca surprise) 𝟘 = 𝟙 := by
+    (alpha_spend theta_a ca surprise : ℝ) (hBelow : ca ≤ theta_a) :
+    astroBudgetUpdate 1 (astroSpend alpha_spend theta_a ca surprise) 0 = 1 := by
   unfold astroBudgetUpdate
-  rw [P6_astro_spend_zero_below_threshold alpha_spend theta_a ca surprise hBelow,
-      OS.sub_zero, OS.add_zero, clipUnit_one]
+  rw [P6_astro_spend_zero_below_threshold alpha_spend theta_a ca surprise hBelow]
+  simpa using clipUnit_one
 
-/-- Theorem P8 (`astro_budget_mem_unit`): Metaplastic budget `E_m` always lies inside `[0, 1]`. -/
-theorem P8_astro_budget_mem_unit (budgetE spend replenish : R) :
-    𝟘 ≼ astroBudgetUpdate budgetE spend replenish ∧
-    astroBudgetUpdate budgetE spend replenish ≼ 𝟙 :=
+theorem P8_astro_budget_mem_unit (budgetE spend replenish : ℝ) :
+    0 ≤ astroBudgetUpdate budgetE spend replenish ∧
+    astroBudgetUpdate budgetE spend replenish ≤ 1 :=
   clipUnit_mem_unit _
 
 -- ============================================================================
--- Primitive 4: Commutative Astrocytic Hebbian Associative Memory (PNAS 2023)
+-- Primitive 4: Commutative Astrocytic Hebbian Associative Memory
 -- ============================================================================
 
-/-- Entry-wise astrocytic Hebbian associative memory state `(G_ij, M_ic)` for Gram & Class Trace. -/
-structure AssocMemoryEntry (R : Type) where
-  gram : R
-  assoc : R
+structure AssocMemoryEntry where
+  gram : ℝ
+  assoc : ℝ
 
-/-- Exact additive Hebbian capture update: `G' = G + dG`, `M' = M + dM` (replay-free). -/
-def assocCapture (st : AssocMemoryEntry R) (dG dM : R) : AssocMemoryEntry R :=
-  { gram := st.gram ⊞ dG, assoc := st.assoc ⊞ dM }
+def assocCapture (st : AssocMemoryEntry) (dG dM : ℝ) : AssocMemoryEntry :=
+  { gram := st.gram + dG, assoc := st.assoc + dM }
 
-/-- Sequential consolidation across an arbitrary list of task episodes `[(dG_t, dM_t)]`. -/
-def assocFold (init : AssocMemoryEntry R) : List (R × R) → AssocMemoryEntry R
+def assocFold (init : AssocMemoryEntry) : List (ℝ × ℝ) → AssocMemoryEntry
   | [] => init
   | (dG, dM) :: rest => assocFold (assocCapture init dG dM) rest
 
-/--
-Theorem P9a (`assoc_capture_task_order_commutative`):
-Consolidating Task A then Task B produces the BIT-EXACT SAME Gram matrix `G` and Hebbian
-associative matrix `M` as consolidating Task B then Task A -> ZERO recency bias by algebra!
--/
 theorem P9a_assoc_capture_task_order_commutative
-    (st : AssocMemoryEntry R) (dGA dMA dGB dMB : R) :
+    (st : AssocMemoryEntry) (dGA dMA dGB dMB : ℝ) :
     assocCapture (assocCapture st dGA dMA) dGB dMB =
     assocCapture (assocCapture st dGB dMB) dGA dMA := by
   simp only [assocCapture, AssocMemoryEntry.mk.injEq]
-  constructor
-  · rw [OS.add_assoc, OS.add_comm dGA dGB, ← OS.add_assoc]
-  · rw [OS.add_assoc, OS.add_comm dMA dMB, ← OS.add_assoc]
+  constructor <;> ring
 
-/--
-Theorem P9b (`assoc_fold_append_commutative`):
-Consolidating an arbitrary task sequence `tasks1 ++ tasks2` yields the IDENTICAL associative
-memory state as `tasks2 ++ tasks1` (exact replay-free task-order invariance at any horizon!).
--/
-theorem P9b_assoc_fold_shift (init : AssocMemoryEntry R) (dG dM : R) :
-    ∀ (tasks : List (R × R)),
+theorem P9b_assoc_fold_shift (init : AssocMemoryEntry) (dG dM : ℝ) :
+    ∀ (tasks : List (ℝ × ℝ)),
       assocFold (assocCapture init dG dM) tasks =
       assocCapture (assocFold init tasks) dG dM
   | [] => rfl
@@ -246,8 +232,8 @@ theorem P9b_assoc_fold_shift (init : AssocMemoryEntry R) (dG dM : R) :
     rw [P9a_assoc_capture_task_order_commutative init dG dM g1 m1]
     exact P9b_assoc_fold_shift (assocCapture init g1 m1) dG dM rest
 
-theorem P9b_assoc_fold_append_commutative (init : AssocMemoryEntry R) :
-    ∀ (tasks1 tasks2 : List (R × R)),
+theorem P9b_assoc_fold_append_commutative (init : AssocMemoryEntry) :
+    ∀ (tasks1 tasks2 : List (ℝ × ℝ)),
       assocFold init (tasks1 ++ tasks2) = assocFold init (tasks2 ++ tasks1)
   | [], tasks2 => by simp
   | (g1, m1) :: rest, tasks2 => by
@@ -257,7 +243,7 @@ theorem P9b_assoc_fold_append_commutative (init : AssocMemoryEntry R) :
       exact P9b_assoc_fold_shift init g1 m1 (rest ++ tasks2)
     have hR : assocFold init (tasks2 ++ ((g1, m1) :: rest)) =
         assocCapture (assocFold init (tasks2 ++ rest)) g1 m1 := by
-      have hSplit : ∀ (xs : List (R × R)) (st : AssocMemoryEntry R),
+      have hSplit : ∀ (xs : List (ℝ × ℝ)) (st : AssocMemoryEntry),
           assocFold st (xs ++ ((g1, m1) :: rest)) =
           assocCapture (assocFold st (xs ++ rest)) g1 m1 := by
         intro xs
@@ -273,18 +259,9 @@ theorem P9b_assoc_fold_append_commutative (init : AssocMemoryEntry R) :
       exact hSplit tasks2 init
     rw [hL, hR, P9b_assoc_fold_append_commutative init rest tasks2]
 
-/--
-Theorem P10 (`assoc_gram_monotone_with_ridge_floor`):
-When each episode contributes non-negative Gram diagonal energy `dG >= 0` and ridge damping
-`ridge_lam >= 0`, the regularized Gram diagonal `ridge_lam + G` stays strictly `>= ridge_lam`
-across every task episode (guaranteeing non-singular associative inversion).
--/
 theorem P10_assoc_gram_monotone_with_ridge_floor
-    (ridge_lam g0 dG : R)
-    (hg0 : 𝟘 ≼ g0) (hdG : 𝟘 ≼ dG) :
-    ridge_lam ≼ ridge_lam ⊞ (g0 ⊞ dG) :=
-  le_add_of_nonneg_right (add_nonneg hg0 hdG)
-
-end Primitives
+    (ridge_lam g0 dG : ℝ) (hg0 : 0 ≤ g0) (hdG : 0 ≤ dG) :
+    ridge_lam ≤ ridge_lam + (g0 + dG) := by
+  linarith
 
 end MGDAN

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import inspect
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from src.candidate1_mgdan.models_dropin import (
@@ -36,6 +37,7 @@ from src.candidate1_mgdan.syncytium import (
     BoundedEnergyReadout,
     DynamicSpineSyncytiumLayer,
     HomeostaticBioAct,
+    HomeostaticCascadeOptimizer,
     MetaplasticAdamW,
     michaelis_menten_readout,
 )
@@ -336,3 +338,90 @@ def test_pnn1_track2_dropins_backbone_zero_drift_and_forward_backward() -> None:
         model.eval()
         with torch.no_grad():
             assert torch.equal(model(x), model(x, targets=y))
+
+
+def test_os1_mg3_zero_mean_simplex_targets_and_online_streaming_equivalence() -> None:
+    """Lean OS1a + MG3b: Zero-mean simplex targets have exact zero sum & margin 1; online streaming == batch."""
+    torch.manual_seed(21)
+    ro_batch = AstrocyticAssociativeReadout(d_fast=16, d_sens=16, d_glia=24, d_out=100, use_zero_mean_targets=True)
+    ro_stream = AstrocyticAssociativeReadout(d_fast=16, d_sens=16, d_glia=24, d_out=100, use_zero_mean_targets=True)
+
+    f_sens = torch.randn(64, 16)
+    f_glia = torch.randn(64, 24)
+    y = torch.randint(0, 100, (64,))
+
+    # OS1a: zero sum and exact margin 1.0 for every sample even at C = 100 classes
+    y_simp = ro_batch._build_targets(y, f_sens.device, f_sens.dtype)
+    assert float(y_simp.sum(dim=-1).abs().max().item()) < 1e-5
+    pos_vals = y_simp[torch.arange(64), y]
+    neg_vals = y_simp[torch.arange(64), (y + 1) % 100]
+    assert torch.allclose(pos_vals - neg_vals, torch.ones(64), atol=1e-6)
+
+    # MG3b: streaming mini-batch Hebbian accumulation == full-task batch consolidation
+    ro_batch.consolidate_episode(f_sens, y, f_glia)
+    for i in range(0, 64, 16):
+        ro_stream.online_hebbian_capture(f_sens[i : i + 16], y[i : i + 16], f_glia[i : i + 16])
+    ro_stream._solve_assoc()
+
+    assert torch.allclose(ro_batch.G_gram, ro_stream.G_gram, atol=1e-5)
+    assert torch.allclose(ro_batch.M_assoc, ro_stream.M_assoc, atol=1e-5)
+    assert torch.allclose(ro_batch.G_glia, ro_stream.G_glia, atol=1e-5)
+    assert torch.allclose(ro_batch.M_glia, ro_stream.M_glia, atol=1e-5)
+    assert torch.allclose(ro_batch.W_assoc_cache, ro_stream.W_assoc_cache, atol=1e-5)
+
+
+def test_vd1_mc1_lop2_homeostatic_cascade_optimizer_invariants() -> None:
+    """Lean VD1a-d + MC1-2 + LoP2-3 + O1/O4: Zero anchor drift, bit-exact lock, and LC-NE local-age reset."""
+    torch.manual_seed(22)
+    p = nn.Parameter(torch.randn(8, 12))
+    gamma = torch.tensor([0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0])
+    reset = torch.zeros(8)
+
+    opt = HomeostaticCascadeOptimizer(
+        [p],
+        lr=1e-2,
+        omega_scale=0.2,
+        cascade_stride=1,
+        local_decay_k=1e-2,
+        gamma_map={id(p): lambda: gamma},
+        reset_map={id(p): lambda: reset},
+    )
+
+    # Step 1: VD1c anchor preservation (g=0 at theta == theta_a -> ZERO drift even for 0 < gamma < 1!)
+    p_init = p.detach().clone()
+    p.grad = torch.zeros_like(p)
+    opt.step()
+    assert torch.allclose(p.detach()[2:4], p_init[2:4], atol=1e-7)
+
+    # Step 2: O1 bit-exact lock on gamma==0 rows even under large gradient; unlocked rows move
+    p_before = p.detach().clone()
+    p.grad = torch.randn_like(p) * 5.0
+    opt.step()
+    assert torch.equal(p.detach()[:2], p_before[:2])
+    assert torch.all(opt.state[p]["exp_avg"][:2] == 0.0)
+    assert float((p.detach()[4:] - p_before[4:]).abs().max().item()) > 1e-4
+
+    # Step 3: O4 + LoP3 LC-NE reset clears stale m, v, resets local_age to 0 (then +1 active) & re-anchors theta_a
+    reset[4:6] = 1.0
+    p.grad = torch.zeros_like(p)
+    opt.step()
+    assert torch.all(opt.state[p]["exp_avg"][4:6] == 0.0)
+    assert torch.all(opt.state[p]["exp_avg_sq"][4:6] == 0.0)
+    assert torch.allclose(opt.state[p]["theta_a"][4:6], p.detach()[4:6], atol=1e-6)
+
+
+def test_vd2_scale_free_pnn_invariance_across_loss_scales() -> None:
+    """Lean VD2: Scaling ALL losses by any positive alpha > 0 produces bit-identical Bio-PNN closure."""
+    base_traj = [2.0, 1.5, 1.0, 0.6, 0.35] + [0.20] * 12 + [2.2]
+    results = []
+    for alpha in (0.05, 1.0, 50.0):
+        m = MLPWithAstrocyte(d_in=16, d_hidden=16, d_out=4, num_layers=2, num_territories=4, top_k=2)
+        gammas = []
+        for l_val in base_traj:
+            m.set_last_loss(torch.tensor(alpha * l_val))
+            gammas.append(float(m.pnn_gamma.item()))
+        results.append(gammas)
+
+    assert results[0] == results[1] == results[2]
+    assert results[1][:-1] == [1.0] * (len(base_traj) - 1)
+    assert results[1][-1] == 0.0

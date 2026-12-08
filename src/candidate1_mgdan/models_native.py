@@ -13,12 +13,15 @@ from .syncytium import (
     AstrocyticAssociativeReadout,
     BioDivisiveNorm,
     DynamicSpineSyncytiumLayer,
+    HomeostaticCascadeOptimizer,
     MetaplasticAdamW,
 )
 
 
 class ContinualModelBase(nn.Module):
     """Unified interface for native architectures, drop-in wrappers, and CL baselines."""
+
+    uses_endogenous_clock: bool = False
 
     def build_optimizer(
         self, lr: float, weight_decay: float = 0.0, optimizer_type: str = "adamw"
@@ -88,15 +91,17 @@ def match_mlp_hidden(
 
 
 class TripartiteMGDANNet(ContinualModelBase):
-    """Unified First-Principles Dynamic-Spine Deep Dendritic-Astrocytic Network (1-to-1 with Lean 4).
+    """Unified First-Principles Dynamic-Spine Deep Dendritic-Astrocytic Network (1-to-1 with 14-Module Mathlib4).
 
-    Core biological mechanisms (every one proven in `formal/mgdan/MGDAN/` & verified in Stage I/Ib):
-    - PV+ Lateral Centering (zero-state, Lean P0) + BCM Sliding Receptive Radius (Lean P1c)
+    Core biological mechanisms (every one proven in `formal/mgdan/MGDAN/`):
+    - PV+ Lateral Centering (Lean P0a/P0b/P0c) + Error-Guided BCM Sliding Receptive Radius (Lean P1c/E3/R1)
     - Dynamic Astrocyte-Owned Spine Pool `r_m(t) = sum_s A[m, s]` with Synaptogenesis & MEGF10 Pruning (Lean F5/F6/F7/D1)
-    - Inter-Laminar Hebbian Gap-Junction Coupling `C^(l-1 -> l)` (Lean F9) + ZeroAct (`phi(z) = z`, verified winner!)
-    - Multi-Layer Sparse Glial Readout Space `[1.5*x_hat; 2.0*norm(h); norm(z^0); ...]` + Commutative
-      Astrocytic Associative Memory (Lean F8/P9b/P10) — ZERO random RanPAC projection, ZERO target leakage (Lean F1)!
+    - Inter-Laminar Hebbian Gap-Junction Coupling `C^(l-1 -> l)` (Lean F9/CT3) + ZeroAct (`phi(z) = z`, Lean E1b/E2)
+    - Decoupled Two-Stream Equiangular Zero-Mean Associative Memory (Lean MG1c/MG3a/MG3b/OS1a/P9b)
+    - Local-Clock Homeostatic Benna–Fusi Cascade Optimizer (Lean VD1a–VD1d/MC1–MC4/LoP2–LoP3/OS2a–OS2b)
     """
+
+    uses_endogenous_clock: bool = True
 
     def __init__(
         self,
@@ -184,17 +189,21 @@ class TripartiteMGDANNet(ContinualModelBase):
     def build_optimizer(
         self, lr: float, weight_decay: float = 0.0, optimizer_type: str = "adamw"
     ) -> torch.optim.Optimizer:
-        del optimizer_type  # Co-designed vectorized per-spine MetaplasticAdamW (Lean O1/O4/O5)
+        del optimizer_type  # Co-designed Local-Clock Homeostatic Cascade Optimizer (Lean VD1 + MC + LoP + OS2)
         gamma_map: Dict[int, Callable[[], torch.Tensor]] = {}
         reset_map: Dict[int, Callable[[], torch.Tensor]] = {}
         for blk in self.blocks:
             for p, g_fn, r_fn in blk.metaplastic_param_specs():
                 gamma_map[id(p)] = g_fn
                 reset_map[id(p)] = r_fn
-        return MetaplasticAdamW(
+        # Static weight decay toward 0 ELIMINATED (Lean VD1c); replaced by Benna-Fusi cascade + local clock!
+        local_decay_k = 3e-4 if weight_decay > 0.0 else 0.0
+        return HomeostaticCascadeOptimizer(
             self.parameters(),
             lr=lr,
-            weight_decay=weight_decay,
+            omega_scale=0.05,
+            cascade_stride=4,
+            local_decay_k=local_decay_k,
             gamma_map=gamma_map,
             reset_map=reset_map,
         )

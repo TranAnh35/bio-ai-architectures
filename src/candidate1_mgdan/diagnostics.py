@@ -53,6 +53,8 @@ def compute_total_memory_kb(model: nn.Module, optimizer: torch.optim.Optimizer) 
         for v in state.values():
             if isinstance(v, torch.Tensor):
                 opt_bytes += v.numel() * v.element_size()
+    if hasattr(optimizer, "extra_memory_bytes") and callable(optimizer.extra_memory_bytes):
+        opt_bytes += int(optimizer.extra_memory_bytes())
 
     total_bytes = weight_bytes + grad_bytes + buffer_bytes + opt_bytes
     return {
