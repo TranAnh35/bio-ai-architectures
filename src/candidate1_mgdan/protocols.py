@@ -30,20 +30,20 @@ def _train_step(
     optimizer: torch.optim.Optimizer,
     xb: torch.Tensor,
     yb: torch.Tensor,
-) -> float:
+) -> torch.Tensor:
     if isinstance(model, (CosineNCM, RanPAC)):
-        return 0.0
+        return xb.new_zeros(())
     optimizer.zero_grad(set_to_none=True)
-    # Pure forward pass: ZERO target leakage into routing (Lean F1)
+    # Pure forward pass: ZERO target leakage into routing (Lean F1) & ZERO per-step `.item()` GPU sync!
     logits = model(xb)
     loss = model.compute_task_loss(logits, yb) + model.compute_extra_loss(xb, logits)
     loss.backward()
     model.post_backward_gate()
     optimizer.step()
-    loss_val = float(loss.detach().item())
-    model.set_last_loss(loss_val)
+    loss_det = loss.detach()
+    model.set_last_loss(loss_det)
     model.post_step_update()
-    return loss_val
+    return loss_det
 
 
 @torch.no_grad()
@@ -91,13 +91,13 @@ def eval_static_iid(
 
     train_samples_seen = 0
     total_steps = 0
-    last_loss = 0.0
+    last_loss_t = torch.tensor(0.0, device=device)
     model.train()
     for _ in range(epochs):
         perm = torch.randperm(n_tr, device=device)
         for i in range(0, n_tr, batch_size):
             idx = perm[i : i + batch_size]
-            last_loss = _train_step(model, optimizer, X_tr[idx], y_tr[idx])
+            last_loss_t = _train_step(model, optimizer, X_tr[idx], y_tr[idx])
             if not isinstance(model, (CosineNCM, RanPAC)):
                 scheduler.step()
             train_samples_seen += int(idx.shape[0])
@@ -107,6 +107,7 @@ def eval_static_iid(
     if device.type == "cuda":
         torch.cuda.synchronize()
     ms_per_step = ((time.perf_counter() - t0) * 1000.0) / max(1, total_steps)
+    last_loss = float(last_loss_t.item())
 
     iid_acc, test_eval_count, h_cat = _eval_full_tensor(model, X_te, y_te)
     mem = compute_total_memory_kb(model, optimizer)
@@ -152,7 +153,7 @@ def eval_split_class_il(
     total_steps = 0
     train_samples_seen = 0
     total_train_in_tasks = 0
-    last_loss = 0.0
+    last_loss_t = torch.tensor(0.0, device=device)
 
     for t_idx, (c_lo, c_hi) in enumerate(task_splits):
         model.set_active_classes(c_lo, c_hi)
@@ -171,7 +172,7 @@ def eval_split_class_il(
             perm = torch.randperm(n_t, device=device)
             for i in range(0, n_t, batch_size):
                 idx = perm[i : i + batch_size]
-                last_loss = _train_step(model, optimizer, Xt[idx], yt[idx])
+                last_loss_t = _train_step(model, optimizer, Xt[idx], yt[idx])
                 if not isinstance(model, (CosineNCM, RanPAC)):
                     scheduler.step()
                 train_samples_seen += int(idx.shape[0])
@@ -186,6 +187,7 @@ def eval_split_class_il(
     if device.type == "cuda":
         torch.cuda.synchronize()
     ms_per_step = ((time.perf_counter() - t0) * 1000.0) / max(1, total_steps)
+    last_loss = float(last_loss_t.item())
 
     per_task_acc: List[float] = []
     eval_hiddens: List[torch.Tensor] = []
@@ -247,7 +249,7 @@ def eval_plasticity_stress(
     task_accs: List[float] = []
     total_steps = 0
     train_samples_seen = 0
-    last_loss = 0.0
+    last_loss_t = torch.tensor(0.0, device=device)
 
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -261,7 +263,7 @@ def eval_plasticity_stress(
             order = torch.randperm(n_tr, device=device)
             for i in range(0, n_tr, batch_size):
                 idx = order[i : i + batch_size]
-                last_loss = _train_step(model, optimizer, X_tr[idx][:, perm], y_tr[idx])
+                last_loss_t = _train_step(model, optimizer, X_tr[idx][:, perm], y_tr[idx])
                 train_samples_seen += int(idx.shape[0])
                 total_steps += 1
         acc_t, _, _ = _eval_full_tensor(model, X_te[:, perm], y_te)
@@ -272,6 +274,7 @@ def eval_plasticity_stress(
     if device.type == "cuda":
         torch.cuda.synchronize()
     ms_per_step = ((time.perf_counter() - t0) * 1000.0) / max(1, total_steps)
+    last_loss = float(last_loss_t.item())
 
     anchor_accs: List[float] = []
     eval_hiddens: List[torch.Tensor] = []

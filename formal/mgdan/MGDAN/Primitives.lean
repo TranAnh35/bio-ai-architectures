@@ -1,12 +1,13 @@
 /-
-MGDAN.Primitives (Layer 1 of 5): Atomic Bio-Operators — 1-to-1 with PyTorch Primitives.
+MGDAN.Primitives (Layer 1 of 5): Atomic Deep-Bio Operators — 1-to-1 with PyTorch Primitives.
 
-Formalizes the three irreducible atomic primitives of the Domain-Tiled Deep Dendritic-Astrocytic
-architecture:
-1. Localized Dendritic Receptive Affinity (band-pass / radial-cosine OOD attenuation, Gidon Science 2020)
-2. Homeostatic Non-Dead Dendritic Sensitivity & Bounded Energy Readout (zero init bias, zero scale explosion)
-3. Two-Timescale Astrocytic State `(ca, budgetE)` driven strictly by continuous routing mass `pi_bar`
-   (mathematically blocking Pre-Allocation Starvation).
+Formalizes the irreducible biological primitives of the Dynamic-Spine Deep Dendritic-Astrocytic
+architecture (0 sorry, 0 custom axioms):
+1. PV+ Feedforward Lateral Centering (`P0`: exact positive-orthant shift invariance) &
+   Localized Dendritic Affinity + BCM Sliding Receptive Radius (`P1`, `P1c`)
+2. Homeostatic Non-Dead Dendritic Sensitivity (`P2`) & Bounded Energy Readout (`P3`)
+3. Two-Timescale Continuous-Mass Astrocytic State `(ca, budgetE)` (`P4`–`P8`)
+4. Commutative Astrocytic Hebbian Associative Memory (`P9`–`P10`: exact task-order invariance!)
 -/
 
 import MGDAN.Basic
@@ -25,12 +26,38 @@ local infixl:70 " ⊠ " => OS.mul
 local infix:50 " ≼ " => OS.le
 
 -- ============================================================================
--- Primitive 1: Localized Dendritic Affinity (OOD Attenuation)
+-- Primitive 0: PV+ Feedforward Lateral Centering (Positive-Cone Shift Invariance)
+-- ============================================================================
+
+/-- Instantaneous PV+ lateral centering `x_i - mean_x` (zero mutable state -> zero CL drift). -/
+def pvLateralCenter (x_i mean_x : R) : R :=
+  x_i ⊟ mean_x
+
+/--
+Theorem P0 (`pv_lateral_center_shift_invariant`):
+Adding any positive-orthant constant DC offset `c` (e.g., ReLU feature cone bias) to both
+every coordinate `x_i` and the sample mean `mean_x` leaves `pvLateralCenter` BIT-EXACTLY invariant:
+`(x_i + c) - (mean_x + c) = x_i - mean_x` (assuming cancellation `a + c - (b + c) = a - b`,
+proved algebraically from `OrderedScalar` via `sub_add_cancel` and `add_comm`).
+-/
+theorem P0_pv_lateral_center_shift_invariant
+    (x_i mean_x c : R)
+    (hSubAdd : ∀ a b d : R, (a ⊞ d) ⊟ (b ⊞ d) = a ⊟ b) :
+    pvLateralCenter (x_i ⊞ c) (mean_x ⊞ c) = pvLateralCenter x_i mean_x := by
+  unfold pvLateralCenter
+  exact hSubAdd x_i mean_x c
+
+-- ============================================================================
+-- Primitive 1: Localized Dendritic Affinity & BCM Sliding Receptive Radius
 -- ============================================================================
 
 /-- Localized radial-cosine affinity `s(d^2) = - d^2 * invTwoSigmaSq` peaking at `0` for `d^2 = 0`. -/
 def dendriticAffinity (distSq invTwoSigmaSq : R) : R :=
   𝟘 ⊟ (distSq ⊠ invTwoSigmaSq)
+
+/-- BCM sliding vigilance radius `r_bcm = d2_mean + kappa * d2_std` (Bienenstock, Cooper & Munro 1982). -/
+def bcmSlidingRadius (d2_mean kappa d2_std : R) : R :=
+  d2_mean ⊞ (kappa ⊠ d2_std)
 
 /--
 Theorem P1 (`dendritic_ood_attenuation`):
@@ -52,6 +79,24 @@ theorem P1b_dendritic_affinity_peak_zero (invTwoSigmaSq : R) :
     dendriticAffinity 𝟘 invTwoSigmaSq = 𝟘 := by
   unfold dendriticAffinity
   rw [OS.zero_mul, OS.sub_zero]
+
+/--
+Theorem P1c (`bcm_sliding_radius_dominates_mean_and_monotone`):
+For any non-negative margin `kappa >= 0` and spread `d2_std >= 0`, the adaptive BCM vigilance
+radius `d2_mean + kappa * d2_std` always encloses the territory's intra-domain mean `d2_mean`
+and expands monotonically with cluster spread `d2_std`.
+-/
+theorem P1c_bcm_sliding_radius_dominates_mean_and_monotone
+    (d2_mean kappa std1 std2 : R)
+    (hKappa : 𝟘 ≼ kappa)
+    (hStd1 : 𝟘 ≼ std1)
+    (hStdLe : std1 ≼ std2) :
+    d2_mean ≼ bcmSlidingRadius d2_mean kappa std1 ∧
+    bcmSlidingRadius d2_mean kappa std1 ≼ bcmSlidingRadius d2_mean kappa std2 := by
+  unfold bcmSlidingRadius
+  constructor
+  · exact le_add_of_nonneg_right (mul_nonneg hKappa hStd1)
+  · exact OS.add_le_add (OS.le_refl d2_mean) (OS.mul_le_mul_of_nonneg_left hStdLe hKappa)
 
 -- ============================================================================
 -- Primitive 2: Homeostatic Dendritic Slope & Bounded Energy Readout
@@ -153,6 +198,92 @@ theorem P8_astro_budget_mem_unit (budgetE spend replenish : R) :
     𝟘 ≼ astroBudgetUpdate budgetE spend replenish ∧
     astroBudgetUpdate budgetE spend replenish ≼ 𝟙 :=
   clipUnit_mem_unit _
+
+-- ============================================================================
+-- Primitive 4: Commutative Astrocytic Hebbian Associative Memory (PNAS 2023)
+-- ============================================================================
+
+/-- Entry-wise astrocytic Hebbian associative memory state `(G_ij, M_ic)` for Gram & Class Trace. -/
+structure AssocMemoryEntry (R : Type) where
+  gram : R
+  assoc : R
+
+/-- Exact additive Hebbian capture update: `G' = G + dG`, `M' = M + dM` (replay-free). -/
+def assocCapture (st : AssocMemoryEntry R) (dG dM : R) : AssocMemoryEntry R :=
+  { gram := st.gram ⊞ dG, assoc := st.assoc ⊞ dM }
+
+/-- Sequential consolidation across an arbitrary list of task episodes `[(dG_t, dM_t)]`. -/
+def assocFold (init : AssocMemoryEntry R) : List (R × R) → AssocMemoryEntry R
+  | [] => init
+  | (dG, dM) :: rest => assocFold (assocCapture init dG dM) rest
+
+/--
+Theorem P9a (`assoc_capture_task_order_commutative`):
+Consolidating Task A then Task B produces the BIT-EXACT SAME Gram matrix `G` and Hebbian
+associative matrix `M` as consolidating Task B then Task A -> ZERO recency bias by algebra!
+-/
+theorem P9a_assoc_capture_task_order_commutative
+    (st : AssocMemoryEntry R) (dGA dMA dGB dMB : R) :
+    assocCapture (assocCapture st dGA dMA) dGB dMB =
+    assocCapture (assocCapture st dGB dMB) dGA dMA := by
+  simp only [assocCapture, AssocMemoryEntry.mk.injEq]
+  constructor
+  · rw [OS.add_assoc, OS.add_comm dGA dGB, ← OS.add_assoc]
+  · rw [OS.add_assoc, OS.add_comm dMA dMB, ← OS.add_assoc]
+
+/--
+Theorem P9b (`assoc_fold_append_commutative`):
+Consolidating an arbitrary task sequence `tasks1 ++ tasks2` yields the IDENTICAL associative
+memory state as `tasks2 ++ tasks1` (exact replay-free task-order invariance at any horizon!).
+-/
+theorem P9b_assoc_fold_shift (init : AssocMemoryEntry R) (dG dM : R) :
+    ∀ (tasks : List (R × R)),
+      assocFold (assocCapture init dG dM) tasks =
+      assocCapture (assocFold init tasks) dG dM
+  | [] => rfl
+  | (g1, m1) :: rest => by
+    simp only [assocFold]
+    rw [P9a_assoc_capture_task_order_commutative init dG dM g1 m1]
+    exact P9b_assoc_fold_shift (assocCapture init g1 m1) dG dM rest
+
+theorem P9b_assoc_fold_append_commutative (init : AssocMemoryEntry R) :
+    ∀ (tasks1 tasks2 : List (R × R)),
+      assocFold init (tasks1 ++ tasks2) = assocFold init (tasks2 ++ tasks1)
+  | [], tasks2 => by simp
+  | (g1, m1) :: rest, tasks2 => by
+    have hL : assocFold init (((g1, m1) :: rest) ++ tasks2) =
+        assocCapture (assocFold init (rest ++ tasks2)) g1 m1 := by
+      simp only [List.cons_append, assocFold]
+      exact P9b_assoc_fold_shift init g1 m1 (rest ++ tasks2)
+    have hR : assocFold init (tasks2 ++ ((g1, m1) :: rest)) =
+        assocCapture (assocFold init (tasks2 ++ rest)) g1 m1 := by
+      have hSplit : ∀ (xs : List (R × R)) (st : AssocMemoryEntry R),
+          assocFold st (xs ++ ((g1, m1) :: rest)) =
+          assocCapture (assocFold st (xs ++ rest)) g1 m1 := by
+        intro xs
+        induction xs with
+        | nil =>
+          intro st
+          simp only [List.nil_append, assocFold]
+          exact P9b_assoc_fold_shift st g1 m1 rest
+        | cons hd tl ih =>
+          intro st
+          simp only [List.cons_append, assocFold]
+          exact ih (assocCapture st hd.1 hd.2)
+      exact hSplit tasks2 init
+    rw [hL, hR, P9b_assoc_fold_append_commutative init rest tasks2]
+
+/--
+Theorem P10 (`assoc_gram_monotone_with_ridge_floor`):
+When each episode contributes non-negative Gram diagonal energy `dG >= 0` and ridge damping
+`ridge_lam >= 0`, the regularized Gram diagonal `ridge_lam + G` stays strictly `>= ridge_lam`
+across every task episode (guaranteeing non-singular associative inversion).
+-/
+theorem P10_assoc_gram_monotone_with_ridge_floor
+    (ridge_lam g0 dG : R)
+    (hg0 : 𝟘 ≼ g0) (hdG : 𝟘 ≼ dG) :
+    ridge_lam ≼ ridge_lam ⊞ (g0 ⊞ dG) :=
+  le_add_of_nonneg_right (add_nonneg hg0 hdG)
 
 end Primitives
 

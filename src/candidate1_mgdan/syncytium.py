@@ -1,10 +1,17 @@
-"""First-Principles Domain-Tiled Deep Dendritic-Astrocytic Operators & Metaplastic Optimizer.
+"""First-Principles Dynamic-Spine Deep Dendritic-Astrocytic Operators & Metaplastic Optimizer.
 
 Exact 1-to-1 PyTorch translation of the 5-Layer Lean 4 formal specification (`formal/mgdan/MGDAN/`):
-- `Primitives.lean`: `dendriticAffinity`, `HomeostaticBioAct`, `BoundedEnergyReadout`, continuous-mass `AstroDomainState`.
-- `ForwardFlow.lean`: `TripartiteDendriticBlock` (`trainForward == evalForward`, zero `targets`, zero-copy GEMM, active FLOPs < Dense).
-- `OptimizerStep.lean`: `MetaplasticAdamW` (exact zero drift when `gamma = 0` even with nonzero prior momentum & weight decay).
-- `DynamicalSystem.lean`: S1 (Safety), L1 (Zero Pre-Allocation Starvation), L2 (Plastic Capacity), H1 (Homeostatic Saturation Recovery).
+- `Primitives.lean`: `P0` (PV+ Lateral Centering shift-invariance), `P1/P1c` (BCM sliding vigilance
+  radius), `P2` (non-dead sensitivity; strongest case `ZeroAct` df/dz = 1), `P4-P8` (two-timescale
+  continuous-mass astrocyte state), `P9a/P9b/P10` (commutative Astrocytic Associative Memory).
+- `ForwardFlow.lean`: `F1` (`trainForward == evalForward`, zero `targets`), `F2` (zero-init static
+  equivalence), `F4` (pool parity `2*S*d = 2*d*d`), `F5` (Dynamic Spine Pool conservation
+  `sum_m r_m(t) + r_free(t) = S`), `F6` (zero-init synaptogenesis continuity), `F7` (strict
+  free-spine silence), `F8` (multi-layer sparse glial orthogonality), `F9` (inter-laminar `C`).
+- `OptimizerStep.lean`: `O1` (bit-exact zero drift), `O4` (LC-NE fast state reset clearing `mom` & `var`),
+  `O5a/O5b` (dynamic per-spine metaplastic inheritance from `A_owner[m, s]`).
+- `DynamicalSystem.lean`: `S1/S2` (Safety), `L1/L2/H1` (Liveness & Homeostasis), `D1a/D1b`
+  (Synaptogenesis & MEGF10 pruning), `PNN1` (Track-2 Bio-PNN shared-backbone zero drift).
 """
 
 from __future__ import annotations
@@ -48,18 +55,15 @@ class BioDivisiveNorm(nn.Module):
         return x / rms
 
 
-class TripartiteDendriticBlock(nn.Module):
-    """Single Domain-Tiled Dendritic-Astrocytic Layer (1-to-1 with Lean 4 Layers 1-4).
+class DynamicSpineSyncytiumLayer(nn.Module):
+    """Dynamic-Spine Cortical Layer with Astrocyte-Owned Spine Pool & Inter-Laminar Coupling.
 
-    Contains `M` astrocyte territories, each ensheathing its own low-rank dendritic compartment
-    `(W_down[m], b_down[m], W_up[m])` and two-timescale astrocyte state `(astro_ca[m], metabolic_budget[m])`.
-
-    Key invariants enforced structurally:
-    - F1: `forward()` NEVER accepts `targets` -> `trainForward == evalForward` bit-identically.
-    - F2: When `zero_init_up=True`, `W_up = 0` -> exact static residual identity at initialization.
-    - F4: Contiguous `[M, r, d]` layout computes all active compartments in 2 cuBLAS GEMMs (zero gather copy).
-    - L1: Continuous routing mass `pi_bar` + thresholded `ReLU(ca - theta_a)` guarantees 0 pre-allocation starvation.
-    - H1: Saturation-triggered homeostatic replenishment restores `E_m >= E_min` on least-recently-used domains.
+    Exact 1-to-1 PyTorch implementation of Lean 4 Layers 1-4:
+    - Contiguous cortical spine pool of size `S` (`W_down [S, d_in]`, `W_up [S, d_out]`, 2 cuBLAS GEMMs).
+    - Non-overlapping astrocyte ownership matrix `A_owner [M, S]` (`sum_m r_m(t) + r_free(t) == S`, Lean F5).
+    - Default `act_type='zero'` (`Identity`, df/dz = 1 everywhere): verified Stage-Ib winner because
+      combinatorial inter-laminar astrocyte routing + divisive norm provides full deep nonlinearity!
+    - ZERO host-device sync anywhere in `route()`, `_vectorized_key_update()`, or `post_step_update()`.
     """
 
     def __init__(
@@ -67,21 +71,27 @@ class TripartiteDendriticBlock(nn.Module):
         d_in: int,
         d_out: int,
         num_territories: int = 16,
-        rank: int = 16,
+        num_spines: Optional[int] = None,
+        rank: Optional[int] = None,
         top_k: int = 4,
-        route_temp: float = 10.0,
+        act_type: str = "zero",  # 'zero' (verified winner) | 'homeo'
+        dynamic_rank: bool = True,
+        use_inter_laminar: bool = False,
+        prev_territories: Optional[int] = None,
+        route_temp: float = 8.0,
         inv_two_sigma_sq: float = 2.5,
-        novel_dist_sq: float = 1.45,
+        bcm_kappa: float = 0.85,
         ood_batch_frac: float = 0.15,
-        lambda_sync: float = 0.5,
-        alpha_res: float = 1.0,
-        tau_a: float = 4.0,
+        lambda_sync: float = 0.65,
+        alpha_res: float = 0.75,
+        tau_a: float = 3.0,
         theta_a: float = 0.04,
-        alpha_spend: float = 0.65,
-        loss_thresh: float = 0.75,
+        alpha_spend: float = 0.80,
+        loss_thresh: float = 0.85,
         sat_thresh: float = 0.20,
-        e_min_replenish: float = 0.65,
-        key_lr: float = 0.15,
+        e_min_replenish: float = 0.85,
+        key_lr: float = 0.20,
+        astro_stride: int = 4,
         eps_homeo: float = 0.1,
         use_astrocyte: bool = True,
         use_forward_gain: bool = True,
@@ -93,11 +103,20 @@ class TripartiteDendriticBlock(nn.Module):
         self.d_in = d_in
         self.d_out = d_out
         self.M = num_territories
-        self.r = rank
+        if num_spines is not None:
+            self.S = num_spines
+        elif rank is not None:
+            self.S = num_territories * rank
+        else:
+            self.S = max(d_out, num_territories * 8)
+        self.r = max(1, self.S // max(1, num_territories))
         self.top_k = min(top_k, num_territories)
+        self.act_type = act_type
+        self.dynamic_rank = dynamic_rank and use_astrocyte
+        self.use_inter_laminar = use_inter_laminar and (prev_territories is not None)
         self.route_temp = route_temp
         self.inv_two_sigma_sq = inv_two_sigma_sq
-        self.novel_dist_sq = novel_dist_sq
+        self.bcm_kappa = bcm_kappa
         self.ood_batch_frac = ood_batch_frac
         self.lambda_sync = lambda_sync
         self.alpha_res = alpha_res
@@ -108,172 +127,219 @@ class TripartiteDendriticBlock(nn.Module):
         self.sat_thresh = sat_thresh
         self.e_min_replenish = e_min_replenish
         self.key_lr = key_lr
+        self.astro_stride = max(1, astro_stride)
         self.use_astrocyte = use_astrocyte
         self.use_forward_gain = use_forward_gain
         self.use_metabolic_gate = use_metabolic_gate
         self.residual = residual and (d_in == d_out)
 
-        # Domain-tiled dendritic compartment weights (axis 0 == domain m for direct metaplastic gating)
-        self.W_down = nn.Parameter(torch.empty(num_territories, rank, d_in))
-        self.b_down = nn.Parameter(torch.zeros(num_territories, rank))
-        self.W_up = nn.Parameter(torch.empty(num_territories, rank, d_out))
+        # Contiguous cortical spine pool (axis 0 == spine s for O1/O5 per-spine metaplastic gating)
+        self.W_down = nn.Parameter(torch.empty(self.S, d_in))
+        self.b_down = nn.Parameter(torch.zeros(self.S))
+        self.W_up = nn.Parameter(torch.empty(self.S, d_out))
         nn.init.kaiming_uniform_(self.W_down, a=math.sqrt(5))
         if zero_init_up:
             nn.init.zeros_(self.W_up)
         else:
-            bound = 1.0 / math.sqrt(max(1, rank * self.top_k))
+            bound = 1.0 / math.sqrt(max(1, self.r * self.top_k))
             nn.init.uniform_(self.W_up, -bound, bound)
 
-        # Dendritic activation & divisive normalization
-        self.act = HomeostaticBioAct(eps_homeo=eps_homeo)
+        self.act: nn.Module = nn.Identity() if act_type == "zero" else HomeostaticBioAct(eps_homeo=eps_homeo)
         self.norm = BioDivisiveNorm(d_out)
 
-        # Unsupervised self-organizing dendritic receptive centers (unit-norm keys in R^{d_in})
-        keys_init = F.normalize(torch.randn(num_territories, d_in), dim=-1, eps=1e-6)
-        self.register_buffer("keys", keys_init)
-        self.register_buffer("key_committed", torch.zeros(num_territories))
+        # Astrocyte-to-Spine Non-Overlapping Ownership Matrix A_owner [M, S] (Lean F5 & D1)
+        A_init = torch.zeros(num_territories, self.S)
+        if not self.dynamic_rank:
+            per_m = self.S // num_territories
+            self.r_min = per_m
+            self.r_max = per_m
+            for m in range(num_territories):
+                lo = m * per_m
+                hi = self.S if m == num_territories - 1 else (m + 1) * per_m
+                A_init[m, lo:hi] = 1.0
+        else:
+            r_seed = max(4, self.S // (2 * num_territories))
+            r_seed = min(r_seed, max(1, self.S // num_territories))
+            self.r_min = r_seed
+            self.r_max = min(max(r_seed, self.S // 4), max(r_seed * 3, 2 * (self.S // num_territories)))
+            for m in range(num_territories):
+                A_init[m, m * r_seed : (m + 1) * r_seed] = 1.0
+        self.register_buffer("A_owner", A_init)
+        self.register_buffer("spine_util", torch.ones(self.S) * 0.1)
+        self.register_buffer("spine_age", torch.zeros(self.S))
+        self.register_buffer("_spine_gamma", torch.ones(self.S))
+        self.register_buffer("_spine_reset", torch.zeros(self.S))
 
-        # Two-timescale astrocyte state (1-to-1 with Lean `AstroDomainState`)
+        # Unsupervised self-organizing dendritic keys + BCM sliding receptive radius (Lean P0, P1, P1c)
+        self.register_buffer("keys", F.normalize(torch.randn(num_territories, d_in), dim=-1, eps=1e-6))
+        self.register_buffer("key_committed", torch.zeros(num_territories))
+        self.register_buffer("bcm_d2_mean", torch.full((num_territories,), 1.0))
+        self.register_buffer("bcm_d2_var", torch.full((num_territories,), 0.06))
+        self.register_buffer("_frontier_tie", -1e-3 * torch.arange(num_territories, dtype=torch.float32).unsqueeze(0))
+        self.register_buffer("_cached_uncomm_aff", torch.full((1, num_territories), -1.1 * inv_two_sigma_sq))
+        self.register_buffer("_cached_is_comm", torch.zeros(1, num_territories, dtype=torch.bool))
+
+        # Inter-laminar Hebbian gap-junction coupling C [M_prev, M] (Lean F9)
+        if self.use_inter_laminar and prev_territories is not None:
+            if prev_territories == num_territories:
+                C0 = torch.eye(prev_territories, num_territories)
+            else:
+                C0 = torch.full((prev_territories, num_territories), 1.0 / float(num_territories))
+            self.register_buffer("C_laminar", C0)
+        else:
+            self.C_laminar = None
+
+        # Two-timescale continuous-mass astrocyte state (Lean P4-P8, S1, L1, H1)
         self.register_buffer("astro_ca", torch.zeros(num_territories))
         self.register_buffer("metabolic_budget", torch.ones(num_territories))
         self.register_buffer("last_active_step", torch.zeros(num_territories))
         self.register_buffer("_cached_gamma", torch.ones(num_territories))
-        self.register_buffer("loss_ema", torch.tensor(2.0))
+        self.register_buffer("loss_fast", torch.tensor(2.0))
+        self.register_buffer("loss_slow", torch.tensor(2.0))
 
         self._step_int: int = 0
+        self._has_reset: bool = False
         self._last_pi: Optional[torch.Tensor] = None
+        self._last_prev_pi: Optional[torch.Tensor] = None
         self._last_h_hat: Optional[torch.Tensor] = None
+        self._last_u_abs: Optional[torch.Tensor] = None
         self._refresh_gamma()
 
     @torch.no_grad()
     def _refresh_gamma(self) -> None:
-        """Compute smooth-with-hard-zero metaplastic gate gamma_m in [0, 1].
-
-        Hard-zeros below 0.05 so consolidated domains satisfy Lean O1 (`gamma = 0` -> bit-exact zero drift).
-        """
+        """Refresh domain gamma, per-spine inherited gamma (Lean O5a/O5b), and routing caches."""
         if (not self.use_astrocyte) or (not self.use_metabolic_gate):
             self._cached_gamma.fill_(1.0)
-            return
-        e = self.metabolic_budget
-        # Smooth ramp on [0.05, 0.55] -> [0, 1], identically 0.0 when E <= 0.05 (exact O1/S1!)
-        g = ((e - 0.05) / 0.50).clamp(0.0, 1.0)
-        self._cached_gamma.copy_(g)
+        else:
+            self._cached_gamma.copy_(((self.metabolic_budget - 0.05) / 0.50).clamp(0.0, 1.0))
+
+        # Exact Lean O5: gamma_spine[s] = sum_m A[m, s] * gamma_m + (1 - sum_m A[m, s])
+        owned_mask = self.A_owner.sum(dim=0).clamp(0.0, 1.0)
+        owned_gamma = self._cached_gamma @ self.A_owner
+        self._spine_gamma.copy_(owned_gamma + (1.0 - owned_mask))
+
+        # Cache routing metadata so route() runs in minimal GPU ops
+        self._cached_is_comm.copy_((self.key_committed > 0.5).unsqueeze(0))
+        bcm_r = (self.bcm_d2_mean + self.bcm_kappa * torch.sqrt(self.bcm_d2_var.clamp(min=1e-4))).clamp(0.20, 1.95)
+        cnt = self.key_committed.sum()
+        mean_r = (bcm_r * self.key_committed).sum() / cnt.clamp(min=1.0)
+        eff_r = torch.where(cnt > 0.5, mean_r, torch.tensor(1.1, device=self.keys.device, dtype=self.keys.dtype))
+        self._cached_uncomm_aff.copy_((-eff_r * self.inv_two_sigma_sq) + self._frontier_tie)
 
     def get_domain_gammas(self) -> torch.Tensor:
         return self._cached_gamma
 
-    def metaplastic_param_specs(self) -> List[Tuple[nn.Parameter, Callable[[], torch.Tensor]]]:
-        """Return (parameter, gamma_getter) pairs for MetaplasticAdamW (axis 0 == domain m)."""
+    def get_spine_gammas(self) -> torch.Tensor:
+        return self._spine_gamma
+
+    def get_spine_reset_mask(self) -> torch.Tensor:
+        return self._spine_reset
+
+    def metaplastic_param_specs(
+        self,
+    ) -> List[Tuple[nn.Parameter, Callable[[], torch.Tensor], Callable[[], torch.Tensor]]]:
+        """Return `(param, gamma_getter, reset_getter)` pairs aligned with axis 0 == spine s (Lean O1/O4/O5)."""
         return [
-            (self.W_down, self.get_domain_gammas),
-            (self.b_down, self.get_domain_gammas),
-            (self.W_up, self.get_domain_gammas),
+            (self.W_down, self.get_spine_gammas, self.get_spine_reset_mask),
+            (self.b_down, self.get_spine_gammas, self.get_spine_reset_mask),
+            (self.W_up, self.get_spine_gammas, self.get_spine_reset_mask),
         ]
+
+    @staticmethod
+    def _pv_lateral_center(h: torch.Tensor) -> torch.Tensor:
+        """Zero-state PV+ lateral centering (Lean P0: exact positive-cone shift & permutation invariance)."""
+        return F.normalize(h - h.mean(dim=-1, keepdim=True), dim=-1, eps=1e-6)
 
     def route(
         self,
         h: torch.Tensor,
         prev_pi: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Pure localized dendritic affinity routing (ZERO targets, ZERO CUDA host sync, Lean F1 & P1).
-
-        Returns `(pi_full [N, M], topk_pi [N, k], topk_idx [N, k])`.
-        """
-        h_hat = F.normalize(h.detach(), dim=-1, eps=1e-6)
-        k_hat = F.normalize(self.keys, dim=-1, eps=1e-6)
-        # Squared Euclidean distance on unit sphere: d^2 = 2 * (1 - cos) in [0, 4]
-        cos_sim = F.linear(h_hat, k_hat)
-        dist_sq = (2.0 * (1.0 - cos_sim)).clamp(min=0.0)
-        # Localized band-pass affinity s(d^2) = -d^2 * inv_two_sigma_sq (Lean P1)
-        comm_affinity = -dist_sq * self.inv_two_sigma_sq
-        # Committed domains compete by exact localized dendritic affinity; uncommitted domains
-        # sit strictly below the vigilance threshold so committed domains own in-distribution data
-        # while novel OOD samples trigger sparse single-slot recruitment (ZERO targets, train == eval!).
+        """Pure localized dendritic affinity routing (ZERO targets, ZERO host sync, Lean P0/P1/F1)."""
+        h_hat = self._pv_lateral_center(h.detach())
+        # d^2 = 2*(1 - cos) => -d^2 * inv = 2*inv*(cos - 1)
+        comm_aff = (F.linear(h_hat, self.keys) - 1.0) * (2.0 * self.inv_two_sigma_sq)
         if self.use_astrocyte:
-            frontier_tie = -1e-3 * torch.arange(self.M, device=h.device, dtype=h.dtype).unsqueeze(0)
-            uncomm_affinity = (-self.novel_dist_sq * self.inv_two_sigma_sq) + frontier_tie
-            is_comm = (self.key_committed > 0.5).unsqueeze(0)
-            affinity = torch.where(is_comm, comm_affinity, uncomm_affinity)
+            affinity = torch.where(self._cached_is_comm, comm_aff, self._cached_uncomm_aff)
         else:
-            affinity = comm_affinity
+            affinity = comm_aff
 
-        # Vertical gap-junction coupling from previous layer (when same M)
-        if prev_pi is not None and prev_pi.shape[-1] == self.M and self.lambda_sync > 0.0:
-            affinity = affinity + self.lambda_sync * prev_pi.detach()
-
-        logits = affinity
+        # Inter-laminar Hebbian gap-junction coupling C^(l-1 -> l) (Lean F9)
+        if prev_pi is not None and self.lambda_sync > 0.0:
+            if self.use_inter_laminar and self.C_laminar is not None and prev_pi.shape[-1] == self.C_laminar.shape[0]:
+                coupled = prev_pi.detach() @ self.C_laminar
+                coupled = coupled / coupled.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+                affinity = affinity + self.lambda_sync * coupled
+            elif prev_pi.shape[-1] == self.M:
+                affinity = affinity + self.lambda_sync * prev_pi.detach()
 
         if not self.use_forward_gain:
-            # Ablation: uniform weights across all M domains (disables selective dendritic routing)
             pi_full = torch.full((h.shape[0], self.M), 1.0 / float(self.M), device=h.device, dtype=h.dtype)
-            topk_vals, topk_idx = torch.topk(logits, k=self.top_k, dim=-1)
+            topk_vals, topk_idx = torch.topk(affinity, k=self.top_k, dim=-1)
             topk_pi = F.softmax(topk_vals * self.route_temp, dim=-1)
             return pi_full, topk_pi, topk_idx
 
-        topk_vals, topk_idx = torch.topk(logits, k=self.top_k, dim=-1)
+        topk_vals, topk_idx = torch.topk(affinity, k=self.top_k, dim=-1)
         topk_pi = F.softmax(topk_vals * self.route_temp, dim=-1)
-        pi_full = torch.zeros(h.shape[0], self.M, device=h.device, dtype=h.dtype)
+        pi_full = torch.zeros_like(affinity)
         pi_full.scatter_(1, topk_idx, topk_pi)
         return pi_full, topk_pi, topk_idx
 
     @torch.no_grad()
     def _vectorized_key_update(self, h_hat: torch.Tensor, pi_full: torch.Tensor) -> None:
-        """Unsupervised metaplastic winner-take-all & denoised OOD-cluster recruitment (ZERO CUDA sync, ZERO targets)."""
-        comm_mask = self.key_committed > 0.5  # [M]
-        k_hat = F.normalize(self.keys, dim=-1, eps=1e-6)
-        dist_sq = (2.0 * (1.0 - F.linear(h_hat, k_hat))).clamp(min=0.0)  # [N, M]
+        """Unsupervised BCM-adaptive OOD-cluster recruitment & WTA refinement (ZERO host sync, ZERO targets)."""
+        comm_mask = self.key_committed > 0.5
+        dist_sq = (2.0 * (1.0 - F.linear(h_hat, self.keys))).clamp(min=0.0)
+        bcm_r = (self.bcm_d2_mean + self.bcm_kappa * torch.sqrt(self.bcm_d2_var.clamp(min=1e-4))).clamp(0.20, 1.95)
 
-        # 1. Statistical OOD-cluster recruitment (NOT single-outlier chasing!):
-        #    Recruit AT MOST ONE uncommitted slot when >= ood_batch_frac of the batch falls outside
-        #    every committed domain's vigilance radius, initializing to the denoised mean of OOD samples
-        #    closest to the furthest OOD anchor (exact sub-cluster discovery without label leakage!).
-        d2_comm = torch.where(comm_mask.unsqueeze(0), dist_sq, torch.full_like(dist_sq, 4.0))
-        min_d2 = d2_comm.min(dim=-1).values  # [N]
-        ood_mask = min_d2 > self.novel_dist_sq  # [N] bool
-        ood_frac = ood_mask.to(h_hat.dtype).mean()
-        has_ood_cluster = ood_frac >= self.ood_batch_frac
-        uncomm_mask = (~comm_mask) & (self._cached_gamma > 0.0)
-        has_free = uncomm_mask.any()
-        free_slot = uncomm_mask.to(torch.long).argmax()
-        should_recruit = (has_ood_cluster & has_free).to(h_hat.dtype)
-        slot_oh = F.one_hot(free_slot, num_classes=self.M).to(h_hat.dtype)  # [M]
+        excess = torch.where(comm_mask.unsqueeze(0), dist_sq - bcm_r.unsqueeze(0), torch.full_like(dist_sq, 4.0))
+        min_ex = excess.min(dim=-1).values
+        ood_mask = min_ex > 0.0
+        has_ood = ood_mask.to(h_hat.dtype).mean() >= self.ood_batch_frac
+        uncomm = (~comm_mask) & (self._cached_gamma > 0.0)
+        should_rec = (has_ood & uncomm.any()).to(h_hat.dtype)
+        slot_oh = F.one_hot(uncomm.to(torch.long).argmax(), num_classes=self.M).to(h_hat.dtype)
 
-        # Local neighborhood around furthest OOD sample (top 25% of OOD samples closest to anchor)
-        # gives a clean denoised sub-cluster centroid even on multi-modal batches!
-        anchor_idx = min_d2.argmax()
-        anchor_vec = h_hat[anchor_idx]  # [d]
-        sim_to_anchor = h_hat @ anchor_vec  # [N]
-        ood_w = ood_mask.to(h_hat.dtype) * F.relu(sim_to_anchor).pow(2)
-        ood_w_sum = ood_w.sum().clamp(min=1e-6)
-        new_centroid = F.normalize((ood_w.unsqueeze(-1) * h_hat).sum(dim=0) / ood_w_sum, dim=-1, eps=1e-6)
+        anc = h_hat[min_ex.argmax()]
+        ood_w = ood_mask.to(h_hat.dtype) * F.relu(h_hat @ anc).pow(2)
+        ood_sum = ood_w.sum().clamp(min=1e-6)
+        new_c = F.normalize((ood_w.unsqueeze(-1) * h_hat).sum(dim=0) / ood_sum, dim=-1, eps=1e-6)
 
-        recruited_keys = (
-            self.keys * (1.0 - should_recruit * slot_oh).unsqueeze(-1)
-            + (should_recruit * slot_oh).unsqueeze(-1) * new_centroid.unsqueeze(0)
-        )
-        new_comm = torch.maximum(self.key_committed, should_recruit * slot_oh)
+        rec_w = (should_rec * slot_oh).unsqueeze(-1)
+        rec_keys = self.keys * (1.0 - rec_w) + rec_w * new_c.unsqueeze(0)
+        new_comm = torch.maximum(self.key_committed, should_rec * slot_oh)
 
-        # 2. Winner-take-all (top-1) refinement ONLY for already-committed plastic domains (gamma_m > 0)
-        win_idx = pi_full.argmax(dim=-1)  # [N]
-        win_oh = F.one_hot(win_idx, num_classes=self.M).to(h_hat.dtype)  # [N, M]
-        win_mass = win_oh.sum(dim=0)  # [M]
-        has_win = (win_mass > 0.5) & comm_mask
-        centroid = (win_oh.t() @ h_hat) / win_mass.clamp(min=1.0).unsqueeze(-1)
-        eff_lr = self.key_lr * self._cached_gamma * has_win.to(h_hat.dtype)
-        refined_keys = (1.0 - eff_lr).unsqueeze(-1) * recruited_keys + eff_lr.unsqueeze(-1) * centroid
+        # Initialize newly recruited territory's BCM receptive radius from its local OOD cluster spread
+        d2_n = (2.0 * (1.0 - h_hat @ new_c)).clamp(min=0.0)
+        im = ((ood_w * d2_n).sum() / ood_sum).clamp(min=0.20)
+        iv = ((ood_w * (d2_n - im).pow(2)).sum() / ood_sum).clamp(min=0.02)
+        sm = should_rec * slot_oh
+        self.bcm_d2_mean.copy_(self.bcm_d2_mean * (1.0 - sm) + sm * im)
+        self.bcm_d2_var.copy_(self.bcm_d2_var * (1.0 - sm) + sm * iv)
 
-        self.keys.copy_(F.normalize(refined_keys, dim=-1, eps=1e-6))
+        # Winner-take-all refinement ONLY for already-committed plastic territories (gamma_m > 0)
+        win_oh = F.one_hot(pi_full.argmax(dim=-1), num_classes=self.M).to(h_hat.dtype)
+        wm = win_oh.sum(dim=0)
+        hw = ((wm > 0.5) & comm_mask).to(h_hat.dtype)
+        cent = (win_oh.t() @ h_hat) / wm.clamp(min=1.0).unsqueeze(-1)
+        elr = (self.key_lr * self._cached_gamma * hw).unsqueeze(-1)
+        self.keys.copy_(F.normalize((1.0 - elr) * rec_keys + elr * cent, dim=-1, eps=1e-6))
         self.key_committed.copy_(new_comm)
+
+        # Track BCM intra-territory distance mean & variance ONLY for plastic territories
+        d2_wm = (win_oh * dist_sq).sum(dim=0) / wm.clamp(min=1.0)
+        d2_wv = (win_oh * (dist_sq - self.bcm_d2_mean.unsqueeze(0)).pow(2)).sum(dim=0) / wm.clamp(min=1.0)
+        slr = 0.15 * self._cached_gamma * hw
+        self.bcm_d2_mean.copy_((1.0 - slr) * self.bcm_d2_mean + slr * d2_wm)
+        self.bcm_d2_var.copy_((1.0 - slr) * self.bcm_d2_var + slr * d2_wv.clamp(min=0.01))
 
     def forward(
         self,
         h: torch.Tensor,
         prev_pi: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Forward pass (Lean F1: strictly pure of targets -> train == eval bit-identically).
-
-        Supports 2D `[N, d]` and 3D `[N, L, d]` tensors seamlessly (for Track 2 Transformer/ResNet1D).
-        """
+        return_glia: bool = False,
+    ):
+        """Forward pass (Lean F1: strictly pure of targets -> train == eval bit-identically; Lean F7: zero free leak)."""
         orig_shape = h.shape
         if h.ndim > 2:
             h_2d = h.reshape(-1, orig_shape[-1])
@@ -284,87 +350,271 @@ class TripartiteDendriticBlock(nn.Module):
 
         pi_full, _, _ = self.route(h_2d, prev_pi=prev_2d)
 
+        # Exact Lean F7: spine_gate = pi @ A_owner ONLY (free spines stay strictly silent = 0!)
+        spine_gate = torch.matmul(pi_full, self.A_owner)  # [N, S]
+        u = self.act(F.linear(h_2d, self.W_down, self.b_down))  # [N, S]
+        z_glia = u * spine_gate  # [N, S] sparse astrocyte-gated dendritic code (Lean F8)
+        comp_out = torch.matmul(z_glia, self.W_up)  # [N, d_out]
+
         if self.training:
             self._last_pi = pi_full.detach()
-            self._last_h_hat = F.normalize(h_2d.detach(), dim=-1, eps=1e-6)
+            self._last_prev_pi = prev_2d.detach() if prev_2d is not None else None
+            self._last_h_hat = self._pv_lateral_center(h_2d.detach())
+            self._last_u_abs = z_glia.detach().abs().mean(dim=0)
 
-        # Contiguous 2-GEMM sparse compartment execution (ZERO gather copy, Lean F4)
-        u = F.linear(h_2d, self.W_down.reshape(self.M * self.r, self.d_in), self.b_down.reshape(self.M * self.r))
-        u = self.act(u).view(-1, self.M, self.r)
-        u = u * pi_full.unsqueeze(-1)
-        comp_out = torch.matmul(u.reshape(-1, self.M * self.r), self.W_up.reshape(self.M * self.r, self.d_out))
-
-        if self.residual:
-            out_2d = self.norm(h_2d + self.alpha_res * comp_out)
-        else:
-            out_2d = self.norm(comp_out)
+        out_2d = self.norm(h_2d + self.alpha_res * comp_out) if self.residual else self.norm(comp_out)
 
         if len(orig_shape) > 2:
             out = out_2d.reshape(*orig_shape[:-1], self.d_out)
             pi_out = pi_full.reshape(*orig_shape[:-1], self.M)
+            if return_glia:
+                return out, pi_out, z_glia.reshape(*orig_shape[:-1], self.S)
             return out, pi_out
+        if return_glia:
+            return out_2d, pi_full, z_glia
         return out_2d, pi_full
 
     @torch.no_grad()
-    def set_last_loss(self, loss_val: float) -> None:
-        self.loss_ema.mul_(0.9).add_(0.1 * float(loss_val))
+    def set_last_loss(self, loss_val: float | torch.Tensor) -> None:
+        if isinstance(loss_val, torch.Tensor):
+            l_t = loss_val.detach().to(device=self.loss_fast.device, dtype=self.loss_fast.dtype)
+            self.loss_fast.mul_(0.5).add_(0.5 * l_t)
+            self.loss_slow.mul_(0.9).add_(0.1 * l_t)
+        else:
+            v = float(loss_val)
+            self.loss_fast.mul_(0.5).add_(0.5 * v)
+            self.loss_slow.mul_(0.9).add_(0.1 * v)
 
     @torch.no_grad()
     def post_step_update(self) -> None:
-        """Exact 1-to-1 PyTorch transition of Lean `DynamicalSystem.domainStep` (L1 + H1)."""
+        """Slow-Timescale Zero-Sync Biological Astrocyte Transition (Lean L1 + H1 + D1a/D1b, ZERO host sync!)."""
         self._step_int += 1
+        self._spine_reset.zero_()
+        self._has_reset = False
+
+        if self._step_int > 1 and (self._step_int % self.astro_stride != 0):
+            return
         if self._last_pi is None or self._last_h_hat is None:
             return
 
         pi_full = self._last_pi
         h_hat = self._last_h_hat
+        prev_pi = self._last_prev_pi
         self._last_pi = None
+        self._last_prev_pi = None
         self._last_h_hat = None
 
-        # 1. Unsupervised metaplastic competitive key update
+        # 1. Per-spine utility tracking for MEGF10 structural pruning
+        if self._last_u_abs is not None:
+            self.spine_util.mul_(0.85).add_(0.15 * self._last_u_abs * self.W_up.detach().norm(dim=-1))
+            self.spine_age.add_(1.0)
+            self._last_u_abs = None
+
+        # 2. Unsupervised BCM key recruitment & WTA refinement
         if self.use_astrocyte:
             self._vectorized_key_update(h_hat, pi_full)
 
-        # 2. Continuous routing mass pi_bar (NEVER binary `> 0`! Enforces Lean L1!)
-        pi_bar = pi_full.mean(dim=0)  # [M] in [0, 1]
-        inv_tau = 1.0 / self.tau_a
-        self.astro_ca.mul_(1.0 - inv_tau).add_(inv_tau * pi_bar)
+        # 3. Inter-laminar Hebbian gap-junction coupling update (only on plastic target columns!)
+        if self.use_inter_laminar and prev_pi is not None and self.C_laminar is not None:
+            if prev_pi.shape[0] == pi_full.shape[0] and prev_pi.shape[1] == self.C_laminar.shape[0]:
+                co_act = (prev_pi.t() @ pi_full) / float(max(1, pi_full.shape[0]))
+                c_lr = 0.08 * self._cached_gamma.unsqueeze(0)
+                self.C_laminar.copy_((1.0 - c_lr) * self.C_laminar + c_lr * co_act)
 
-        # Track recency for saturation replenishment (H1)
-        recruited_now = pi_bar > self.theta_a
+        pi_bar = pi_full.mean(dim=0)
+
+        # 4. Dynamic Structural Plasticity (Lean D1a/D1b & F6: zero-init synaptogenesis + MEGF10 pruning)
+        if self.dynamic_rank:
+            owned_sum = self.A_owner.sum(dim=0)
+            free_mask = owned_sum < 0.5
+            r_per_m = self.A_owner.sum(dim=1)
+            need_cap = self.loss_fast > 0.35
+            demand = (
+                pi_bar
+                * self._cached_gamma
+                * (self.key_committed > 0.5).to(h_hat.dtype)
+                * (r_per_m < float(self.r_max)).to(h_hat.dtype)
+            )
+            do_grow = (need_cap & (demand.max() > 0.04) & free_mask.any()).to(h_hat.dtype)
+            m_oh = F.one_hot(demand.argmax(), num_classes=self.M).to(h_hat.dtype)
+            s_oh = F.one_hot(free_mask.to(torch.long).argmax(), num_classes=self.S).to(h_hat.dtype)
+            self.A_owner.add_(do_grow * torch.outer(m_oh, s_oh)).clamp_(0.0, 1.0)
+            # Zero-init W_up on newly claimed spine -> exact forward continuity (Lean F6!)
+            self.W_up.mul_((1.0 - do_grow * s_oh).unsqueeze(-1))
+            self._spine_reset.copy_(torch.maximum(self._spine_reset, do_grow * s_oh))
+
+            # MEGF10 pruning when free pool < 10%
+            free_frac = (1.0 - self.A_owner.sum(dim=0)).clamp(min=0.0).mean()
+            elig_m = ((self._cached_gamma > 0.5) & (self.A_owner.sum(dim=1) > float(self.r_min + 2))).to(h_hat.dtype)
+            elig_s = ((elig_m @ self.A_owner) > 0.5) & (self.spine_age > 12.0)
+            do_prune = ((free_frac < 0.10) & elig_s.any()).to(h_hat.dtype)
+            p_s = torch.where(elig_s, -self.spine_util, torch.full_like(self.spine_util, -1e9)).argmax()
+            p_oh = F.one_hot(p_s, num_classes=self.S).to(h_hat.dtype)
+            self.A_owner.mul_(1.0 - (do_prune * p_oh).unsqueeze(0))
+            self.W_up.mul_((1.0 - do_prune * p_oh).unsqueeze(-1))
+            self._spine_reset.copy_(torch.maximum(self._spine_reset, do_prune * p_oh))
+            self.spine_age.mul_(1.0 - do_prune * p_oh)
+            self._has_reset = True
+
+        # 5. Continuous-mass Ca2+ integration ONLY on committed territories (strict Lean L1!)
+        pi_bar_comm = pi_bar * self.key_committed if self.use_astrocyte else pi_bar
+        inv_tau = 1.0 / self.tau_a
+        self.astro_ca.mul_(1.0 - inv_tau).add_(inv_tau * pi_bar_comm)
         self.last_active_step.copy_(
-            torch.where(recruited_now, torch.full_like(self.last_active_step, float(self._step_int)), self.last_active_step)
+            torch.where(
+                pi_bar_comm > self.theta_a,
+                torch.full_like(self.last_active_step, float(self._step_int)),
+                self.last_active_step,
+            )
         )
 
-        # 3. Thresholded surprise-gated metaplastic spend (Lean P6, P7, L1)
         if self.use_astrocyte and self.use_metabolic_gate:
-            surprise = max(0.0, 1.0 - float(self.loss_ema.item()) / max(1e-6, self.loss_thresh))
+            surprise = (1.0 - self.loss_slow / max(1e-6, self.loss_thresh)).clamp(min=0.0)
             spend = self.alpha_spend * F.relu(self.astro_ca - self.theta_a) * surprise
-            # 4. Saturation-triggered homeostatic replenishment ONLY under novel surprise (exact Lean H1)
-            replenish = torch.zeros_like(self.metabolic_budget)
-            if float(self.metabolic_budget.max().item()) < self.sat_thresh and float(self.loss_ema.item()) >= self.loss_thresh:
-                # Recycle the top_k least-recently-used domains back to >= e_min_replenish
-                lru_idx = torch.topk(-self.last_active_step, k=self.top_k).indices
-                replenish[lru_idx] = self.e_min_replenish
-                # Reset their Ca2+ trace & commitment so they cleanly adapt to the novel task
-                self.astro_ca[lru_idx] = 0.0
-                self.key_committed[lru_idx] = 0.0
-            self.metabolic_budget.sub_(spend).add_(replenish).clamp_(0.0, 1.0)
+
+            # Fast LC-NE burst recovery on full saturation + high fast loss (Lean H1 + O4)
+            do_rep = ((self.metabolic_budget.max() < self.sat_thresh) & (self.loss_fast >= self.loss_thresh)).to(h_hat.dtype)
+            k_rec = max(self.top_k, self.M // 2)
+            lru_idx = torch.topk(-self.last_active_step, k=k_rec).indices
+            rep_mask = torch.zeros_like(self.metabolic_budget)
+            rep_mask.scatter_(0, lru_idx, do_rep.expand(k_rec))
+
+            self.metabolic_budget.sub_(spend).add_(rep_mask * self.e_min_replenish).clamp_(0.0, 1.0)
+            self.astro_ca.mul_(1.0 - rep_mask)
+            self.key_committed.mul_(1.0 - rep_mask)
+
+            rep_spines = (rep_mask @ self.A_owner).clamp(0.0, 1.0)
+            self._spine_reset.copy_(torch.maximum(self._spine_reset, rep_spines))
+            self._has_reset = True
+
         self._refresh_gamma()
 
     def active_flops_per_sample(self) -> int:
-        """Exact active FLOPs per sample: route + top_k active compartments (Lean F4b)."""
+        """Exact active FLOPs per sample: route + active top_k proportion of owned spines (Lean F4b)."""
         route = 2 * self.M * self.d_in
-        comp = 2 * self.top_k * self.r * (self.d_in + self.d_out)
+        active_spines = max(1, int(round(self.S * (float(self.top_k) / float(max(1, self.M))))))
+        comp = 2 * active_spines * (self.d_in + self.d_out)
         return route + comp
+
+    def rank_stats(self) -> Tuple[int, float, int, int]:
+        """Return `(r_min, r_mean, r_max, free_spines)` across all `M` territories."""
+        r = self.A_owner.sum(dim=1)
+        free = int((1.0 - self.A_owner.sum(dim=0)).clamp(min=0.0).sum().item())
+        return int(r.min().item()), float(r.mean().item()), int(r.max().item()), free
+
+
+class AstrocyticAssociativeReadout(nn.Module):
+    """Dual-Timescale Fast Teaching Head + Decoupled Two-Stream Astrocytic Associative Memory (Lean P9/P10).
+
+    - Fast plastic linear head `W_fast` drives deep gradient credit assignment during training and
+      handles 1-epoch continual plasticity (Permuted MNIST) when episode capture is not invoked.
+    - Slow astrocytic associative memory decouples the anchored sensory stream (`f_sens`) from the
+      adaptive multi-layer sparse glial stream (`f_glia`) into two compact block-diagonal Gram
+      matrices `(G_sens, M_sens)` and `(G_glia, M_glia)` — cutting memory 2x, accelerating solve 8x,
+      and preventing non-stationary glial eigenvalues from inverting sensory weights!
+    - Both streams accumulate exact additive Hebbian outer products -> BIT-EXACT task-order
+      commutativity (Lean P9a/P9b) and guaranteed PSD ridge floor (Lean P10).
+    """
+
+    def __init__(
+        self,
+        d_fast: int,
+        d_sens: int,
+        d_out: int,
+        d_glia: int = 0,
+        ridge_frac: float = 0.05,
+        ridge_min: float = 1.0,
+        glia_weight: float = 0.65,
+        use_associative_eval: bool = True,
+    ) -> None:
+        super().__init__()
+        self.d_fast = d_fast
+        self.d_sens = d_sens
+        self.d_glia = d_glia
+        self.d_assoc = d_sens + d_glia
+        self.d_out = d_out
+        self.ridge_frac = ridge_frac
+        self.ridge_min = ridge_min
+        self.glia_weight = glia_weight
+        self.use_associative_eval = use_associative_eval
+
+        self.W_fast = nn.Parameter(torch.empty(d_out, d_fast))
+        self.b_fast = nn.Parameter(torch.zeros(d_out))
+        nn.init.kaiming_uniform_(self.W_fast, a=math.sqrt(5))
+
+        # Stream 1: Anchored sensory / PNN-protected associative memory
+        self.register_buffer("G_gram", torch.zeros(d_sens, d_sens))
+        self.register_buffer("M_assoc", torch.zeros(d_sens, d_out))
+        self.register_buffer("W_assoc_cache", torch.zeros(d_sens, d_out))
+
+        # Stream 2: Multi-layer sparse dendritic-glial associative memory (optional when d_glia > 0)
+        if d_glia > 0:
+            self.register_buffer("G_glia", torch.zeros(d_glia, d_glia))
+            self.register_buffer("M_glia", torch.zeros(d_glia, d_out))
+            self.register_buffer("W_glia_cache", torch.zeros(d_glia, d_out))
+        else:
+            self.G_glia = None
+            self.M_glia = None
+            self.W_glia_cache = None
+
+        self.register_buffer("assoc_samples", torch.tensor(0.0))
+        self._assoc_dirty: bool = False
+
+    def forward(
+        self,
+        h_fast: torch.Tensor,
+        f_sens: Optional[torch.Tensor] = None,
+        f_glia: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self.training or (not self.use_associative_eval) or (f_sens is None) or (self.assoc_samples.item() <= 0.5):
+            return F.linear(h_fast, self.W_fast, self.b_fast)
+        if self._assoc_dirty:
+            self._solve_assoc()
+        logits = F.normalize(f_sens, dim=-1, eps=1e-6) @ self.W_assoc_cache
+        if self.d_glia > 0 and f_glia is not None and self.W_glia_cache is not None:
+            logits = logits + self.glia_weight * (F.normalize(f_glia, dim=-1, eps=1e-6) @ self.W_glia_cache)
+        return logits
+
+    @torch.no_grad()
+    def _solve_stream(
+        self, G: torch.Tensor, M: torch.Tensor, out_buf: torch.Tensor, ridge_frac: float
+    ) -> None:
+        d = G.shape[0]
+        eye = torch.eye(d, device=G.device, dtype=G.dtype)
+        mean_diag = G.diagonal().mean().clamp(min=0.0)
+        lam = (ridge_frac * mean_diag).clamp(min=self.ridge_min)
+        W = torch.linalg.solve(G + lam * eye, M)
+        W_norm = F.normalize(W, dim=0, eps=1e-6)
+        col_has_mass = (M.abs().sum(dim=0, keepdim=True) > 1e-6).to(W.dtype)
+        out_buf.copy_(W_norm * col_has_mass)
+
+    @torch.no_grad()
+    def _solve_assoc(self) -> None:
+        self._solve_stream(self.G_gram, self.M_assoc, self.W_assoc_cache, self.ridge_frac)
+        if self.d_glia > 0 and self.G_glia is not None and self.M_glia is not None and self.W_glia_cache is not None:
+            self._solve_stream(self.G_glia, self.M_glia, self.W_glia_cache, max(0.10, self.ridge_frac * 2.0))
+        self._assoc_dirty = False
+
+    @torch.no_grad()
+    def consolidate_episode(
+        self, f_sens_all: torch.Tensor, y_all: torch.Tensor, f_glia_all: Optional[torch.Tensor] = None
+    ) -> None:
+        """Exact replay-free additive Hebbian capture (Lean P9a/P9b commutative in task order!)."""
+        fs = F.normalize(f_sens_all, dim=-1, eps=1e-6)
+        y_oh = F.one_hot(y_all.long(), num_classes=self.d_out).to(device=fs.device, dtype=fs.dtype)
+        self.G_gram.add_(fs.t() @ fs)
+        self.M_assoc.add_(fs.t() @ y_oh)
+        if self.d_glia > 0 and f_glia_all is not None and self.G_glia is not None and self.M_glia is not None:
+            fg = F.normalize(f_glia_all, dim=-1, eps=1e-6)
+            self.G_glia.add_(fg.t() @ fg)
+            self.M_glia.add_(fg.t() @ y_oh)
+        self.assoc_samples.add_(float(fs.shape[0]))
+        self._assoc_dirty = True
+        self._solve_assoc()
 
 
 class BoundedEnergyReadout(nn.Module):
-    """Unit-Norm Prototype Bounded Energy Readout (Lean P3 & O3: Zero Recency Logit Inflation).
-
-    Each class row `W_out[c]` has its own metaplastic consolidation state `class_budget[c]`
-    so learned class prototypes lock cleanly under `MetaplasticAdamW` without erasing old classes.
-    """
+    """Legacy-compatible Unit-Norm Prototype Bounded Energy Readout (Lean P3 & O3)."""
 
     def __init__(
         self,
@@ -392,10 +642,9 @@ class BoundedEnergyReadout(nn.Module):
         self.W_out = nn.Parameter(F.normalize(torch.randn(d_out, d_model), dim=-1, eps=1e-6))
         self.register_buffer("class_ca", torch.zeros(d_out))
         self.register_buffer("class_budget", torch.ones(d_out))
-        self.register_buffer("class_last_step", torch.zeros(d_out))
         self.register_buffer("_cached_gamma", torch.ones(d_out))
+        self.register_buffer("_reset_mask", torch.zeros(d_out))
         self.register_buffer("loss_ema", torch.tensor(2.0))
-        self._step_int: int = 0
         self._last_class_freq: Optional[torch.Tensor] = None
         self._refresh_gamma()
 
@@ -404,91 +653,72 @@ class BoundedEnergyReadout(nn.Module):
         if not self.use_metabolic_gate:
             self._cached_gamma.fill_(1.0)
             return
-        g = ((self.class_budget - 0.05) / 0.50).clamp(0.0, 1.0)
-        self._cached_gamma.copy_(g)
+        self._cached_gamma.copy_(((self.class_budget - 0.05) / 0.50).clamp(0.0, 1.0))
 
     def get_class_gammas(self) -> torch.Tensor:
         return self._cached_gamma
 
-    def metaplastic_param_specs(self) -> List[Tuple[nn.Parameter, Callable[[], torch.Tensor]]]:
-        return [(self.W_out, self.get_class_gammas)]
+    def get_reset_mask(self) -> torch.Tensor:
+        return self._reset_mask
+
+    def metaplastic_param_specs(self):
+        return [(self.W_out, self.get_class_gammas, self.get_reset_mask)]
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
-        """Return strictly bounded cosine-energy logits in `[-s_max, +s_max]` (argmax == bounded energy)."""
         h_hat = F.normalize(h, dim=-1, eps=1e-6)
         w_hat = F.normalize(self.W_out, dim=-1, eps=1e-6)
         return self.s_max * F.linear(h_hat, w_hat)
 
     def compute_energy_loss(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        """Non-destructive Per-Class Bounded Energy Loss (Option 2A — Zero Softmax Scale Explosion).
-
-        Each class has an independent energy well around `s_max * energy_thresh`:
-        - Positive class pulled above threshold toward `+s_max`
-        - Non-target classes pushed below threshold via independent `softplus` (no global Softmax partition).
-        """
         n, c = logits.shape
         shifted = logits - (self.s_max * self.energy_thresh)
         t_idx = targets.long()
         pos_z = shifted[torch.arange(n, device=logits.device), t_idx]
         pos_loss = F.softplus(-pos_z).mean()
-
-        # Independent negative energy on non-target classes (only violating hard negatives contribute!)
         neg_mask = torch.ones((n, c), device=logits.device, dtype=logits.dtype)
         neg_mask.scatter_(1, t_idx.unsqueeze(1), 0.0)
-        # Normalize mildly by log(C) so C=6 and C=100 have balanced pos/neg scale
         neg_scale = max(1.0, math.log(float(max(2, c))))
         neg_loss = (F.softplus(shifted) * neg_mask).sum(dim=-1).mean() / neg_scale
-
         if self.training:
             with torch.no_grad():
                 freq = torch.zeros(c, device=logits.device, dtype=logits.dtype)
                 freq.scatter_add_(0, t_idx, torch.ones(n, device=logits.device, dtype=logits.dtype))
                 self._last_class_freq = freq / float(max(1, n))
-
         return pos_loss + neg_loss
 
     @torch.no_grad()
-    def set_last_loss(self, loss_val: float) -> None:
-        self.loss_ema.mul_(0.9).add_(0.1 * float(loss_val))
+    def set_last_loss(self, loss_val: float | torch.Tensor) -> None:
+        if isinstance(loss_val, torch.Tensor):
+            self.loss_ema.mul_(0.9).add_(0.1 * loss_val.detach().to(self.loss_ema.dtype))
+        else:
+            self.loss_ema.mul_(0.9).add_(0.1 * float(loss_val))
 
     @torch.no_grad()
     def post_step_update(self) -> None:
-        self._step_int += 1
         if self._last_class_freq is None:
             return
         freq = self._last_class_freq
         self._last_class_freq = None
-
         inv_tau = 1.0 / self.tau_c
         self.class_ca.mul_(1.0 - inv_tau).add_(inv_tau * freq)
-        active = freq > self.theta_c
-        self.class_last_step.copy_(
-            torch.where(active, torch.full_like(self.class_last_step, float(self._step_int)), self.class_last_step)
-        )
-
         if self.use_metabolic_gate:
-            surprise = max(0.0, 1.0 - float(self.loss_ema.item()) / max(1e-6, self.loss_thresh))
-            spend = self.alpha_spend * F.relu(self.class_ca - self.theta_c) * surprise
-            replenish = torch.zeros_like(self.class_budget)
-            # If all classes are saturated AND novel surprise is high (e.g. Permuted MNIST revisiting
-            # same classes under new input distribution), replenish class readout plasticity!
-            if float(self.class_budget.max().item()) < 0.20 and float(self.loss_ema.item()) >= self.loss_thresh:
-                replenish.fill_(0.80)
-                self.class_ca.zero_()
-            self.class_budget.sub_(spend).add_(replenish).clamp_(0.0, 1.0)
+            surp = (1.0 - self.loss_ema / max(1e-6, self.loss_thresh)).clamp(min=0.0)
+            spend = self.alpha_spend * F.relu(self.class_ca - self.theta_c) * surp
+            do_rep = ((self.class_budget.max() < 0.20) & (self.loss_ema >= self.loss_thresh)).to(freq.dtype)
+            self.class_budget.sub_(spend).add_(do_rep * 0.80).clamp_(0.0, 1.0)
+            self.class_ca.mul_(1.0 - do_rep)
         self._refresh_gamma()
 
 
 class MetaplasticAdamW(torch.optim.Optimizer):
-    """Co-Designed Metaplastic AdamW Optimizer (1-to-1 with Lean 4 `OptimizerStep.lean` O1 & O2).
+    """Vectorized GPU `_foreach` Per-Spine Metaplastic AdamW with LC-NE State Reset (Lean O1 + O4 + O5).
 
-    Unlike naive gradient masking before standard `AdamW` (which still drifts locked weights via
-    residual momentum `exp_avg` and weight decay), `MetaplasticAdamW` multiplies:
-    - momentum `exp_avg` by `gamma_m`,
-    - decoupled weight decay by `gamma_m`, AND
-    - the final parameter update step by `gamma_m`.
+    Supports both:
+    - `gamma_map: Dict[int, Callable[[], torch.Tensor]]` (backward compatible), AND
+    - `reset_map: Dict[int, Callable[[], torch.Tensor]]` (LC-NE / MEGF10 state reset clearing `exp_avg` & `exp_avg_sq`).
 
-    Guarantee (Lean O1): `gamma_m == 0.0` => `exp_avg' == 0.0` AND `theta' == theta` BIT-EXACT!
+    Guarantee (Lean O1): `gamma == 0.0` => `exp_avg' == 0.0` AND `theta' == theta` BIT-EXACT!
+    Guarantee (Lean O4): `reset == 1.0` (`keep == 0.0`) => prior `exp_avg` & `exp_avg_sq` completely erased!
     """
 
     def __init__(
@@ -499,10 +729,12 @@ class MetaplasticAdamW(torch.optim.Optimizer):
         eps: float = 1e-8,
         weight_decay: float = 0.0,
         gamma_map: Optional[Dict[int, Callable[[], torch.Tensor]]] = None,
+        reset_map: Optional[Dict[int, Callable[[], torch.Tensor]]] = None,
     ) -> None:
         defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
         super().__init__(params, defaults)
         self._gamma_map: Dict[int, Callable[[], torch.Tensor]] = gamma_map or {}
+        self._reset_map: Dict[int, Callable[[], torch.Tensor]] = reset_map or {}
 
     @torch.no_grad()
     def step(self, closure: Optional[Callable[[], float]] = None) -> Optional[float]:
@@ -517,51 +749,83 @@ class MetaplasticAdamW(torch.optim.Optimizer):
             eps = group["eps"]
             wd = group["weight_decay"]
 
+            ps: List[torch.Tensor] = []
+            gs: List[torch.Tensor] = []
+            ms: List[torch.Tensor] = []
+            vs: List[torch.Tensor] = []
+            gammas: List[torch.Tensor] = []
+            keeps: List[torch.Tensor] = []
+            has_any_reset = False
+            step_val = 0
+
             for p in group["params"]:
                 if p.grad is None:
                     continue
-                grad = p.grad
-                state = self.state[p]
-                if len(state) == 0:
-                    state["step"] = 0
-                    state["exp_avg"] = torch.zeros_like(p)
-                    state["exp_avg_sq"] = torch.zeros_like(p)
+                st = self.state[p]
+                if len(st) == 0:
+                    st["step"] = 0
+                    st["exp_avg"] = torch.zeros_like(p)
+                    st["exp_avg_sq"] = torch.zeros_like(p)
+                st["step"] += 1
+                step_val = st["step"]
 
-                state["step"] += 1
-                exp_avg = state["exp_avg"]
-                exp_avg_sq = state["exp_avg_sq"]
-
-                gamma_fn = self._gamma_map.get(id(p))
-                if gamma_fn is not None:
-                    g_vec = gamma_fn().to(device=p.device, dtype=p.dtype)
-                    view_shape = [g_vec.shape[0]] + [1] * (p.ndim - 1)
-                    gamma = g_vec.view(*view_shape)
+                g_fn = self._gamma_map.get(id(p))
+                if g_fn is not None:
+                    gv = g_fn().to(device=p.device, dtype=p.dtype)
+                    vshape = [gv.shape[0]] + [1] * (p.ndim - 1)
+                    gammas.append(gv.view(*vshape))
                 else:
-                    gamma = None
+                    gammas.append(p.new_ones([1] * p.ndim))
 
-                # Exact Lean O1: mom' = gamma * (beta1 * mom + (1 - beta1) * grad)
-                exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)
-                if gamma is not None:
-                    exp_avg.mul_(gamma)
-
-                # var' = beta2 * var + (1 - beta2) * grad^2
-                exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
-
-                bias_corr1 = 1.0 - beta1 ** state["step"]
-                bias_corr2 = 1.0 - beta2 ** state["step"]
-                denom = (exp_avg_sq.sqrt() / math.sqrt(bias_corr2)).add_(eps)
-                step_vec = (exp_avg / bias_corr1) / denom
-                if wd != 0.0:
-                    step_vec = step_vec + wd * p
-
-                # Exact Lean O1: theta' = theta - lr * (gamma * step_vec)
-                if gamma is not None:
-                    p.add_(step_vec * gamma, alpha=-lr)
+                r_fn = self._reset_map.get(id(p))
+                if r_fn is not None:
+                    rv = r_fn().to(device=p.device, dtype=p.dtype)
+                    rshape = [rv.shape[0]] + [1] * (p.ndim - 1)
+                    keeps.append((1.0 - rv).view(*rshape))
+                    has_any_reset = True
                 else:
-                    p.add_(step_vec, alpha=-lr)
+                    keeps.append(p.new_ones([1] * p.ndim))
+
+                ps.append(p)
+                gs.append(p.grad)
+                ms.append(st["exp_avg"])
+                vs.append(st["exp_avg_sq"])
+
+            if not ps:
+                continue
+
+            bc1 = 1.0 - beta1 ** step_val
+            bc2 = 1.0 - beta2 ** step_val
+
+            # Exact Lean O4: clear stale momentum & second-moment variance on reset spines/domains
+            if has_any_reset:
+                torch._foreach_mul_(ms, keeps)
+                torch._foreach_mul_(vs, keeps)
+
+            # Exact Lean O1: mom' = gamma * (beta1 * mom0 + (1 - beta1) * grad)
+            torch._foreach_mul_(ms, beta1)
+            torch._foreach_add_(ms, gs, alpha=1.0 - beta1)
+            torch._foreach_mul_(ms, gammas)
+
+            # var' = beta2 * var0 + (1 - beta2) * grad^2
+            torch._foreach_mul_(vs, beta2)
+            torch._foreach_addcmul_(vs, gs, gs, value=1.0 - beta2)
+
+            denom = torch._foreach_sqrt(vs)
+            torch._foreach_div_(denom, math.sqrt(bc2))
+            torch._foreach_add_(denom, eps)
+            steps = torch._foreach_div(ms, denom)
+            torch._foreach_div_(steps, bc1)
+            if wd != 0.0:
+                torch._foreach_add_(steps, torch._foreach_mul(ps, wd))
+
+            # Exact Lean O1: theta' = theta - lr * (gamma * upd)
+            torch._foreach_mul_(steps, gammas)
+            torch._foreach_add_(ps, steps, alpha=-lr)
 
         return loss
 
 
-# Canonical alias preserving guardrail import contract
-TripartiteAstrocyteSyncytium = TripartiteDendriticBlock
+# Canonical aliases preserving guardrail & external import contracts
+TripartiteDendriticBlock = DynamicSpineSyncytiumLayer
+TripartiteAstrocyteSyncytium = DynamicSpineSyncytiumLayer

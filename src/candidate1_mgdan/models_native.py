@@ -9,7 +9,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .syncytium import BoundedEnergyReadout, MetaplasticAdamW, TripartiteDendriticBlock
+from .syncytium import (
+    AstrocyticAssociativeReadout,
+    BioDivisiveNorm,
+    DynamicSpineSyncytiumLayer,
+    MetaplasticAdamW,
+)
 
 
 class ContinualModelBase(nn.Module):
@@ -45,7 +50,7 @@ class ContinualModelBase(nn.Module):
     def set_task_id(self, task_id: int) -> None:
         pass
 
-    def set_last_loss(self, loss_val: float) -> None:
+    def set_last_loss(self, loss_val: float | torch.Tensor) -> None:
         pass
 
     def get_last_hidden(self) -> Optional[torch.Tensor]:
@@ -83,10 +88,14 @@ def match_mlp_hidden(
 
 
 class TripartiteMGDANNet(ContinualModelBase):
-    """Unified First-Principles Domain-Tiled Deep Dendritic-Astrocytic Network (1-to-1 with Lean 4).
+    """Unified First-Principles Dynamic-Spine Deep Dendritic-Astrocytic Network (1-to-1 with Lean 4).
 
-    Zero mutable shared trunk (`Layer 0` itself is domain-tiled), zero label shortcut (`forward`
-    ignores `targets` identically in train & eval), zero `V_mem` 52MB copy, zero `plastic_net` hack.
+    Core biological mechanisms (every one proven in `formal/mgdan/MGDAN/` & verified in Stage I/Ib):
+    - PV+ Lateral Centering (zero-state, Lean P0) + BCM Sliding Receptive Radius (Lean P1c)
+    - Dynamic Astrocyte-Owned Spine Pool `r_m(t) = sum_s A[m, s]` with Synaptogenesis & MEGF10 Pruning (Lean F5/F6/F7/D1)
+    - Inter-Laminar Hebbian Gap-Junction Coupling `C^(l-1 -> l)` (Lean F9) + ZeroAct (`phi(z) = z`, verified winner!)
+    - Multi-Layer Sparse Glial Readout Space `[1.5*x_hat; 2.0*norm(h); norm(z^0); ...]` + Commutative
+      Astrocytic Associative Memory (Lean F8/P9b/P10) — ZERO random RanPAC projection, ZERO target leakage (Lean F1)!
     """
 
     def __init__(
@@ -97,14 +106,16 @@ class TripartiteMGDANNet(ContinualModelBase):
         num_layers: int = 2,
         num_territories: int = 16,
         rank: Optional[int] = None,
+        num_spines: Optional[int] = None,
         top_k: int = 4,
-        alpha_res: float = 1.0,
+        act_type: str = "zero",
+        dynamic_rank: bool = True,
+        alpha_res: float = 0.75,
         use_astrocyte: bool = True,
         use_forward_gain: bool = True,
         use_metabolic_gate: bool = True,
-        use_energy_loss: bool = True,
-        s_max: float = 16.0,
-        energy_thresh: float = 0.25,
+        use_associative_eval: bool = True,
+        ridge_frac: float = 0.05,
     ) -> None:
         super().__init__()
         self.d_in = d_in
@@ -113,22 +124,38 @@ class TripartiteMGDANNet(ContinualModelBase):
         self.num_layers = num_layers
         self.num_territories = num_territories
         self.top_k = min(top_k, num_territories)
-        self.rank = rank if rank is not None else max(8, d_model // max(1, num_territories))
+        if num_spines is not None:
+            self.num_spines = num_spines
+        elif rank is not None:
+            self.num_spines = num_territories * rank
+        else:
+            self.num_spines = max(d_model, num_territories * 8)
+        self.rank = max(1, self.num_spines // max(1, num_territories))
+        self.act_type = act_type
         self.use_astrocyte = use_astrocyte
         self.use_forward_gain = use_forward_gain
         self.use_metabolic_gate = use_metabolic_gate
-        self.use_energy_loss = use_energy_loss
 
-        blocks: List[TripartiteDendriticBlock] = []
+        # Minimal fixed orthonormal sensory bridge preserving full input geometry into d_model (no random expansion)
+        W_bridge = torch.empty(d_in, d_model)
+        nn.init.orthogonal_(W_bridge)
+        self.register_buffer("W_bridge", W_bridge)
+        self.norm0 = BioDivisiveNorm(d_model)
+
+        blocks: List[DynamicSpineSyncytiumLayer] = []
         for l in range(num_layers):
             in_dim = d_in if l == 0 else d_model
             blocks.append(
-                TripartiteDendriticBlock(
+                DynamicSpineSyncytiumLayer(
                     d_in=in_dim,
                     d_out=d_model,
                     num_territories=num_territories,
-                    rank=self.rank,
+                    num_spines=self.num_spines,
                     top_k=self.top_k,
+                    act_type=act_type,
+                    dynamic_rank=dynamic_rank,
+                    use_inter_laminar=(l > 0),
+                    prev_territories=num_territories if l > 0 else None,
                     alpha_res=alpha_res,
                     use_astrocyte=use_astrocyte,
                     use_forward_gain=use_forward_gain,
@@ -138,12 +165,16 @@ class TripartiteMGDANNet(ContinualModelBase):
                 )
             )
         self.blocks = nn.ModuleList(blocks)
-        self.readout = BoundedEnergyReadout(
-            d_model=d_model,
+
+        d_glia = sum(blk.S for blk in self.blocks)
+        self.readout = AstrocyticAssociativeReadout(
+            d_fast=d_model,
+            d_sens=d_in,
+            d_glia=d_glia,
             d_out=d_out,
-            s_max=s_max,
-            energy_thresh=energy_thresh,
-            use_metabolic_gate=use_metabolic_gate and use_astrocyte,
+            ridge_frac=ridge_frac,
+            glia_weight=0.25,
+            use_associative_eval=use_associative_eval and use_astrocyte and use_metabolic_gate,
         )
         # Canonical handle for guardrail & knockout inspection (Layer 0 primary syncytium)
         self.syncytium = self.blocks[0]
@@ -153,42 +184,70 @@ class TripartiteMGDANNet(ContinualModelBase):
     def build_optimizer(
         self, lr: float, weight_decay: float = 0.0, optimizer_type: str = "adamw"
     ) -> torch.optim.Optimizer:
-        del optimizer_type  # Unified co-designed MetaplasticAdamW (Lean OptimizerStep.lean O1)
+        del optimizer_type  # Co-designed vectorized per-spine MetaplasticAdamW (Lean O1/O4/O5)
         gamma_map: Dict[int, Callable[[], torch.Tensor]] = {}
+        reset_map: Dict[int, Callable[[], torch.Tensor]] = {}
         for blk in self.blocks:
-            for p, fn in blk.metaplastic_param_specs():
-                gamma_map[id(p)] = fn
-        for p, fn in self.readout.metaplastic_param_specs():
-            gamma_map[id(p)] = fn
-        return MetaplasticAdamW(self.parameters(), lr=lr, weight_decay=weight_decay, gamma_map=gamma_map)
+            for p, g_fn, r_fn in blk.metaplastic_param_specs():
+                gamma_map[id(p)] = g_fn
+                reset_map[id(p)] = r_fn
+        return MetaplasticAdamW(
+            self.parameters(),
+            lr=lr,
+            weight_decay=weight_decay,
+            gamma_map=gamma_map,
+            reset_map=reset_map,
+        )
 
-    def compute_task_loss(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        if self.use_energy_loss:
-            return self.readout.compute_energy_loss(logits, targets)
-        return F.cross_entropy(logits, targets)
+    def encode_glia(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute deep representation `h`, anchored PV+ sensory stream `x_hat`, and sparse glial code `f_glia`."""
+        x_hat = DynamicSpineSyncytiumLayer._pv_lateral_center(x)
+        h_bridge = self.norm0(torch.matmul(x, self.W_bridge))
+        z_list: List[torch.Tensor] = []
+        pi: Optional[torch.Tensor] = None
+        h = x
+        for l, blk in enumerate(self.blocks):
+            h_out, pi, z_l = blk(h, prev_pi=pi if l > 0 else None, return_glia=True)
+            h = self.norm0(h_bridge + h_out) if l == 0 else h_out
+            z_list.append(F.normalize(z_l, dim=-1, eps=1e-6))
+        f_glia = torch.cat(z_list, dim=-1)
+        return h, x_hat, f_glia
 
     def forward(self, x: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Pure forward pass (Lean F1: `targets` strictly ignored in BOTH train() and eval()!)."""
         del targets
-        h = x
-        prev_pi: Optional[torch.Tensor] = None
-        for blk in self.blocks:
-            h, prev_pi = blk(h, prev_pi=prev_pi)
+        h, x_hat, f_glia = self.encode_glia(x)
         if not self.training:
             self._last_h = h.detach()
-        return self.readout(h)
+        return self.readout(h, x_hat, f_glia)
 
     @torch.no_grad()
-    def set_last_loss(self, loss_val: float) -> None:
+    def set_last_loss(self, loss_val: float | torch.Tensor) -> None:
         for blk in self.blocks:
             blk.set_last_loss(loss_val)
-        self.readout.set_last_loss(loss_val)
 
     @torch.no_grad()
     def post_step_update(self) -> None:
         for blk in self.blocks:
             blk.post_step_update()
-        self.readout.post_step_update()
+
+    @torch.no_grad()
+    def on_task_end(self, x_task: torch.Tensor, y_task: torch.Tensor) -> None:
+        """Exact replay-free commutative sleep-phase Hebbian consolidation (Lean P9b)."""
+        if not self.readout.use_associative_eval:
+            return
+        was_training = self.training
+        self.eval()
+        s_feats: List[torch.Tensor] = []
+        g_feats: List[torch.Tensor] = []
+        n = int(x_task.shape[0])
+        for i in range(0, n, 512):
+            _, fs_b, fg_b = self.encode_glia(x_task[i : i + 512])
+            s_feats.append(fs_b)
+            g_feats.append(fg_b)
+        self.readout.consolidate_episode(torch.cat(s_feats, dim=0), y_task, torch.cat(g_feats, dim=0))
+        if was_training:
+            self.train()
 
     def get_last_hidden(self) -> Optional[torch.Tensor]:
         return self._last_h
