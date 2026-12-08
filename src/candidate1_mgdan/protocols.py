@@ -78,8 +78,9 @@ def eval_static_iid(
     batch_size: int = 128,
     lr: float = 2e-3,
     device: torch.device = torch.device("cpu"),
+    progress_cb: Optional[Callable[[int, int, float, float], None]] = None,
 ) -> Dict[str, Any]:
-    """Track 1A: Full-epoch Static IID benchmark with CosineAnnealingLR and AuditStamp."""
+    """Track 1A: Full-epoch Static IID benchmark with AuditStamp and optional per-epoch progress callback."""
     optimizer = model.build_optimizer(lr=lr, weight_decay=1e-4, optimizer_type="adamw")
     n_tr = int(X_tr.shape[0])
     steps_per_epoch = max(1, (n_tr + batch_size - 1) // batch_size)
@@ -92,15 +93,16 @@ def eval_static_iid(
         else None
     )
 
-    if device.type == "cuda":
-        torch.cuda.synchronize()
-    t0 = time.perf_counter()
-
+    t_wall0 = time.perf_counter()
+    train_sec = 0.0
     train_samples_seen = 0
     total_steps = 0
     last_loss_t = torch.tensor(0.0, device=device)
     model.train()
-    for _ in range(epochs):
+    for ep in range(epochs):
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t_ep0 = time.perf_counter()
         perm = torch.randperm(n_tr, device=device)
         for i in range(0, n_tr, batch_size):
             idx = perm[i : i + batch_size]
@@ -109,16 +111,21 @@ def eval_static_iid(
                 scheduler.step()
             train_samples_seen += int(idx.shape[0])
             total_steps += 1
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        train_sec += time.perf_counter() - t_ep0
+        if progress_cb is not None:
+            progress_cb(ep + 1, epochs, float(last_loss_t.item()), time.perf_counter() - t_wall0)
+
+    ms_per_step = (train_sec * 1000.0) / max(1, total_steps)
 
     if device.type == "cuda":
         torch.cuda.synchronize()
-    t_train_end = time.perf_counter()
-    ms_per_step = ((t_train_end - t0) * 1000.0) / max(1, total_steps)
-
+    t_cons0 = time.perf_counter()
     model.on_task_end(X_tr, y_tr)
     if device.type == "cuda":
         torch.cuda.synchronize()
-    consolidation_ms = (time.perf_counter() - t_train_end) * 1000.0
+    consolidation_ms = (time.perf_counter() - t_cons0) * 1000.0
     last_loss = float(last_loss_t.item())
 
     iid_acc, test_eval_count, h_cat = _eval_full_tensor(model, X_te, y_te)
@@ -284,7 +291,7 @@ def eval_plasticity_stress(
     t_wall0 = time.perf_counter()
     train_sec = 0.0
     n_perms = len(perms)
-    report_every = max(1, min(25, n_perms // 5)) if n_perms >= 20 else max(1, n_perms // 2)
+    report_every = max(1, min(10, n_perms // 10)) if n_perms >= 20 else 1
     for t_idx, perm in enumerate(perms):
         # Pre-permute task inputs once per task (bit-exact vs per-batch gather, avoids 93k wasted copies!)
         X_tr_p = X_tr[:, perm]

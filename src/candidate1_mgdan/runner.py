@@ -16,10 +16,173 @@ import inspect
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
+
+try:
+    from rich.console import Console
+    from rich.progress import (
+        BarColumn,
+        MofNCompleteColumn,
+        Progress,
+        SpinnerColumn,
+        TaskProgressColumn,
+        TextColumn,
+        TimeElapsedColumn,
+        TimeRemainingColumn,
+    )
+    from rich.table import Table
+
+    _HAS_RICH = True
+except Exception:
+    _HAS_RICH = False
+
+_CONSOLE = Console(force_terminal=True, force_interactive=sys.stdout.isatty()) if _HAS_RICH else None
+
+
+def _fmt_eta(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    m, sec = divmod(s, 60)
+    h, m = divmod(m, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m{sec:02d}s"
+    if m > 0:
+        return f"{m}m{sec:02d}s"
+    return f"{sec}s"
+
+
+class _RunProgressLogger:
+    """Colab-safe & TTY-aware Rich progress logger (live bar on TTY, clean throttled Rich bar on non-TTY)."""
+
+    def __init__(self, label: str, total: int, unit: str, metric_name: str, is_percent: bool = True) -> None:
+        self.label = label
+        self.total = max(1, total)
+        self.unit = unit
+        self.metric_name = metric_name
+        self.is_percent = is_percent
+        self._progress: Any = None
+        self._task_id: Any = None
+        self._use_live = bool(_HAS_RICH and _CONSOLE is not None and _CONSOLE.is_interactive)
+        # Throttle non-TTY (Colab `!python -u`) lines so long runs stay crisp and readable (~5-10 lines/model)
+        if total <= 10:
+            self._stride = 1
+        elif total <= 30:
+            self._stride = 5
+        else:
+            self._stride = max(1, total // 20)
+
+    def __enter__(self) -> "_RunProgressLogger":
+        if self._use_live:
+            self._progress = Progress(
+                SpinnerColumn(),
+                TextColumn("[bold cyan]{task.description}"),
+                BarColumn(bar_width=24),
+                MofNCompleteColumn(),
+                TaskProgressColumn(),
+                TextColumn("[yellow]{task.fields[metric]}"),
+                TimeElapsedColumn(),
+                TextColumn("ETA"),
+                TimeRemainingColumn(),
+                console=_CONSOLE,
+                transient=False,
+                refresh_per_second=4,
+            )
+            self._progress.start()
+            self._task_id = self._progress.add_task(self.label, total=self.total, metric=f"{self.metric_name}=...")
+        else:
+            if _CONSOLE is not None:
+                _CONSOLE.print(f"[bold cyan]▶ {self.label}[/bold cyan] [dim]({self.total} {self.unit}s)[/dim]")
+            else:
+                print(f"> {self.label} ({self.total} {self.unit}s)", flush=True)
+        return self
+
+    def update(self, done: int, total: int, metric_val: float, elapsed: float) -> None:
+        val_str = f"{metric_val * 100:5.1f}%" if self.is_percent else f"{metric_val:.3f}"
+        metric_txt = f"{self.metric_name}={val_str}"
+        if self._use_live and self._progress is not None:
+            self._progress.update(self._task_id, completed=done, total=max(1, total), metric=metric_txt)
+            return
+
+        if done == 1 or done == total or (done % self._stride == 0):
+            pct = 100.0 * done / max(1, total)
+            eta = (elapsed / max(1, done)) * max(0, total - done)
+            bar_w = 16
+            filled = int(round(bar_w * done / max(1, total)))
+            bar = "█" * filled + "░" * (bar_w - filled)
+            line = (
+                f"  [{bar}] {done:>3}/{total:<3} ({pct:5.1f}%) | "
+                f"{metric_txt} | {elapsed:5.1f}s | ETA {_fmt_eta(eta)}"
+            )
+            if _CONSOLE is not None:
+                _CONSOLE.print(f"[dim]{line}[/dim]")
+            else:
+                print(line, flush=True)
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._progress is not None:
+            self._progress.stop()
+
+
+def _log_suite_header(title: str) -> None:
+    if _CONSOLE is not None:
+        _CONSOLE.rule(f"[bold magenta]{title}[/bold magenta]")
+    else:
+        print(f"\n=== {title} ===", flush=True)
+
+
+def _print_suite_table(title: str, summary: Dict[str, Dict[str, Any]], suite_kind: str) -> None:
+    if _CONSOLE is None or not summary:
+        return
+    tbl = Table(title=title, show_lines=False)
+    tbl.add_column("Model", style="bold")
+    if suite_kind == "iid":
+        tbl.add_column("IID Acc", justify="right", style="green")
+        tbl.add_column("ms/st", justify="right")
+        tbl.add_column("Cons(ms)", justify="right")
+        tbl.add_column("Mem(KB)", justify="right")
+        tbl.add_column("EffSynOps", justify="right")
+        tbl.add_column("EffRank", justify="right")
+        tbl.add_column("OK", justify="center")
+        for m_name, agg in summary.items():
+            st = agg.get("audit_stamp", {})
+            tbl.add_row(
+                m_name,
+                f"{agg.get('iid_acc_mean', 0)*100:.1f}±{agg.get('iid_acc_std', 0)*100:.1f}%",
+                f"{agg.get('ms_per_step_mean', 0):.2f}",
+                f"{agg.get('consolidation_ms_mean', 0):.0f}",
+                f"{agg.get('total_mem_kb_mean', 0):.0f}",
+                f"{agg.get('eff_synops_mean', 0):.2e}",
+                f"{agg.get('effective_rank_mean', 0):.1f}",
+                "✓" if st.get("data_coverage_ok") else "✗",
+            )
+    else:
+        k1 = "late_plasticity" if suite_kind == "pmnist" else "class_il_avg"
+        k2 = "anchor_retention" if suite_kind == "pmnist" else "old_tasks_ret"
+        lbl1 = "LateP" if suite_kind == "pmnist" else "Class-IL"
+        lbl2 = "Anchor" if suite_kind == "pmnist" else "OldRet"
+        tbl.add_column(lbl1, justify="right", style="green")
+        tbl.add_column(lbl2, justify="right", style="cyan")
+        tbl.add_column("p_vs_ref", justify="right")
+        tbl.add_column("ms/st", justify="right")
+        tbl.add_column("Mem(KB)", justify="right")
+        tbl.add_column("EffSynOps", justify="right")
+        tbl.add_column("OK", justify="center")
+        for m_name, agg in summary.items():
+            st = agg.get("audit_stamp", {})
+            tbl.add_row(
+                m_name,
+                f"{agg.get(f'{k1}_mean', 0)*100:.1f}±{agg.get(f'{k1}_std', 0)*100:.1f}%",
+                f"{agg.get(f'{k2}_mean', 0)*100:.1f}%",
+                f"{agg.get('p_vs_ref', 1.0):.2e}",
+                f"{agg.get('ms_per_step_mean', 0):.2f}",
+                f"{agg.get('total_mem_kb_mean', 0):.0f}",
+                f"{agg.get('eff_synops_mean', 0):.2e}",
+                "✓" if st.get("data_coverage_ok") else "✗",
+            )
+    _CONSOLE.print(tbl)
 
 from .baselines_bio import ActiveDendrites, NeuronAstrocyteTransformer, XdG
 from .baselines_cl import CBP, CosineNCM, OnlineEWC, RanPAC, SynapticIntelligenceWrapper
@@ -176,7 +339,13 @@ def _run_or_load(
     if not force:
         cached = _load_cached_run(cache_dir, suite, mode, seed, model_name, fp)
         if cached is not None:
-            print(f"[CACHE HIT - SKIP] {suite} | S{seed+1} | {model_name} (fp={fp[:10]})", flush=True)
+            if _CONSOLE is not None:
+                _CONSOLE.print(
+                    f"[bold blue][CACHE HIT][/bold blue] {suite} | S{seed+1} | [bold]{model_name}[/bold] "
+                    f"[dim](fp={fp[:10]})[/dim]"
+                )
+            else:
+                print(f"[CACHE HIT - SKIP] {suite} | S{seed+1} | {model_name} (fp={fp[:10]})", flush=True)
             return cached
     _seed_all(seed)
     res = _serialize_run(train_fn())
@@ -215,6 +384,7 @@ def run_track1a_static_iid(mode: str, dirs: Dict[str, str], device: torch.device
     ]
     out: Dict[str, Any] = {}
     for dom_name, kind in domains:
+        _log_suite_header(f"Track 1A Static IID — {dom_name} ({seeds} seeds × {epochs} epochs)")
         if kind == "vision":
             X_tr, y_tr, X_te, y_te = load_cifar100_features(dirs["datasets"], "resnet18", device)
 
@@ -254,22 +424,33 @@ def run_track1a_static_iid(mode: str, dirs: Dict[str, str], device: torch.device
         for seed in range(seeds):
             for name, model in builder().items():
                 cfg = {"domain": dom_name, "epochs": epochs, "batch_size": 128, "lr": 2e-3}
+
+                def _train_iid(_m=model, _lbl=f"track1a/{dom_name} S{seed+1}/{seeds} | {name}"):
+                    with _RunProgressLogger(_lbl, epochs, "epoch", "loss", is_percent=False) as prog:
+                        return eval_static_iid(
+                            _m, X_tr, y_tr, X_te, y_te,
+                            epochs=epochs, batch_size=128, lr=2e-3, device=device,
+                            progress_cb=prog.update,
+                        )
+
                 res = _run_or_load(
-                    dirs, f"track1a_{dom_name}", mode, seed, name, model, cfg,
-                    lambda _m=model: eval_static_iid(_m, X_tr, y_tr, X_te, y_te, epochs=epochs, batch_size=128, lr=2e-3, device=device),
-                    force=force,
+                    dirs, f"track1a_{dom_name}", mode, seed, name, model, cfg, _train_iid, force=force,
                 )
                 runs.setdefault(name, []).append(res)
                 st = res.get("audit_stamp", {})
-                print(
+                msg = (
                     f"[track1a | {dom_name} | S{seed+1}] {name:<28} acc={res['iid_acc']*100:5.1f}% "
-                    f"ms={res['ms_per_step']:.2f} mem={res['total_mem_kb']:.0f}KB "
-                    f"loss={st.get('final_train_loss', 0.0):.3f} ok={st.get('data_coverage_ok', '-')}",
-                    flush=True,
+                    f"ms={res['ms_per_step']:.2f} cons={res.get('consolidation_ms', 0.0):.0f}ms "
+                    f"mem={res['total_mem_kb']:.0f}KB loss={st.get('final_train_loss', 0.0):.3f} ok={st.get('data_coverage_ok', '-')}"
                 )
+                if _CONSOLE is not None:
+                    _CONSOLE.print(f"[green]✓[/green] {msg}")
+                else:
+                    print(msg, flush=True)
             _cleanup_gpu()
         ref = PRIMARY_KEY if PRIMARY_KEY in runs else list(runs.keys())[-1]
         out[dom_name] = _aggregate(runs, "iid_acc", ref)
+        _print_suite_table(f"Track 1A Summary — {dom_name}", out[dom_name], "iid")
 
     with open(os.path.join(dirs["results"], f"{mode}_track1a_static_iid_summary.json"), "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2)
@@ -282,6 +463,7 @@ def run_track1b_vision_cifar100(mode: str, dirs: Dict[str, str], device: torch.d
     num_tasks = 2 if mode == "smoke" else 10
     epochs = 2 if mode == "smoke" else 15
     Z_tr, y_tr, Z_te, y_te = load_cifar100_features(dirs["datasets"], "resnet18", device)
+    _log_suite_header(f"Track 1B Vision Split CIFAR-100 ({seeds} seeds × {num_tasks} tasks × {epochs} ep)")
 
     runs: Dict[str, List[Dict[str, Any]]] = {}
     for seed in range(seeds):
@@ -300,15 +482,27 @@ def run_track1b_vision_cifar100(mode: str, dirs: Dict[str, str], device: torch.d
         }
         for name, model in models.items():
             cfg = {"num_tasks": num_tasks, "classes_per_task": 10, "epochs_per_task": epochs, "batch_size": 128, "lr": 2e-3}
+
+            def _train_c100(_m=model, _lbl=f"track1b_c100 S{seed+1}/{seeds} | {name}"):
+                with _RunProgressLogger(_lbl, num_tasks, "task", "task_acc", is_percent=True) as prog:
+                    return eval_split_class_il(
+                        _m, Z_tr, y_tr, Z_te, y_te,
+                        num_tasks=num_tasks, classes_per_task=10, epochs_per_task=epochs, device=device,
+                        progress_cb=prog.update,
+                    )
+
             res = _run_or_load(
-                dirs, "track1b_vision_cifar100", mode, seed, name, model, cfg,
-                lambda _m=model: eval_split_class_il(_m, Z_tr, y_tr, Z_te, y_te, num_tasks=num_tasks, classes_per_task=10, epochs_per_task=epochs, device=device),
-                force=force,
+                dirs, "track1b_vision_cifar100", mode, seed, name, model, cfg, _train_c100, force=force,
             )
             runs.setdefault(name, []).append(res)
-            print(f"[track1b_c100 | S{seed+1}] {name:<24} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}% Last={res['last_task_acc']*100:5.1f}%", flush=True)
+            msg = f"[track1b_c100 | S{seed+1}] {name:<24} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}% Last={res['last_task_acc']*100:5.1f}% ms={res['ms_per_step']:.2f}"
+            if _CONSOLE is not None:
+                _CONSOLE.print(f"[green]✓[/green] {msg}")
+            else:
+                print(msg, flush=True)
         _cleanup_gpu()
     summary = _aggregate(runs, "class_il_avg", PRIMARY_KEY)
+    _print_suite_table("Track 1B Summary — Split CIFAR-100", summary, "class_il")
     with open(os.path.join(dirs["results"], f"{mode}_track1b_vision_cifar100_summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     return summary
@@ -348,19 +542,30 @@ def run_track1b_split_domain(suite: str, mode: str, dirs: Dict[str, str], device
         }
         ref = "ResNet1DWithAstrocyte"
 
+    _log_suite_header(f"Track 1B — {suite} ({seeds} seeds × {num_tasks} tasks × {epochs} ep)")
     for seed in range(seeds):
         _seed_all(seed)
         for name, model in make_models().items():
             cfg = {"num_tasks": num_tasks, "classes_per_task": cpt, "epochs_per_task": epochs, "batch_size": 128, "lr": 2e-3}
-            res = _run_or_load(
-                dirs, suite, mode, seed, name, model, cfg,
-                lambda _m=model: eval_split_class_il(_m, X_tr, y_tr, X_te, y_te, num_tasks=num_tasks, classes_per_task=cpt, epochs_per_task=epochs, device=device),
-                force=force,
-            )
+
+            def _train_split(_m=model, _lbl=f"{suite} S{seed+1}/{seeds} | {name}"):
+                with _RunProgressLogger(_lbl, num_tasks, "task", "task_acc", is_percent=True) as prog:
+                    return eval_split_class_il(
+                        _m, X_tr, y_tr, X_te, y_te,
+                        num_tasks=num_tasks, classes_per_task=cpt, epochs_per_task=epochs, device=device,
+                        progress_cb=prog.update,
+                    )
+
+            res = _run_or_load(dirs, suite, mode, seed, name, model, cfg, _train_split, force=force)
             runs.setdefault(name, []).append(res)
-            print(f"[{suite} | S{seed+1}] {name:<28} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}% Last={res['last_task_acc']*100:5.1f}%", flush=True)
+            msg = f"[{suite} | S{seed+1}] {name:<28} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}% Last={res['last_task_acc']*100:5.1f}% ms={res['ms_per_step']:.2f}"
+            if _CONSOLE is not None:
+                _CONSOLE.print(f"[green]✓[/green] {msg}")
+            else:
+                print(msg, flush=True)
         _cleanup_gpu()
     summary = _aggregate(runs, "class_il_avg", ref)
+    _print_suite_table(f"Summary — {suite}", summary, "class_il")
     with open(os.path.join(dirs["results"], f"{mode}_{suite}_summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     return summary
@@ -402,19 +607,30 @@ def run_track2_dropin(suite: str, mode: str, dirs: Dict[str, str], device: torch
         }
         ref = "ResNet1DWithAstrocyte (Full)"
 
+    _log_suite_header(f"Track 2 Drop-In — {suite} ({seeds} seeds × {num_tasks} tasks × {epochs} ep)")
     for seed in range(seeds):
         _seed_all(seed)
         for name, model in make_models().items():
             cfg = {"num_tasks": num_tasks, "classes_per_task": cpt, "epochs_per_task": epochs, "batch_size": 128, "lr": 2e-3}
-            res = _run_or_load(
-                dirs, suite, mode, seed, name, model, cfg,
-                lambda _m=model: eval_split_class_il(_m, X_tr, y_tr, X_te, y_te, num_tasks=num_tasks, classes_per_task=cpt, epochs_per_task=epochs, device=device),
-                force=force,
-            )
+
+            def _train_t2(_m=model, _lbl=f"{suite} S{seed+1}/{seeds} | {name}"):
+                with _RunProgressLogger(_lbl, num_tasks, "task", "task_acc", is_percent=True) as prog:
+                    return eval_split_class_il(
+                        _m, X_tr, y_tr, X_te, y_te,
+                        num_tasks=num_tasks, classes_per_task=cpt, epochs_per_task=epochs, device=device,
+                        progress_cb=prog.update,
+                    )
+
+            res = _run_or_load(dirs, suite, mode, seed, name, model, cfg, _train_t2, force=force)
             runs.setdefault(name, []).append(res)
-            print(f"[{suite} | S{seed+1}] {name:<42} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}% Last={res['last_task_acc']*100:5.1f}%", flush=True)
+            msg = f"[{suite} | S{seed+1}] {name:<42} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}% Last={res['last_task_acc']*100:5.1f}% ms={res['ms_per_step']:.2f}"
+            if _CONSOLE is not None:
+                _CONSOLE.print(f"[green]✓[/green] {msg}")
+            else:
+                print(msg, flush=True)
         _cleanup_gpu()
     summary = _aggregate(runs, "class_il_avg", ref)
+    _print_suite_table(f"Track 2 Summary — {suite}", summary, "class_il")
     with open(os.path.join(dirs["results"], f"{mode}_{suite}_summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     return summary
@@ -427,6 +643,7 @@ def run_track1b_permuted_mnist(mode: str, dirs: Dict[str, str], device: torch.de
     epochs_per_task = 1
     X_tr, y_tr, X_te, y_te = load_flat_dataset("mnist", dirs["datasets"], device)
     runs: Dict[str, List[Dict[str, Any]]] = {}
+    _log_suite_header(f"Track 1B Permuted MNIST ({seeds} seeds × {num_tasks} tasks)")
     for seed in range(seeds):
         g = torch.Generator(device="cpu").manual_seed(seed + 9000)
         perms = [torch.randperm(784, generator=g).to(device) for _ in range(num_tasks)]
@@ -441,15 +658,27 @@ def run_track1b_permuted_mnist(mode: str, dirs: Dict[str, str], device: torch.de
         }
         for name, model in models.items():
             cfg = {"num_tasks": num_tasks, "epochs_per_task": epochs_per_task, "batch_size": 128, "lr": 1e-2}
+
+            def _train_pm(_m=model, _lbl=f"pmnist S{seed+1}/{seeds} | {name}"):
+                with _RunProgressLogger(_lbl, num_tasks, "task", "acc", is_percent=True) as prog:
+                    return eval_plasticity_stress(
+                        _m, X_tr, y_tr, X_te, y_te, perms,
+                        epochs_per_task=epochs_per_task, lr=1e-2, device=device,
+                        progress_cb=prog.update,
+                    )
+
             res = _run_or_load(
-                dirs, "track1b_permuted_mnist", mode, seed, name, model, cfg,
-                lambda _m=model: eval_plasticity_stress(_m, X_tr, y_tr, X_te, y_te, perms, epochs_per_task=epochs_per_task, lr=1e-2, device=device),
-                force=force,
+                dirs, "track1b_permuted_mnist", mode, seed, name, model, cfg, _train_pm, force=force,
             )
             runs.setdefault(name, []).append(res)
-            print(f"[track1b_pmnist | S{seed+1}] {name:<24} LateP={res['late_plasticity']*100:5.1f}% Anchor={res['anchor_retention']*100:5.1f}%", flush=True)
+            msg = f"[track1b_pmnist | S{seed+1}] {name:<24} EarlyP={res['early_plasticity']*100:5.1f}% LateP={res['late_plasticity']*100:5.1f}% Anchor={res['anchor_retention']*100:5.1f}% ms={res['ms_per_step']:.2f}"
+            if _CONSOLE is not None:
+                _CONSOLE.print(f"[green]✓[/green] {msg}")
+            else:
+                print(msg, flush=True)
         _cleanup_gpu()
     summary = _aggregate(runs, "late_plasticity", PRIMARY_KEY)
+    _print_suite_table("Track 1B Summary — Permuted MNIST", summary, "pmnist")
     with open(os.path.join(dirs["results"], f"{mode}_track1b_permuted_mnist_summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     return summary
