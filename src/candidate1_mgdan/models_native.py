@@ -147,8 +147,8 @@ class TripartiteMGDANNet(ContinualModelBase):
         self.norm0 = BioDivisiveNorm(d_model)
 
         blocks: List[DynamicSpineSyncytiumLayer] = []
-        for l in range(num_layers):
-            in_dim = d_in if l == 0 else d_model
+        for layer_idx in range(num_layers):
+            in_dim = d_in if layer_idx == 0 else d_model
             blocks.append(
                 DynamicSpineSyncytiumLayer(
                     d_in=in_dim,
@@ -158,26 +158,26 @@ class TripartiteMGDANNet(ContinualModelBase):
                     top_k=self.top_k,
                     act_type=act_type,
                     dynamic_rank=dynamic_rank,
-                    use_inter_laminar=(l > 0),
-                    prev_territories=num_territories if l > 0 else None,
+                    use_inter_laminar=(layer_idx > 0),
+                    prev_territories=num_territories if layer_idx > 0 else None,
                     alpha_res=alpha_res,
                     use_astrocyte=use_astrocyte,
                     use_forward_gain=use_forward_gain,
                     use_metabolic_gate=use_metabolic_gate,
                     zero_init_up=False,
-                    residual=(l > 0),
+                    residual=(layer_idx > 0),
                 )
             )
         self.blocks = nn.ModuleList(blocks)
 
-        d_glia = sum(blk.S for blk in self.blocks)
+        d_glia = d_model + sum(blk.S for blk in self.blocks)
         self.readout = AstrocyticAssociativeReadout(
             d_fast=d_model,
             d_sens=d_in,
             d_glia=d_glia,
             d_out=d_out,
             ridge_frac=ridge_frac,
-            glia_weight=0.25,
+            glia_weight=0.35,
             use_associative_eval=use_associative_eval and use_astrocyte and use_metabolic_gate,
         )
         # Canonical handle for guardrail & knockout inspection (Layer 0 primary syncytium)
@@ -214,10 +214,11 @@ class TripartiteMGDANNet(ContinualModelBase):
         z_list: List[torch.Tensor] = []
         pi: Optional[torch.Tensor] = None
         h = x
-        for l, blk in enumerate(self.blocks):
-            h_out, pi, z_l = blk(h, prev_pi=pi if l > 0 else None, return_glia=True)
-            h = self.norm0(h_bridge + h_out) if l == 0 else h_out
+        for layer_idx, blk in enumerate(self.blocks):
+            h_out, pi, z_l = blk(h, prev_pi=pi if layer_idx > 0 else None, return_glia=True)
+            h = self.norm0(h_bridge + h_out) if layer_idx == 0 else h_out
             z_list.append(F.normalize(z_l, dim=-1, eps=1e-6))
+        z_list.append(F.normalize(h, dim=-1, eps=1e-6))
         f_glia = torch.cat(z_list, dim=-1)
         return h, x_hat, f_glia
 

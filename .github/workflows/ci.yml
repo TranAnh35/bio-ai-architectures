@@ -20,6 +20,6 @@ jobs:
           pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
           pip install pytest scipy scikit-learn rich ruff
       - name: Static Analysis (Ruff)
-        run: ruff check src/candidate1_mgdan tests
+        run: ruff check src/candidate1_mgdan tests scripts/verify_ci_gate.py
       - name: Zero-Trust Guardrails, Differential & Math Invariant Suite
         run: pytest tests/ -v

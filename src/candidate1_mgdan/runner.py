@@ -22,6 +22,25 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from .baselines_bio import ActiveDendrites, NeuronAstrocyteTransformer, XdG
+from .baselines_cl import CBP, CosineNCM, OnlineEWC, RanPAC, SynapticIntelligenceWrapper
+from .datasets import (
+    load_20newsgroups_sequences,
+    load_cifar100_features,
+    load_flat_dataset,
+    load_uci_har_raw,
+)
+from .diagnostics import compute_ci95, evaluate_gates, welch_t_test_pvalue
+from .models_dropin import MLPWithAstrocyte, ResNet1DWithAstrocyte, TransformerWithAstrocyte
+from .models_native import (
+    DenseMLP,
+    ResNet1D,
+    StandardTransformer,
+    TripartiteMGDANNet,
+    match_mlp_hidden,
+)
+from .protocols import eval_plasticity_stress, eval_split_class_il, eval_static_iid
+
 try:
     from rich.console import Console
     from rich.progress import (
@@ -185,24 +204,6 @@ def _print_suite_table(title: str, summary: Dict[str, Dict[str, Any]], suite_kin
             )
     _CONSOLE.print(tbl)
 
-from .baselines_bio import ActiveDendrites, NeuronAstrocyteTransformer, XdG
-from .baselines_cl import CBP, CosineNCM, OnlineEWC, RanPAC, SynapticIntelligenceWrapper
-from .datasets import (
-    load_20newsgroups_sequences,
-    load_cifar100_features,
-    load_flat_dataset,
-    load_uci_har_raw,
-)
-from .diagnostics import compute_ci95, evaluate_gates, welch_t_test_pvalue
-from .models_dropin import MLPWithAstrocyte, ResNet1DWithAstrocyte, TransformerWithAstrocyte
-from .models_native import (
-    DenseMLP,
-    ResNet1D,
-    StandardTransformer,
-    TripartiteMGDANNet,
-    match_mlp_hidden,
-)
-from .protocols import eval_plasticity_stress, eval_split_class_il, eval_static_iid
 
 ALL_SUITES = (
     "track1a_static_iid",

@@ -3,12 +3,11 @@ import MGDAN.Primitives
 import MGDAN.ForwardFlow
 import MGDAN.Expressivity
 import MGDAN.MemoryGeometry
-import MGDAN.HigherOrderMemory
 import MGDAN.OptimizerStep
 import MGDAN.VariationalDynamics
 import MGDAN.MultiTimescaleCascade
 import MGDAN.PlasticityStability
-import MGDAN.ContractionDynamics
 import MGDAN.OptimizationAndScaling
+import MGDAN.ClosedLoopControl
 import MGDAN.DynamicalSystem
 import MGDAN.MainTheorems

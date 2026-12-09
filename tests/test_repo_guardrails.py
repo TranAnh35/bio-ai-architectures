@@ -91,14 +91,13 @@ def test_rule10_lean4_zero_sorry_zero_custom_axioms_and_all_imported() -> None:
     for required_mod in (
         "Expressivity",
         "MemoryGeometry",
-        "HigherOrderMemory",
         "VariationalDynamics",
         "MultiTimescaleCascade",
         "PlasticityStability",
-        "ContractionDynamics",
         "OptimizationAndScaling",
+        "ClosedLoopControl",
     ):
-        assert (mod_dir / f"{required_mod}.lean").is_file(), f"Missing Level 2-4 Lean module: {required_mod}.lean"
+        assert (mod_dir / f"{required_mod}.lean").is_file(), f"Missing core 1-to-1 Lean module: {required_mod}.lean"
         assert f"import MGDAN.{required_mod}" in root_text, f"{required_mod} not imported in MGDAN.lean"
 
 

@@ -7,3 +7,4 @@ Luật cơ học (cấm `*_v2.py`, Lean 4 + Mathlib `0 sorry`/`0 axiom`/cấm pl
 3. **Kiểm chứng dữ liệu & hội tụ gốc:** Không cắt xén dữ liệu train/test hay bịa số epoch; xác minh hội tụ thực tế trên baseline tĩnh trước khi so sánh.
 4. **Hậu kiểm gốc rễ (Anti-Hill-Climbing):** Báo cáo điểm yếu, chỗ thua và lỗi cấu trúc trước; chỉ sửa ở cấp kiến trúc/toán tử, tuyệt đối không chỉnh vặt hyperparameter để nhích số.
 5. **Cổng kiểm duyệt:** Dừng chờ xác nhận tại các Go/No-Go Gates; không sửa test để ép pass.
+6. **CI khép kín (`gh`):** Trước khi push chạy `scripts/verify_ci_gate.py`; ngay sau khi push chạy `--watch-ci` để tự bắt & sửa lỗi GitHub Actions cho tới khi xanh.

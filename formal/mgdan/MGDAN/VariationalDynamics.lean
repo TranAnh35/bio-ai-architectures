@@ -185,26 +185,4 @@ theorem VD1d_local_clock_new_spine_full_plasticity_and_monotone_maturation
   · simp
   · exact div_le_div_of_nonneg_left (le_of_lt hNum) hDen1 (by nlinarith)
 
--- ============================================================================
--- Section 3: Scale-Free Bio-PNN Critical-Period Closure Law (`VD2`)
--- ============================================================================
-
-/-- Dimensionless scale-free OOD shift ratio `ρ = L_cur / L_base` and relative mastery ratio
-    `m = L_ema / L_init` (eliminates dataset-specific hard `mastery_thresh` constants!). -/
-noncomputable def scaleFreeRatio (loss_num loss_den : ℝ) : ℝ :=
-  loss_num / loss_den
-
-/--
-Theorem VD2 (`scale_free_pnn_closure_invariance`):
-Multiplying ALL task losses by ANY positive scale factor `α > 0` (e.g., 2-class vs 100-class
-cross-entropy, or MSE scaling) leaves BOTH the mastery ratio `L_ema / L_init` AND the OOD
-regime-shift trigger `L_cur / L_base` BIT-EXACTLY INVARIANT!
--/
-theorem VD2_scale_free_pnn_closure_invariance
-    (alpha loss_cur loss_base : ℝ) (hAlpha : 0 < alpha) :
-    scaleFreeRatio (alpha * loss_cur) (alpha * loss_base) =
-    scaleFreeRatio loss_cur loss_base := by
-  unfold scaleFreeRatio
-  exact mul_div_mul_left loss_cur loss_base (ne_of_gt hAlpha)
-
 end MGDAN

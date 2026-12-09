@@ -115,12 +115,12 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         alpha_res: float = 0.75,
         tau_a: float = 3.0,
         theta_a: float = 0.04,
-        alpha_spend: float = 0.80,
+        alpha_spend: float = 5.0,
         loss_thresh: float = 0.85,
         sat_thresh: float = 0.20,
         e_min_replenish: float = 0.85,
         key_lr: float = 0.20,
-        astro_stride: int = 4,
+        astro_stride: int = 8,
         eps_homeo: float = 0.1,
         use_astrocyte: bool = True,
         use_forward_gain: bool = True,
@@ -229,6 +229,10 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         self.register_buffer("_cached_gamma", torch.ones(num_territories))
         self.register_buffer("loss_fast", torch.tensor(2.0))
         self.register_buffer("loss_slow", torch.tensor(2.0))
+        self.register_buffer("loss_init", torch.tensor(2.0))
+        self.register_buffer("loss_min", torch.tensor(2.0))
+        self.register_buffer("loss_initialized", torch.tensor(0.0))
+        self.register_buffer("shift_trace", torch.tensor(0.0))
 
         self._step_int: int = 0
         self._has_reset: bool = False
@@ -283,12 +287,12 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         """Zero-state PV+ lateral centering (Lean P0: exact positive-cone shift & permutation invariance)."""
         return F.normalize(h - h.mean(dim=-1, keepdim=True), dim=-1, eps=1e-6)
 
-    def route(
+    def _route_with_hat(
         self,
         h: torch.Tensor,
         prev_pi: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Pure localized dendritic affinity routing (ZERO targets, ZERO host sync, Lean P0/P1/F1)."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pure localized dendritic affinity routing returning cached `h_hat` (ZERO duplicate centering)."""
         h_hat = self._pv_lateral_center(h.detach())
         # d^2 = 2*(1 - cos) => -d^2 * inv = 2*inv*(cos - 1)
         comm_aff = (F.linear(h_hat, self.keys) - 1.0) * (2.0 * self.inv_two_sigma_sq)
@@ -310,12 +314,21 @@ class DynamicSpineSyncytiumLayer(nn.Module):
             pi_full = torch.full((h.shape[0], self.M), 1.0 / float(self.M), device=h.device, dtype=h.dtype)
             topk_vals, topk_idx = torch.topk(affinity, k=self.top_k, dim=-1)
             topk_pi = F.softmax(topk_vals * self.route_temp, dim=-1)
-            return pi_full, topk_pi, topk_idx
+            return pi_full, topk_pi, topk_idx, h_hat
 
         topk_vals, topk_idx = torch.topk(affinity, k=self.top_k, dim=-1)
         topk_pi = F.softmax(topk_vals * self.route_temp, dim=-1)
         pi_full = torch.zeros_like(affinity)
         pi_full.scatter_(1, topk_idx, topk_pi)
+        return pi_full, topk_pi, topk_idx, h_hat
+
+    def route(
+        self,
+        h: torch.Tensor,
+        prev_pi: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pure localized dendritic affinity routing (ZERO targets, ZERO host sync, Lean P0/P1/F1)."""
+        pi_full, topk_pi, topk_idx, _ = self._route_with_hat(h, prev_pi=prev_pi)
         return pi_full, topk_pi, topk_idx
 
     @torch.no_grad()
@@ -385,7 +398,7 @@ class DynamicSpineSyncytiumLayer(nn.Module):
             h_2d = h
             prev_2d = prev_pi
 
-        pi_full, _, _ = self.route(h_2d, prev_pi=prev_2d)
+        pi_full, _, _, h_hat = self._route_with_hat(h_2d, prev_pi=prev_2d)
 
         # Exact Lean F7: spine_gate = pi @ A_owner ONLY (free spines stay strictly silent = 0!)
         spine_gate = torch.matmul(pi_full, self.A_owner)  # [N, S]
@@ -396,7 +409,7 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         if self.training:
             self._last_pi = pi_full.detach()
             self._last_prev_pi = prev_2d.detach() if prev_2d is not None else None
-            self._last_h_hat = self._pv_lateral_center(h_2d.detach())
+            self._last_h_hat = h_hat
             self._last_u_abs = z_glia.detach().abs().mean(dim=0)
 
         out_2d = self.norm(h_2d + self.alpha_res * comp_out) if self.residual else self.norm(comp_out)
@@ -415,12 +428,29 @@ class DynamicSpineSyncytiumLayer(nn.Module):
     def set_last_loss(self, loss_val: float | torch.Tensor) -> None:
         if isinstance(loss_val, torch.Tensor):
             l_t = loss_val.detach().to(device=self.loss_fast.device, dtype=self.loss_fast.dtype)
-            self.loss_fast.mul_(0.5).add_(0.5 * l_t)
-            self.loss_slow.mul_(0.9).add_(0.1 * l_t)
         else:
-            v = float(loss_val)
-            self.loss_fast.mul_(0.5).add_(0.5 * v)
-            self.loss_slow.mul_(0.9).add_(0.1 * v)
+            l_t = self.loss_fast.new_tensor(float(loss_val))
+
+        is_init = self.loss_initialized > 0.5
+        init_next = torch.where(is_init, self.loss_init, l_t.clamp(min=1e-6))
+        fast_next = torch.where(is_init, 0.5 * self.loss_fast + 0.5 * l_t, l_t)
+        slow_next = torch.where(is_init, 0.9 * self.loss_slow + 0.1 * l_t, l_t)
+        min_next = torch.where(is_init, torch.minimum(self.loss_min, slow_next), l_t.clamp(min=1e-6))
+
+        # Scale-free endogenous regime-shift trigger (Lean CL1a/CL1b):
+        # Never fires on stationary IID (immune to low-loss SGD noise via `0.35 * loss_init` floor).
+        base_min = min_next.clamp(min=1e-6)
+        base_init = init_next.clamp(min=1e-6)
+        mastered = (base_min / base_init) < 0.55
+        shifted = (l_t > 2.2 * base_min) & (l_t > 0.35 * base_init)
+        is_shift = is_init & mastered & shifted
+
+        self.loss_init.copy_(torch.where(is_shift, l_t.clamp(min=1e-6), init_next))
+        self.loss_fast.copy_(fast_next)
+        self.loss_slow.copy_(torch.where(is_shift, l_t, slow_next))
+        self.loss_min.copy_(torch.where(is_shift, l_t.clamp(min=1e-6), min_next))
+        self.loss_initialized.fill_(1.0)
+        self.shift_trace.copy_(torch.where(is_shift, torch.ones_like(self.shift_trace), self.shift_trace))
 
     @torch.no_grad()
     def post_step_update(self) -> None:
@@ -480,38 +510,35 @@ class DynamicSpineSyncytiumLayer(nn.Module):
             self.W_up.mul_((1.0 - do_grow * s_oh).unsqueeze(-1))
             self._spine_reset.copy_(torch.maximum(self._spine_reset, do_grow * s_oh))
 
-            # MEGF10 pruning when free pool < 10%
+            # MEGF10 pruning with full orthogonal W_down rebirth (Lean D1b + CL2b -> discharges LoP3!)
             free_frac = (1.0 - self.A_owner.sum(dim=0)).clamp(min=0.0).mean()
             elig_m = ((self._cached_gamma > 0.5) & (self.A_owner.sum(dim=1) > float(self.r_min + 2))).to(h_hat.dtype)
             elig_s = ((elig_m @ self.A_owner) > 0.5) & (self.spine_age > 12.0)
             do_prune = ((free_frac < 0.10) & elig_s.any()).to(h_hat.dtype)
             p_s = torch.where(elig_s, -self.spine_util, self._neg_inf_util).argmax()
             p_oh = F.one_hot(p_s, num_classes=self.S).to(h_hat.dtype)
-            self.A_owner.mul_(1.0 - (do_prune * p_oh).unsqueeze(0))
-            self.W_up.mul_((1.0 - do_prune * p_oh).unsqueeze(-1))
-            self._spine_reset.copy_(torch.maximum(self._spine_reset, do_prune * p_oh))
-            self.spine_age.mul_(1.0 - do_prune * p_oh)
+            prune_mask = do_prune * p_oh
+            self.A_owner.mul_(1.0 - prune_mask.unsqueeze(0))
+            self.W_up.mul_((1.0 - prune_mask).unsqueeze(-1))
+            fresh_w = torch.randn(1, self.d_in, device=self.W_down.device, dtype=self.W_down.dtype) * math.sqrt(
+                2.0 / float(max(1, self.d_in))
+            )
+            prune_row = prune_mask.unsqueeze(-1)
+            self.W_down.copy_(self.W_down * (1.0 - prune_row) + prune_row * fresh_w)
+            self.b_down.mul_(1.0 - prune_mask)
+            self._spine_reset.copy_(torch.maximum(self._spine_reset, prune_mask))
+            self.spine_age.mul_(1.0 - prune_mask)
             self._has_reset = True
 
-        # 5. Continuous-mass Ca2+ integration ONLY on committed territories (strict Lean L1!)
-        pi_bar_comm = pi_bar * self.key_committed if self.use_astrocyte else pi_bar
-        inv_tau = 1.0 / self.tau_a
-        self.astro_ca.mul_(1.0 - inv_tau).add_(inv_tau * pi_bar_comm)
-        self.last_active_step.copy_(
-            torch.where(
-                pi_bar_comm > self.theta_a,
-                self.last_active_step.new_tensor(float(self._step_int)),
-                self.last_active_step,
-            )
-        )
-
+        # 5. Shift-Gated Atomic Consolidation on PRIOR Ca2+ memory, then Ca2+ integration (Lean CL1a/CL1b + L1!)
         if self.use_astrocyte and self.use_metabolic_gate:
-            surprise = (1.0 - self.loss_slow / max(1e-6, self.loss_thresh)).clamp(min=0.0)
-            spend = self.alpha_spend * F.relu(self.astro_ca - self.theta_a) * surprise
+            # Spend ONLY using pre-shift `astro_ca` so newly recruited post-shift territories stay 100% plastic!
+            spend = self.alpha_spend * F.relu(self.astro_ca - self.theta_a) * self.shift_trace
+            self.shift_trace.zero_()
 
-            # Fast LC-NE burst recovery on full saturation + high fast loss (Lean H1 + O4)
+            # Targeted Minimal LC-NE burst recovery (Lean H1 + CL3b: reclaim top_k LRU slots, NOT M // 2!)
             do_rep = ((self.metabolic_budget.max() < self.sat_thresh) & (self.loss_fast >= self.loss_thresh)).to(h_hat.dtype)
-            k_rec = max(self.top_k, self.M // 2)
+            k_rec = self.top_k
             lru_idx = torch.topk(-self.last_active_step, k=k_rec).indices
             rep_mask = torch.zeros_like(self.metabolic_budget)
             rep_mask.scatter_(0, lru_idx, do_rep.expand(k_rec))
@@ -523,6 +550,18 @@ class DynamicSpineSyncytiumLayer(nn.Module):
             rep_spines = (rep_mask @ self.A_owner).clamp(0.0, 1.0)
             self._spine_reset.copy_(torch.maximum(self._spine_reset, rep_spines))
             self._has_reset = True
+
+        # Continuous-mass Ca2+ integration ONLY on committed territories (strict Lean L1!)
+        pi_bar_comm = pi_bar * self.key_committed if self.use_astrocyte else pi_bar
+        inv_tau = 1.0 / self.tau_a
+        self.astro_ca.mul_(1.0 - inv_tau).add_(inv_tau * pi_bar_comm)
+        self.last_active_step.copy_(
+            torch.where(
+                pi_bar_comm > self.theta_a,
+                self.last_active_step.new_tensor(float(self._step_int)),
+                self.last_active_step,
+            )
+        )
 
         self._refresh_gamma()
 

@@ -276,4 +276,42 @@ theorem PNN1_track2_bio_pnn_closed_zero_backbone_drift
         cfg.beta1 cfg.beta2 cfg.eta cfg.wd cfg.inv_denom 1 g st).2
     rw [ih, hStep]
 
+-- ============================================================================
+-- Theorem CT1: Exact Exponential Contraction of Astrocytic Ca²⁺ State
+-- ============================================================================
+
+/-- Multi-step astrocytic Ca²⁺ trajectory driven by an input sequence `pi_seq : List ℝ`. -/
+def runAstroCa (inv_tau : ℝ) : ℝ → List ℝ → ℝ
+  | ca, [] => ca
+  | ca, pi_bar :: rest => runAstroCa inv_tau (astroCaUpdate inv_tau ca pi_bar) rest
+
+theorem CT1a_astrocyte_ca_contraction_exact (inv_tau : ℝ) (ht1 : inv_tau ≤ 1) :
+    ∀ (pi_seq : List ℝ) (c0 c0' : ℝ),
+      |runAstroCa inv_tau c0 pi_seq - runAstroCa inv_tau c0' pi_seq| =
+      (1 - inv_tau) ^ pi_seq.length * |c0 - c0'|
+  | [], c0, c0' => by simp [runAstroCa]
+  | pi_bar :: rest, c0, c0' => by
+    simp only [runAstroCa, List.length_cons]
+    have ih := CT1a_astrocyte_ca_contraction_exact inv_tau ht1 rest
+      (astroCaUpdate inv_tau c0 pi_bar) (astroCaUpdate inv_tau c0' pi_bar)
+    rw [ih]
+    have hDiff : astroCaUpdate inv_tau c0 pi_bar - astroCaUpdate inv_tau c0' pi_bar =
+        (1 - inv_tau) * (c0 - c0') := by
+      unfold astroCaUpdate; ring
+    rw [hDiff, abs_mul, abs_of_nonneg (by linarith), pow_succ]
+    ring
+
+theorem CT1b_astrocyte_ca_strict_contraction
+    (inv_tau c0 c0' : ℝ) (pi_seq : List ℝ)
+    (ht0 : 0 < inv_tau) (ht1 : inv_tau < 1)
+    (hNonEmpty : 0 < pi_seq.length) (hNe : c0 ≠ c0') :
+    |runAstroCa inv_tau c0 pi_seq - runAstroCa inv_tau c0' pi_seq| < |c0 - c0'| := by
+  rw [CT1a_astrocyte_ca_contraction_exact inv_tau (le_of_lt ht1) pi_seq c0 c0']
+  have hBasePos : 0 < 1 - inv_tau := by linarith
+  have hBaseLt1 : 1 - inv_tau < 1 := by linarith
+  have hPowLt1 : (1 - inv_tau) ^ pi_seq.length < 1 :=
+    pow_lt_one₀ (le_of_lt hBasePos) hBaseLt1 (Nat.pos_iff_ne_zero.mp hNonEmpty)
+  have hAbsPos : 0 < |c0 - c0'| := abs_pos.mpr (sub_ne_zero.mpr hNe)
+  nlinarith
+
 end MGDAN

@@ -330,4 +330,54 @@ theorem MG3b_online_streaming_hebbian_equals_batch_consolidation
   · rw [Fintype.sum_sum_type]
     simp
 
+-- ============================================================================
+-- Section 4: Subspace Test-Time Generalization Zero Forgetting (`MG4`)
+-- ============================================================================
+
+/-- Linear combination `∑_r alpha_r · U_r` representing ANY unseen test point in `span(U)`. -/
+def inSubspaceSpan {k d : ℕ} (U : Fin k → Fin d → ℝ) (alpha : Fin k → ℝ) : Fin d → ℝ :=
+  fun i => ∑ r : Fin k, alpha r * U r i
+
+/--
+Theorem MG4 (`subspace_test_generalization_zero_forgetting`):
+Let `U : Fin k → Fin d → ℝ` span Task A's feature subspace, and let `x_test = ∑_r α_r U_r` be
+ANY unseen test sample in `span(U)`. If Task B's weight update `Δw` lies in the orthogonal
+complement `U^⊥` (`∀ r, ⟨Δw, U_r⟩ = 0`), then BOTH the test prediction AND the test squared
+error on EVERY unseen test point of Task A suffer BIT-EXACT ZERO FORGETTING!
+-/
+theorem MG4_subspace_test_generalization_zero_forgetting
+    {k d : ℕ} (U : Fin k → Fin d → ℝ) (alpha : Fin k → ℝ)
+    (w dw : Fin d → ℝ) (y_test : ℝ)
+    (hOrtho : ∀ r : Fin k, vecDot dw (U r) = 0) :
+    let x_test := inSubspaceSpan U alpha
+    vecDot (fun i => w i + dw i) x_test = vecDot w x_test ∧
+    (vecDot (fun i => w i + dw i) x_test - y_test) ^ 2 =
+      (vecDot w x_test - y_test) ^ 2 := by
+  dsimp only
+  have hDwZero : vecDot dw (inSubspaceSpan U alpha) = 0 := by
+    unfold vecDot inSubspaceSpan
+    have hDist : ∀ i : Fin d,
+        dw i * ∑ r : Fin k, alpha r * U r i = ∑ r : Fin k, alpha r * (dw i * U r i) := by
+      intro i
+      rw [Finset.mul_sum]
+      refine Finset.sum_congr rfl (fun r _ => ?_)
+      ring
+    simp_rw [hDist]
+    rw [Finset.sum_comm]
+    refine Finset.sum_eq_zero (fun r _ => ?_)
+    rw [← Finset.mul_sum]
+    have hR : ∑ i : Fin d, dw i * U r i = 0 := hOrtho r
+    rw [hR, mul_zero]
+  have hPred : vecDot (fun i => w i + dw i) (inSubspaceSpan U alpha) =
+      vecDot w (inSubspaceSpan U alpha) := by
+    unfold vecDot
+    have hSplit : ∀ i : Fin d,
+        (w i + dw i) * inSubspaceSpan U alpha i =
+        w i * inSubspaceSpan U alpha i + dw i * inSubspaceSpan U alpha i := by
+      intro i; ring
+    simp_rw [hSplit, Finset.sum_add_distrib]
+    have h0 : ∑ i : Fin d, dw i * inSubspaceSpan U alpha i = 0 := hDwZero
+    rw [h0, add_zero]
+  exact ⟨hPred, by rw [hPred]⟩
+
 end MGDAN
