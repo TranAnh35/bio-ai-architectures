@@ -22,4 +22,4 @@ jobs:
       - name: Static Analysis (Ruff)
         run: ruff check src/candidate1_mgdan tests scripts/verify_ci_gate.py
       - name: Zero-Trust Guardrails, Differential & Math Invariant Suite
-        run: pytest tests/ -v
+        run: python -m pytest tests/ -v
