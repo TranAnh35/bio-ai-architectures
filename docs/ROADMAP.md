@@ -57,7 +57,7 @@
 
 | ID | Hạng mục | Trạng thái |
 |---|---|---|
-| E1 | Spec 06 → frozen protocol đầy đủ | 🟡 Draft xong (`docs/specs/06_benchmark_fidelity_spec.md`), cần điền bảng cụ thể |
+| E1 | Spec 06 → frozen protocol đầy đủ | ✅ Xong | §2.1 suite table (8 suites khớp runner.py) + §3.1 baseline taxonomy thực tế + anti-cherry-pick rule |
 | E2 | `baseline_fidelity.json` harness + reproduction check | ⬜ |
 | E3 | Baseline SOTA replay-free (EWC/LwF/DER...) vào `baselines_cl.py` | ⬜ Implementation lớn nhất |
 | E4 | System-level Anti-Metaphor ablation | ⬜ Contribution đặt ở lifecycle interaction, không phải block đơn lẻ |
@@ -67,7 +67,7 @@
 | ID | Hạng mục | Trạng thái |
 |---|---|---|
 | F1 | Venue checkpoint | ⬜ Sau A3 + E1/E3 — realistic: NMI/NC/NeurIPS+bio; Nature main cần wet-lab partner hoặc L1 fidelity |
-| F2 | Stage 0 deep-check system-level novelty | ⬜ Closed-loop metabolic controller vs literature (deep-research) |
+| F2 | Stage 0 deep-check system-level novelty | ✅ Xong | `docs/specs/09_system_novelty_deepcheck.md` — 4-track survey ~51 searches: **NOVEL system-level, không killer paper**; per-stage overlap 1–3/5; weight rebirth + BF-cascade Lyapunov trong ANN CL là điểm nhấn mạnh nhất |
 
 ---
 
@@ -86,3 +86,4 @@
 - **2026-12-12:** CI fix — `operator_provenance.md` vi phạm `test_no_legacy_research_md_bloat` (research/ chỉ chứa JSON) → move sang `docs/operator_provenance_mgdan.md` (commit `c1878a9`, CI xanh).
 - **2026-12-12:** Đợt 2 hoàn tất — B1 (A_owner contract test), B3 (`budgetGamma` + 6 lemmas, `lake build` 6400 jobs pass), B2 (naive-ref differential cho closed-loop recurrence + coverage matrix §14; fix spec divergence spend-trên-prior-ca), A3 (`docs/specs/08_operator_novelty_audit.md`: 15 operators, neighbors AGMP/Maya-Prana, verdict contribution = system lifecycle). Tiếp theo: Đợt 3 — C1/C2 robustness packaging, B4 config validation; song song E-track.
 - **2026-12-12:** Đợt 3 hoàn tất — C1 (3 region corollaries + `MC2b` trajectory energy monotonicity + joint MC1+MC2 guarantee, `lake build` pass), C2 (§15 bio_params map trong contract map: 16 params → literature → hypothesis → Stage 5), B4 (config validation mở rộng: `_validate_adam_hyperparams`, 14 layer-param checks, `assert_quadratic_step_regime` cho ημ≤1; test mới pass). **WS-B + WS-C hoàn tất** — gap discharge backlog chỉ còn G4 (D1 deep composition, proof mới) và G2b-partial (CL1–CL3 mới ở mức contract test, chưa naive-ref). Tiếp theo: E-track (E1 spec 06 fill-in, E2 baseline_fidelity harness, E3 SOTA baselines) hoặc F2 deep-check novelty trước khi đầu tư benchmark.
+- **2026-12-12:** F2 + E1 xong — F2: 4-track deep-research (~51 searches) → `docs/specs/09_system_novelty_deepcheck.md`, verdict **NOVEL system-level** (neighbors: AGMP, Maya-Prana, MPCS, STABLE, ECHO, DST/RigL/SET, UniPool — đều component-level hoặc thiếu loop khép kín; weight rebirth + cascade Lyapunov-trong-ANN-CL là delta mạnh nhất). E1: spec 06 §2.1 frozen suite table + §3.1 baseline taxonomy thực tế (EWC/SI/RanPAC/CBP đã có fidelity test; thiếu LwF/DER/AGEM/iCaRL → E3 backlog). Tiếp theo: E2 (`baseline_fidelity.json` harness) → E3.

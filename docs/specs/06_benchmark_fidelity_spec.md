@@ -1,6 +1,6 @@
 # Spec 06 — Benchmark Fidelity Protocol
 
-> **Trạng thái:** Draft (khung chốt — phát triển đầy đủ trước Gate 4 đầu tiên).
+> **Trạng thái:** Frozen cho các suite đã liệt kê ở §2.1 (điền 2026-12-12, khớp `runner.py`/`protocols.py` hiện tại — mọi thay đổi = bump version).
 > **Mục đích:** Đóng băng protocol thực nghiệm *trước khi chạy* để mọi so sánh giữa candidate và baseline là apples-to-apples, và mọi baseline tái lập đều có reproduction check đối chiếu paper gốc.
 
 ## 1. Nguyên tắc
@@ -22,15 +22,43 @@ Với mỗi benchmark, khóa cứng trong bảng:
 | Eval cadence | Eval-after-every-task hay chỉ cuối; metric chính (vd: class-il avg, AIA) |
 | Seed policy | ≥3 seeds (mục tiêu 5); seed list cố định, ghi vào manifest |
 
+### 2.1 Các suite đã chốt (khớp implementation hiện tại)
+
+| Suite | Dataset | Split / task order | Preprocessing | Epochs/task | Batch | LR | Seeds | Eval cadence | Metric chính |
+|---|---|---|---|---|---|---|---|---|---|
+| Track 1A Static IID | Vision_CIFAR100 (+ domain khác) | full train/test torchvision | `load_cifar100_features` (frozen ResNet-18 features 512-d, cached) | 25 | 128 | 2e-3 | 3 (mục tiêu 5) | cuối run | final acc |
+| Track 1B Vision Split CIFAR-100 | CIFAR-100 features (50k/10k) | 10 tasks × 10 classes; contiguous class ranges `t*cpt:(t+1)*cpt` — task order cố định, KHÔNG shuffle | 100% data, full epochs, `eval_split_class_il` | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc + old_tasks_ret + last_task_acc |
+| Track 1B Split Fashion-MNIST | Fashion-MNIST (60k/10k) | 5 tasks × 2 classes, contiguous | `load_flat_dataset` [N,784] | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc |
+| Track 1B Split 20NG | 20 Newsgroups | 5 tasks × 4 classes, contiguous | `load_20newsgroups_sequences` | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc |
+| Track 1B Split UCI HAR | UCI HAR | 3 tasks × 2 classes, contiguous | `load_uci_har_raw` | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc |
+| Track 1B Permuted MNIST | MNIST (60k/10k) | **200 tasks × 1 epoch** (Dohare Nature 2024 protocol); permutation `torch.randperm(784, generator=seed+9000)` cố định per seed | `load_flat_dataset` | 1 | 128 | **1e-2** | 3 | after every task | early_plasticity / late_plasticity / anchor_retention |
+| Track 2 Drop-In | FMNIST / 20NG / UCI HAR | giống Track 1B tương ứng | giống Track 1B | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc (A/B: w/o forward-gain, w/o metabolic-lock, full) |
+| Plasticity stress | MNIST | curriculum stress | `load_flat_dataset` | theo `eval_plasticity_stress` | — | — | 3 | theo protocol | loss-of-plasticity metrics |
+
+**Quy ước chung (áp cho mọi suite):** `mode="smoke"` chỉ dùng cho debug (1 seed, 2 task, 2 epoch) — KHÔNG tính vào kết quả báo cáo. Eval dùng 100% test split, không subsample. Task order cố định theo seed (`seed_all`), cấm `randint`/hardcoded slice (contract test `test_no_randint_or_hardcoded_slices_in_protocols`).
+
 ## 3. Baseline Taxonomy
 
-### 3.1 Tầng bắt buộc cho class-incremental learning (Split CIFAR-100 / FMNIST / EMNIST)
+### 3.1 Tầng bắt buộc cho class-incremental learning (Split CIFAR-100 / FMNIST / 20NG / UCI HAR)
 
-| Tầng | Baseline | Nguồn tham chiếu (điền khi chốt) |
-|---|---|---|
-| Lower bound | Fine-tune naive (không CL mechanism) | chuẩn, không cần paper |
-| SOTA replay-free | EWC / SI / LwF / AGEM / DER / PODNet (chọn ⊆ theo kiến trúc) | `<paper DOI + bảng HP>` |
-| Upper bound | iCaRL / DER++ / replay buffer | `<paper DOI>` |
+Baseline hiện có trong `baselines_cl.py` / `models_native.py` / `models_dropin.py` (cột "Trạng thái" = fidelity-test coverage):
+
+| Tầng | Baseline | Paper / nguồn | Trạng thái |
+|---|---|---|---|
+| Lower bound | FineTuning (DenseMLP, no CL mechanism) | chuẩn | ✅ deployed mọi suite |
+| Regularization replay-free | Online-EWC (`ewc_lambda=250`) | Kirkpatrick PNAS 2017 | ✅ unit fidelity test (`test_online_ewc_full_data_fisher_exact`) |
+| | Synaptic Intelligence (`si_c=1.0`) | Zenke PNAS 2017 | ✅ unit fidelity test (`test_si_path_integral_exact`) |
+| | XdG+SI (Oracle — upper bound of expansion methods) | Veniat NeurIPS-W 2021 | ✅ deployed CIFAR-100 |
+| | LwF / DER / PODNet / AGEM | — | ❌ **chưa implement — E3 backlog** |
+| Parameter-isolation / prompt | CosineNCM | — (NCM classifier) | ✅ deployed |
+| | RanPAC (`d_proj=4096, ridge_lambda=100`) | RanPAC NeurIPS 2023 | ✅ unit fidelity test |
+| | L2P / DualPrompt / CODA-Prompt | — | ❌ chỉ khi benchmark ViT prompt-based |
+| Neurogenesis/pruning | CBP (`replacement_rate=5e-3, maturity=50`) | Dohate-style CBP (Dohare Nature 2024 lineage) | ✅ unit fidelity test; deployed Permuted MNIST |
+| | ActiveDendrites (kWTA segments) | Iyer 2024 lineage | ✅ deployed CIFAR-100 |
+| Bio-neighbor | NeuronAstrocyte (PNAS 2023) | PNAS 2025 astrocyte assoc. memory | ✅ deployed 20NG/Track2 — **đối thủ bio gần nhất, PHẢI có trong bảng** |
+| Upper bound (replay) | iCaRL / DER++ / replay buffer | — | ❌ **chưa implement — E3 backlog** (tham chiếu trần, có thể cite số paper nếu không kịp implement) |
+
+**Quy tắc cho bảng kết quả:** mỗi suite phải có ≥1 baseline mỗi tầng. Suite nào thiếu tầng nào → ghi `N/A (chưa implement, tracked E3)` thay vì bỏ trống — cấm cherry-pick.
 
 ### 3.2 Cho các benchmark khác (điền theo từng chiến trường)
 
