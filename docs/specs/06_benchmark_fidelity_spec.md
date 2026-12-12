@@ -52,7 +52,8 @@ Baseline hiện có trong `baselines_cl.py` / `models_native.py` / `models_dropi
 | | XdG+SI (Oracle — upper bound of expansion methods) | Veniat NeurIPS-W 2021 | ✅ deployed CIFAR-100 |
 | | LwF (`temperature=2.0, alpha=1.0`) | Li & Hoiem TPAMI 2017 | ✅ unit fidelity test (`test_lwf_distillation_matches_manual_kl`); E3 đợt 1 |
 | | AGEM (`memory_size=1000`) | Chaudhry ICLR 2019 | ✅ unit fidelity test (`test_agem_gradient_projection_exact`); E3 đợt 1 — tiny-buffer rehearsal, xếp tầng replay nhỏ |
-| | DER / PODNet | Buzzega NeurIPS 2020 / Douillard ECCV 2020 | ❌ **chưa implement — E3 backlog** (DER cần replay buffer → tầng rehearsal, không phải replay-free) |
+| | DER (`memory_size=1000/2000`) | Buzzega NeurIPS 2020 | ✅ unit fidelity test (`test_der_dark_knowledge_distillation_exact`); E3 đợt 2 — rehearsal tier, deployed FMNIST + CIFAR-100 |
+| | PODNet | Douillard ECCV 2020 | ❌ **chưa implement — cite số paper được** (feature-packing rehearsal, phức tạp) |
 | Parameter-isolation / prompt | CosineNCM | — (NCM classifier) | ✅ deployed |
 | | RanPAC (`d_proj=4096, ridge_lambda=100`) | RanPAC NeurIPS 2023 | ✅ unit fidelity test |
 | | L2P / DualPrompt / CODA-Prompt | — | ❌ chỉ khi benchmark ViT prompt-based |

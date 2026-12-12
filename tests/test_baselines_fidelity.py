@@ -295,3 +295,45 @@ def test_agem_gradient_projection_exact() -> None:
     p0.grad = torch.ones_like(p0)
     agem2.post_backward_gate()
     assert torch.equal(p0.grad, torch.ones_like(p0))
+
+
+def test_der_dark_knowledge_distillation_exact() -> None:
+    """DER (NeurIPS 2020): buffer stores (x,y,logits); extra loss = CE_buf + alpha*T^2*KL(stored||current)."""
+    from src.candidate1_mgdan.baselines_cl import DER
+    from src.candidate1_mgdan.models_native import DenseMLP
+
+    torch.manual_seed(603)
+    base = DenseMLP(d_in=16, d_hidden=32, d_out=4, num_layers=2)
+    der = DER(base, memory_size=100, mem_per_task=20, ref_batch_size=64, temperature=2.0, alpha=1.0)
+
+    # Empty buffer -> zero extra loss
+    z = der.compute_extra_loss(torch.randn(4, 16), torch.randn(4, 4))
+    assert float(z.abs().item()) < 1e-12
+
+    X1 = torch.randn(20, 16)
+    y1 = torch.randint(0, 4, (20,))
+    der.on_task_end(X1, y1)
+    assert der._memory_len() == 20
+
+    # Stored logits must equal base outputs at storage time (model unchanged since)
+    with torch.no_grad():
+        expected_logits = base(der._mem_x)
+    assert torch.allclose(der._mem_logits, expected_logits, atol=1e-6), "DER dark-knowledge logits mismatch"
+
+    # Perturb student, then compare extra loss vs manual computation on full buffer
+    with torch.no_grad():
+        for p in base.parameters():
+            p.add_(0.05)
+    der.compute_extra_loss(torch.randn(4, 16), torch.randn(4, 4))  # consumes RNG for idx
+    # Recompute deterministically: ref_batch covers all 20 -> order-invariant mean
+    cur = base(der._mem_x)
+    t = 2.0
+    expected = F.cross_entropy(cur, der._mem_y.long()) + t * t * F.kl_div(
+        F.log_softmax(cur / t, dim=-1),
+        F.softmax(der._mem_logits / t, dim=-1),
+        reduction="batchmean",
+    )
+    # ref_batch_size=64 >= memory 20 -> every step uses the FULL buffer; CE mean and
+    # KL batchmean are order-invariant, so the result must equal the manual computation.
+    got = der.compute_extra_loss(torch.randn(4, 16), torch.randn(4, 4))
+    assert torch.allclose(got, expected, atol=1e-5), f"DER extra loss {got.item()} != manual {expected.item()}"

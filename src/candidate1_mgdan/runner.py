@@ -23,7 +23,16 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import torch
 
 from .baselines_bio import ActiveDendrites, NeuronAstrocyteTransformer, XdG
-from .baselines_cl import CBP, CosineNCM, OnlineEWC, RanPAC, SynapticIntelligenceWrapper
+from .baselines_cl import (
+    AGEM,
+    CBP,
+    CosineNCM,
+    DER,
+    LwF,
+    OnlineEWC,
+    RanPAC,
+    SynapticIntelligenceWrapper,
+)
 from .datasets import (
     load_20newsgroups_sequences,
     load_cifar100_features,
@@ -481,6 +490,9 @@ def run_track1b_vision_cifar100(mode: str, dirs: Dict[str, str], device: torch.d
             "XdG+SI (Oracle)": SynapticIntelligenceWrapper(XdG(512, h, 100, max_tasks=10), si_c=1.0).to(device),
             "CosineNCM": CosineNCM(512, 100).to(device),
             "RanPAC": RanPAC(512, 100, d_proj=4096, ridge_lambda=100.0).to(device),
+            "LwF": LwF(DenseMLP(512, h, 100, num_layers=2), temperature=2.0, alpha=1.0).to(device),
+            "AGEM": AGEM(DenseMLP(512, h, 100, num_layers=2), memory_size=2000, mem_per_task=200).to(device),
+            "DER": DER(DenseMLP(512, h, 100, num_layers=2), memory_size=2000, mem_per_task=400).to(device),
             PRIMARY_KEY: tri,
         }
         for name, model in models.items():
@@ -524,6 +536,9 @@ def run_track1b_split_domain(suite: str, mode: str, dirs: Dict[str, str], device
             "FineTuning": DenseMLP(784, 256, 10, num_layers=2).to(device),
             "Online-EWC": OnlineEWC(DenseMLP(784, 256, 10, num_layers=2), ewc_lambda=250.0).to(device),
             "CosineNCM": CosineNCM(784, 10).to(device),
+            "LwF": LwF(DenseMLP(784, 256, 10, num_layers=2), temperature=2.0, alpha=1.0).to(device),
+            "AGEM": AGEM(DenseMLP(784, 256, 10, num_layers=2), memory_size=1000, mem_per_task=200).to(device),
+            "DER": DER(DenseMLP(784, 256, 10, num_layers=2), memory_size=1000, mem_per_task=400).to(device),
             PRIMARY_KEY: TripartiteMGDANNet(784, 256, 10, num_layers=2, num_territories=20, rank=16, top_k=4).to(device),
         }
         ref = PRIMARY_KEY

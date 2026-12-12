@@ -8,6 +8,7 @@ All baselines receive 100% of task data in `on_task_end` (zero [:512] truncation
 - RanPAC (McDonnell et al., NeurIPS 2023) — verified < 1e-4 vs sklearn Ridge
 - LwF (Li & Hoiem, TPAMI 2017) — dark-knowledge distillation, replay-free
 - AGEM (Chaudhry et al., ICLR 2019) — gradient projection on episodic memory
+- DER (Buzzega et al., NeurIPS 2020) — dark-experience rehearsal (tiny buffer)
 """
 
 from __future__ import annotations
@@ -521,3 +522,113 @@ class AGEM(ContinualModelBase):
         # Student fwd+bwd plus an extra memory fwd+bwd per step (~3x base forward).
         return 3 * self.base.flops_per_sample()
 
+
+
+class DER(ContinualModelBase):
+    """Dark Experience Replay (Buzzega et al., NeurIPS 2020) — rehearsal tier.
+
+    Buffer stores (x, y, logits_at_storage) triples; logits are the "dark knowledge"
+    recorded by the model right after each task ends (paper: buffer logits are kept
+    fixed once written). Each training step adds, on a random buffer minibatch:
+        L_buf = CE(current_logits(x_b), y_b) + alpha * T^2 * KL(stored || current)
+    so total loss = task CE + buffer CE + dark-knowledge distillation — matching
+    the paper's L = L_ce(new) + L_ce(old) + alpha L_dis(old).
+    Buffer admission: uniform per-task quota + global random-trim cap (same policy
+    as AGEM for comparability). First task trains unconstrained (empty buffer).
+    """
+
+    def __init__(
+        self,
+        base: ContinualModelBase,
+        memory_size: int = 2000,
+        mem_per_task: int = 400,
+        ref_batch_size: int = 128,
+        temperature: float = 2.0,
+        alpha: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.base = base
+        self.memory_size = memory_size
+        self.mem_per_task = mem_per_task
+        self.ref_batch_size = ref_batch_size
+        self.temperature = temperature
+        self.alpha = alpha
+        self._mem_x: Optional[torch.Tensor] = None
+        self._mem_y: Optional[torch.Tensor] = None
+        self._mem_logits: Optional[torch.Tensor] = None
+
+    def _trainable(self):
+        return [p for p in self.base.parameters() if p.requires_grad]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x)
+
+    def set_task_id(self, task_id: int) -> None:
+        self.base.set_task_id(task_id)
+
+    def set_active_classes(self, c_lo: int, c_hi: int) -> None:
+        self.base.set_active_classes(c_lo, c_hi)
+
+    def _memory_len(self) -> int:
+        return 0 if self._mem_x is None else int(self._mem_x.shape[0])
+
+    @torch.no_grad()
+    def on_task_end(self, x_task: torch.Tensor, y_task: torch.Tensor) -> None:
+        n = int(x_task.shape[0])
+        k = min(self.mem_per_task, n)
+        if k <= 0:
+            return
+        idx = torch.randperm(n, device=x_task.device)[:k]
+        xs, ys = x_task[idx].detach().clone(), y_task[idx].detach().clone()
+        # Dark knowledge: logits recorded by the just-finished model (paper keeps them fixed)
+        was_training = self.base.training
+        self.base.eval()
+        logits_parts = []
+        for i in range(0, k, 512):
+            logits_parts.append(self.base(xs[i : i + 512]).detach())
+        if was_training:
+            self.base.train()
+        ls = torch.cat(logits_parts, dim=0)
+
+        if self._mem_x is None:
+            self._mem_x, self._mem_y, self._mem_logits = xs, ys, ls
+        else:
+            self._mem_x = torch.cat([self._mem_x, xs], dim=0)
+            self._mem_y = torch.cat([self._mem_y, ys], dim=0)
+            self._mem_logits = torch.cat([self._mem_logits, ls], dim=0)
+        total = self._memory_len()
+        if total > self.memory_size:
+            keep = torch.randperm(total, device=self._mem_x.device)[: self.memory_size]
+            self._mem_x = self._mem_x[keep].clone()
+            self._mem_y = self._mem_y[keep].clone()
+            self._mem_logits = self._mem_logits[keep].clone()
+
+    def compute_extra_loss(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        del x, logits  # DER buffer loss is computed on buffer data, not the task batch
+        if self._memory_len() == 0:
+            return self._zero_like()
+        m = self._memory_len()
+        k = min(self.ref_batch_size, m)
+        idx = torch.randperm(m, device=self._mem_x.device)[:k]
+        xb, yb, lb = self._mem_x[idx], self._mem_y[idx].long(), self._mem_logits[idx]
+        cur = self.base(xb)
+        t = self.temperature
+        ce_buf = F.cross_entropy(cur, yb)
+        distill = F.kl_div(
+            F.log_softmax(cur / t, dim=-1),
+            F.softmax(lb / t, dim=-1),
+            reduction="batchmean",
+        )
+        return ce_buf + self.alpha * (t * t) * distill
+
+    def _zero_like(self) -> torch.Tensor:
+        for p in self._trainable():
+            return p.new_zeros(())
+        return torch.zeros(())
+
+    def get_last_hidden(self) -> Optional[torch.Tensor]:
+        return self.base.get_last_hidden()
+
+    def flops_per_sample(self) -> int:
+        # Task fwd+bwd plus buffer fwd+bwd per step (~3x base forward).
+        return 3 * self.base.flops_per_sample()

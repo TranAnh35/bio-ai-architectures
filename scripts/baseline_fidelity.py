@@ -87,6 +87,12 @@ BASELINE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "math_check": "test_agem_gradient_projection_exact",
         "sanity_config": {"suite": "track1b_split_fmnist"},
     },
+    "DER": {
+        "paper": {"doi": "10.48550/arXiv.2004.07203", "venue": "NeurIPS 2020 (Buzzega et al.)"},
+        "kind": "replay_tiny_buffer",
+        "math_check": "test_der_dark_knowledge_distillation_exact",
+        "sanity_config": {"suite": "track1b_split_fmnist"},
+    },
 }
 
 
