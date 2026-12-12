@@ -6,10 +6,13 @@ All baselines receive 100% of task data in `on_task_end` (zero [:512] truncation
 - CBP (Dohare et al., Nature 2024)
 - CosineNCM (Nearest-Class-Mean prototype control)
 - RanPAC (McDonnell et al., NeurIPS 2023) — verified < 1e-4 vs sklearn Ridge
+- LwF (Li & Hoiem, TPAMI 2017) — dark-knowledge distillation, replay-free
+- AGEM (Chaudhry et al., ICLR 2019) — gradient projection on episodic memory
 """
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Dict, Optional
 
@@ -337,3 +340,184 @@ class RanPAC(ContinualModelBase):
 
     def flops_per_sample(self) -> int:
         return 2 * (self.d_in * self.d_proj + self.d_proj * self.d_out)
+
+
+class LwF(ContinualModelBase):
+    """Learning without Forgetting (Li & Hoiem, TPAMI 2017) — replay-free distillation.
+
+    Teacher = deepcopy of `base` snapshot at each `on_task_end` (i.e. the model as it
+    stood before the *next* task began — the paper's "old" network). During task t+1
+    training the extra loss is alpha * T^2 * KL(teacher || student) on the new-task
+    batch, and the CE term is scaled by (1 - alpha), matching the paper's
+    L = (1 - lambda) L_ce + lambda L_distill with lambda = alpha.
+    """
+
+    def __init__(self, base: ContinualModelBase, temperature: float = 2.0, alpha: float = 1.0) -> None:
+        super().__init__()
+        self.base = base
+        self.temperature = temperature
+        self.alpha = alpha
+        self._has_teacher = False
+        # `teacher` is only assigned inside on_task_end (registered as a submodule
+        # then). Never pre-assign None: an instance __dict__ entry would shadow the
+        # _modules lookup and the teacher would stay unreachable.
+
+    def _sync_teacher_task(self, task_id: int) -> None:
+        teacher = getattr(self, "teacher", None)
+        if teacher is not None:
+            teacher.set_task_id(task_id)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x)
+
+    def train(self, mode: bool = True) -> "LwF":
+        super().train(mode)
+        teacher = getattr(self, "teacher", None)
+        if teacher is not None:
+            teacher.eval()
+        return self
+
+    def set_task_id(self, task_id: int) -> None:
+        self.base.set_task_id(task_id)
+        self._sync_teacher_task(task_id)
+
+    def set_active_classes(self, c_lo: int, c_hi: int) -> None:
+        self.base.set_active_classes(c_lo, c_hi)
+        teacher = getattr(self, "teacher", None)
+        if teacher is not None:
+            teacher.set_active_classes(c_lo, c_hi)
+
+    @torch.no_grad()
+    def on_task_end(self, x_task: torch.Tensor, y_task: torch.Tensor) -> None:
+        self.teacher = copy.deepcopy(self.base)
+        self.teacher.requires_grad_(False)
+        self.teacher.eval()
+        self._has_teacher = True
+
+    def compute_task_loss(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        ce = F.cross_entropy(logits, targets)
+        return (1.0 - self.alpha) * ce if self._has_teacher else ce
+
+    def compute_extra_loss(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        teacher = getattr(self, "teacher", None)
+        if not self._has_teacher or teacher is None:
+            return logits.new_zeros(())
+        with torch.no_grad():
+            t_logits = teacher(x)
+        t = self.temperature
+        distill = F.kl_div(
+            F.log_softmax(logits / t, dim=-1),
+            F.softmax(t_logits / t, dim=-1),
+            reduction="batchmean",
+        )
+        return self.alpha * (t * t) * distill
+
+    def get_last_hidden(self) -> Optional[torch.Tensor]:
+        return self.base.get_last_hidden()
+
+    def flops_per_sample(self) -> int:
+        # Student forward + teacher forward on every training batch.
+        return 2 * self.base.flops_per_sample()
+
+
+class AGEM(ContinualModelBase):
+    """Averaged Gradient Episodic Memory (Chaudhry et al., ICLR 2019).
+
+    Stores a bounded episodic memory of past-task samples (uniform per-task quota,
+    global reservoir cap). After each `loss.backward()`, `post_backward_gate`
+    computes the mean CE gradient on a random memory minibatch and, when
+    <g_batch, g_mem> < 0, projects the batch gradient onto the feasible half-space:
+        g <- g - (<g, g_mem> / ||g_mem||^2) g_mem
+    computed over the flattened full-parameter gradient (paper-faithful, not
+    per-layer). First task trains unconstrained (empty memory).
+    """
+
+    def __init__(
+        self,
+        base: ContinualModelBase,
+        memory_size: int = 1000,
+        mem_per_task: int = 200,
+        ref_batch_size: int = 64,
+    ) -> None:
+        super().__init__()
+        self.base = base
+        self.memory_size = memory_size
+        self.mem_per_task = mem_per_task
+        self.ref_batch_size = ref_batch_size
+        self._mem_x: Optional[torch.Tensor] = None
+        self._mem_y: Optional[torch.Tensor] = None
+
+    def _trainable(self):
+        return [p for p in self.base.parameters() if p.requires_grad]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x)
+
+    def set_task_id(self, task_id: int) -> None:
+        self.base.set_task_id(task_id)
+
+    def set_active_classes(self, c_lo: int, c_hi: int) -> None:
+        self.base.set_active_classes(c_lo, c_hi)
+
+    def _memory_len(self) -> int:
+        return 0 if self._mem_x is None else int(self._mem_x.shape[0])
+
+    @torch.no_grad()
+    def on_task_end(self, x_task: torch.Tensor, y_task: torch.Tensor) -> None:
+        n = int(x_task.shape[0])
+        k = min(self.mem_per_task, n)
+        if k <= 0:
+            return
+        idx = torch.randperm(n, device=x_task.device)[:k]
+        xs, ys = x_task[idx].detach().clone(), y_task[idx].detach().clone()
+        if self._mem_x is None:
+            self._mem_x, self._mem_y = xs, ys
+        else:
+            self._mem_x = torch.cat([self._mem_x, xs], dim=0)
+            self._mem_y = torch.cat([self._mem_y, ys], dim=0)
+        total = self._memory_len()
+        if total > self.memory_size:
+            keep = torch.randperm(total, device=self._mem_x.device)[: self.memory_size]
+            self._mem_x = self._mem_x[keep].clone()
+            self._mem_y = self._mem_y[keep].clone()
+
+    def post_backward_gate(self) -> None:
+        if self._memory_len() == 0:
+            return
+        params = [p for p in self._trainable() if p.grad is not None]
+        if not params:
+            return
+        m = self._memory_len()
+        k = min(self.ref_batch_size, m)
+        idx = torch.randperm(m, device=self._mem_x.device)[:k]
+        xm, ym = self._mem_x[idx], self._mem_y[idx]
+
+        with torch.enable_grad():
+            mem_loss = F.cross_entropy(self.base(xm), ym.long())
+            g_ref = torch.autograd.grad(mem_loss, params, allow_unused=True)
+
+        pairs = [(p, p.grad, gr) for p, gr in zip(params, g_ref) if gr is not None]
+        if not pairs:
+            return
+        g_cur = torch.cat([p.grad.detach().reshape(-1) for p, _, _ in pairs])
+        g_mem = torch.cat([gr.reshape(-1) for _, _, gr in pairs])
+        dot = float((g_cur * g_mem).sum().item())
+        denom = float((g_mem * g_mem).sum().item())
+        if dot >= 0.0 or denom <= 1e-12:
+            return
+        g_proj = g_cur - (dot / denom) * g_mem
+
+        offset = 0
+        with torch.no_grad():
+            for p, _, _ in pairs:
+                numel = p.numel()
+                p.grad.copy_(g_proj[offset : offset + numel].view_as(p))
+                offset += numel
+
+    def get_last_hidden(self) -> Optional[torch.Tensor]:
+        return self.base.get_last_hidden()
+
+    def flops_per_sample(self) -> int:
+        # Student fwd+bwd plus an extra memory fwd+bwd per step (~3x base forward).
+        return 3 * self.base.flops_per_sample()
+

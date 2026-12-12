@@ -75,6 +75,18 @@ BASELINE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "math_check": "test_active_dendrites_kwta_and_boosting",
         "sanity_config": {"suite": "track1b_vision_cifar100"},
     },
+    "LwF": {
+        "paper": {"doi": "10.1109/TPAMI.2017.2773081", "venue": "TPAMI 2017 (Li & Hoiem)"},
+        "kind": "regularization",
+        "math_check": "test_lwf_distillation_matches_manual_kl",
+        "sanity_config": {"suite": "track1b_split_fmnist"},
+    },
+    "AGEM": {
+        "paper": {"doi": "10.48550/arXiv.1812.00420", "venue": "ICLR 2019 (Chaudhry et al.)"},
+        "kind": "replay_tiny_buffer",
+        "math_check": "test_agem_gradient_projection_exact",
+        "sanity_config": {"suite": "track1b_split_fmnist"},
+    },
 }
 
 

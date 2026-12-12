@@ -49,14 +49,16 @@ Baseline hiện có trong `baselines_cl.py` / `models_native.py` / `models_dropi
 | Regularization replay-free | Online-EWC (`ewc_lambda=250`) | Kirkpatrick PNAS 2017 | ✅ unit fidelity test (`test_online_ewc_full_data_fisher_exact`) |
 | | Synaptic Intelligence (`si_c=1.0`) | Zenke PNAS 2017 | ✅ unit fidelity test (`test_si_path_integral_exact`) |
 | | XdG+SI (Oracle — upper bound of expansion methods) | Veniat NeurIPS-W 2021 | ✅ deployed CIFAR-100 |
-| | LwF / DER / PODNet / AGEM | — | ❌ **chưa implement — E3 backlog** |
+| | LwF (`temperature=2.0, alpha=1.0`) | Li & Hoiem TPAMI 2017 | ✅ unit fidelity test (`test_lwf_distillation_matches_manual_kl`); E3 đợt 1 |
+| | AGEM (`memory_size=1000`) | Chaudhry ICLR 2019 | ✅ unit fidelity test (`test_agem_gradient_projection_exact`); E3 đợt 1 — tiny-buffer rehearsal, xếp tầng replay nhỏ |
+| | DER / PODNet | Buzzega NeurIPS 2020 / Douillard ECCV 2020 | ❌ **chưa implement — E3 backlog** (DER cần replay buffer → tầng rehearsal, không phải replay-free) |
 | Parameter-isolation / prompt | CosineNCM | — (NCM classifier) | ✅ deployed |
 | | RanPAC (`d_proj=4096, ridge_lambda=100`) | RanPAC NeurIPS 2023 | ✅ unit fidelity test |
 | | L2P / DualPrompt / CODA-Prompt | — | ❌ chỉ khi benchmark ViT prompt-based |
 | Neurogenesis/pruning | CBP (`replacement_rate=5e-3, maturity=50`) | Dohate-style CBP (Dohare Nature 2024 lineage) | ✅ unit fidelity test; deployed Permuted MNIST |
 | | ActiveDendrites (kWTA segments) | Iyer 2024 lineage | ✅ deployed CIFAR-100 |
 | Bio-neighbor | NeuronAstrocyte (PNAS 2023) | PNAS 2025 astrocyte assoc. memory | ✅ deployed 20NG/Track2 — **đối thủ bio gần nhất, PHẢI có trong bảng** |
-| Upper bound (replay) | iCaRL / DER++ / replay buffer | — | ❌ **chưa implement — E3 backlog** (tham chiếu trần, có thể cite số paper nếu không kịp implement) |
+| Upper bound (replay) | iCaRL / DER++ / replay buffer | — | ❌ **chưa implement — E3 backlog** (tham chiếu trần; AGEM đã cover chế độ tiny-buffer, iCaRL/DER++ để sau hoặc cite số paper) |
 
 **Quy tắc cho bảng kết quả:** mỗi suite phải có ≥1 baseline mỗi tầng. Suite nào thiếu tầng nào → ghi `N/A (chưa implement, tracked E3)` thay vì bỏ trống — cấm cherry-pick.
 

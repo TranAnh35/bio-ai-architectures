@@ -192,3 +192,106 @@ def test_neuron_astrocyte_pnas2023_sequence_state_recurrence() -> None:
         h2 = model.encode_sequence(x2)
     # Causal astrocyte state G_t must propagate token-0 perturbation to later token t=7
     assert not torch.allclose(h1[:, -1, :], h2[:, -1, :]), "Astrocyte state failed to accumulate across sequence"
+
+
+def test_lwf_distillation_matches_manual_kl() -> None:
+    """LwF (TPAMI 2017): teacher snapshot at on_task_end, loss = (1-a)CE + a*T^2*KL(teacher||student)."""
+    from src.candidate1_mgdan.baselines_cl import LwF
+    from src.candidate1_mgdan.models_native import DenseMLP
+
+    torch.manual_seed(601)
+    base = DenseMLP(d_in=16, d_hidden=32, d_out=4, num_layers=2)
+    lwf = LwF(base, temperature=2.0, alpha=0.6)
+
+    xb = torch.randn(8, 16)
+    yb = torch.randint(0, 4, (8,))
+    logits = lwf(xb)
+    ce = F.cross_entropy(logits, yb)
+    # No teacher yet -> unweighted CE, zero extra loss
+    assert torch.allclose(lwf.compute_task_loss(logits, yb), ce)
+    assert float(lwf.compute_extra_loss(xb, logits).item()) == 0.0
+
+    # Snapshot teacher AFTER "task 1"; teacher must equal base params
+    X1 = torch.randn(50, 16)
+    y1 = torch.randint(0, 4, (50,))
+    lwf.on_task_end(X1, y1)
+    teacher = lwf.teacher
+    assert teacher is not None and not teacher.training
+    assert all(not p.requires_grad for p in teacher.parameters())
+    for tp, bp in zip(teacher.parameters(), base.parameters()):
+        assert torch.equal(tp, bp), "LwF teacher is not an exact snapshot of base"
+
+    # Perturb student so distillation is non-trivial
+    with torch.no_grad():
+        for p in base.parameters():
+            p.add_(0.1)
+
+    logits2 = lwf(xb)
+    t = 2.0
+    with torch.no_grad():
+        t_logits = teacher(xb)
+    expected_distill = F.kl_div(
+        F.log_softmax(logits2 / t, dim=-1),
+        F.softmax(t_logits / t, dim=-1),
+        reduction="batchmean",
+    )
+    got_extra = lwf.compute_extra_loss(xb, logits2)
+    assert torch.allclose(got_extra, 0.6 * t * t * expected_distill, atol=1e-6)
+    # CE weighted by (1 - alpha) once teacher exists
+    assert torch.allclose(lwf.compute_task_loss(logits2, yb), 0.4 * F.cross_entropy(logits2, yb))
+
+
+def test_agem_gradient_projection_exact() -> None:
+    """AGEM (ICLR 2019): <g,g_mem><0 -> g_proj = g - (<g,g_mem>/||g_mem||^2) g_mem over flat grad."""
+    from src.candidate1_mgdan.baselines_cl import AGEM
+    from src.candidate1_mgdan.models_native import DenseMLP
+
+    torch.manual_seed(602)
+    base = DenseMLP(d_in=16, d_hidden=32, d_out=4, num_layers=2)
+    agem = AGEM(base, memory_size=100, mem_per_task=20, ref_batch_size=64)
+
+    # Fill memory with task-1 data; ref_batch covers all memory -> deterministic g_mem
+    X1 = torch.randn(20, 16)
+    y1 = torch.randint(0, 4, (20,))
+    agem.on_task_end(X1, y1)
+    assert agem._memory_len() == 20
+
+    params = [p for p in base.parameters() if p.requires_grad]
+
+    # Compute the reference gradient exactly as post_backward_gate does
+    mem_loss = F.cross_entropy(base(agem._mem_x), agem._mem_y.long())
+    g_ref = torch.autograd.grad(mem_loss, params)
+    g_mem = torch.cat([gr.reshape(-1) for gr in g_ref])
+    denom = float((g_mem * g_mem).sum().item())
+    assert denom > 1e-12
+
+    # Case 1: adversarial grad = -g_mem -> dot < 0 -> projection must zero it out
+    with torch.no_grad():
+        offset = 0
+        for p, gr in zip(params, g_ref):
+            numel = p.numel()
+            p.grad = (-g_mem[offset : offset + numel].view_as(p)).clone()
+            offset += numel
+    agem.post_backward_gate()
+    g_after = torch.cat([p.grad.reshape(-1) for p in params])
+    # g_proj = -r - (<-r,r>/||r||^2) r = -r + r = 0
+    assert float(g_after.abs().max().item()) < 1e-5, "AGEM failed to project opposing gradient to ~0"
+
+    # Case 2: aligned grad = +g_mem -> dot > 0 -> untouched
+    with torch.no_grad():
+        offset = 0
+        for p, gr in zip(params, g_ref):
+            numel = p.numel()
+            p.grad = (g_mem[offset : offset + numel].view_as(p)).clone()
+            offset += numel
+        before = [p.grad.clone() for p in params]
+    agem.post_backward_gate()
+    for p, b in zip(params, before):
+        assert torch.equal(p.grad, b), "AGEM modified an already-feasible gradient"
+
+    # Case 3: empty memory -> no-op even with grads present
+    agem2 = AGEM(DenseMLP(d_in=16, d_hidden=32, d_out=4, num_layers=2))
+    p0 = next(agem2.base.parameters())
+    p0.grad = torch.ones_like(p0)
+    agem2.post_backward_gate()
+    assert torch.equal(p0.grad, torch.ones_like(p0))
