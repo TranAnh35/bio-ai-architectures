@@ -33,5 +33,20 @@
 | Trạng thái / Tham số phụ trợ (delay, cache, metabolic...) | | | |
 | **Tổng dấu chân bộ nhớ** | | **...%** | *(Mục tiêu hòa vốn $\le 100\%$ hoặc chứng minh Pareto vượt trội)* |
 
-## 4. Quyết định Go/No-Go Gate 1 & 2
+## 4. Provenance & Fidelity Grade (Bắt buộc — chống "gắn mác Bio")
+
+Với MỖI toán tử/khái niệm sinh học được giữ lại, khai báo trung thực:
+
+| Toán tử / Khái niệm | Cảm hứng sinh học (citation) | Phần "ướt" đã cắt | Chi tiết sinh học KHÔNG được mô tả | Fidelity | ML analog gần nhất | Delta (có theorem chống lưng?) |
+| :--- | :--- | :--- | :--- | :-: | :--- | :--- |
+| `<tên>` | `<paper/DOI>` | `<vd: dynamics màng, noise kênh>` | `<vd: spatial diffusion, saturation>` | L1/L2/L3 | `<vd: EMA, EWC-anchor, MoE gating>` | `<vd: contraction exact — CT1a>` |
+
+**Fidelity grade:**
+- **L1** — khớp định lượng với đo lường sinh học (cần citation + dữ liệu thực).
+- **L2** — cùng bất biến toán học, khác cơ chế (đa số trường hợp).
+- **L3** — functional analogy thuần (tên gọi + cảm hứng).
+
+> Paper chỉ được claim ở mức fidelity đã grade. L2/L3 support claim "bio-inspired operator với structural guarantees"; L1 mới support claim "biologically realistic". Mọi delta so với ML analog phải có theorem trong `formal/<candidate>/` hoặc ghi rõ "không có".
+
+## 5. Quyết định Go/No-Go Gate 1 & 2
 - **Trạng thái:** `[ ] GO` / `[ ] REVISE` / `[ ] NO-GO`

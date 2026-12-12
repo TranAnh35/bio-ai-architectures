@@ -36,6 +36,11 @@ Mỗi giai đoạn kết thúc bằng một **Go/No-Go Gate**. Không chuyển s
 
 ## Stage 1: Dynamical Invariant Extraction (Bóc tách Bất biến Động lực học)
 **Mục tiêu:** Tách quy luật toán học lõi khỏi chi tiết sinh hóa ("phần cứng ướt").
+
+**Triage trước khi viết spec (kill sớm nếu thất bại):**
+- [ ] Cơ chế này có rút ra được **ít nhất 1 bất biến toán học cốt lõi** không? Nếu không → NO-GO ngay, không cần đến Gate 1.
+- [ ] Delta của toán tử so với **ML analog gần nhất** (EMA, EWC-anchor, MoE gating, slow weights...) là gì, và có theorem nào chứng minh delta đó tạo lợi thế không? Nếu delta chỉ là tên gọi sinh học → đây là component, không phải contribution.
+
 1. Liệt kê toàn bộ thành phần của cơ chế y sinh và chia làm 2 cột:
    - **Giữ lại:** Thành phần trực tiếp tạo lợi thế biểu diễn, định tuyến, bộ nhớ hoặc tối ưu hóa (vd: tương tác 2 thang thời gian sinh tích bậc bốn $T_{ijkl}$, tách trạng thái sinh/suy luận, nhân quả vòng lặp trường điện).
    - **Cắt bỏ:** Chi tiết hóa học chỉ phục vụ duy trì tế bào sống.
@@ -46,6 +51,8 @@ Mỗi giai đoạn kết thúc bằng một **Go/No-Go Gate**. Không chuyển s
 - [ ] Có thể viết gọn cơ chế thành hệ phương trình toán tử tường minh.
 - [ ] Trả lời rõ ràng câu hỏi: *"Tại sao một MLP/Transformer lớn hơn + regularization không thể tái tạo đặc tính này?"*
 - [ ] Các bất biến toán học cốt lõi và định lý cận trên đã được **chứng minh kiểm máy bằng Lean 4** trong `formal/<candidate>/` (`lake build` pass, `0 sorry`, `0 custom axiom`) trước khi viết code PyTorch/JAX.
+
+> **Ran giới Gate 1:** Lean chứng minh bất biến của **spec toán** trích xuất từ sinh học — KHÔNG chứng minh cơ chế sinh học. Bằng chứng sinh học được kiểm tại Gate 0; độ trung thực của spec so với sinh học được grade L1/L2/L3 (xem Provenance Table trong `02_operator_spec.md`) và kiểm chứng falsifiable tại Stage 5.
 
 ---
 
