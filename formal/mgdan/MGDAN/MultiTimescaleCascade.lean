@@ -268,4 +268,53 @@ theorem MC4_cascade_equilibrium_is_weighted_consensus
   have hSumNe : p.C1 + p.C2 + p.C3 ≠ 0 := by linarith
   field_simp [hSumNe]
 
+-- ============================================================================
+-- Region Corollaries (C1): Named admissible-set packaging for citation
+-- ============================================================================
+
+/-- CFL admissible parameter region for the explicit cascade integrator:
+positive capacities, nonnegative couplings, and the three CFL step conditions. -/
+def CascadeCFLAdmissible (p : CascadeParams) (dt : ℝ) : Prop :=
+  0 < p.C1 ∧ 0 < p.C2 ∧ 0 < p.C3 ∧
+  0 ≤ p.g12 ∧ 0 ≤ p.g23 ∧ 0 ≤ dt ∧
+  dt * p.g12 ≤ p.C1 ∧ dt * (p.g12 + p.g23) ≤ p.C2 ∧ dt * p.g23 ≤ p.C3
+
+/-- `MC2` restated over the named admissible region `CascadeCFLAdmissible`. -/
+theorem mc2_cfl_admissible_set (p : CascadeParams) (dt : ℝ) (s : CascadeState)
+    (hAdm : CascadeCFLAdmissible p dt) :
+    0 ≤ cascadeEnergy p (cascadeDiffusionStep p dt s) ∧
+    cascadeEnergy p (cascadeDiffusionStep p dt s) ≤ cascadeEnergy p s := by
+  obtain ⟨hC1, hC2, hC3, hg12, hg23, hdt, hc1, hc2, hc3⟩ := hAdm
+  exact MC2_cascade_lyapunov_energy_dissipation p dt s hC1 hC2 hC3 hg12 hg23 hdt hc1 hc2 hc3
+
+/-- Trajectory-level energy monotonicity: inside the CFL admissible region,
+`cascadeEnergy` is non-increasing at EVERY horizon `T`. -/
+theorem MC2b_cascade_energy_nonincreasing_trajectory
+    (p : CascadeParams) (dt : ℝ) (hAdm : CascadeCFLAdmissible p dt) :
+    ∀ (T : ℕ) (s : CascadeState),
+      cascadeEnergy p (runCascade p dt T s) ≤ cascadeEnergy p s
+  | 0, _ => le_rfl
+  | t + 1, s => by
+    simp only [runCascade]
+    have hStep := (mc2_cfl_admissible_set p dt s hAdm).2
+    calc cascadeEnergy p (runCascade p dt t (cascadeDiffusionStep p dt s))
+        ≤ cascadeEnergy p (cascadeDiffusionStep p dt s) :=
+          MC2b_cascade_energy_nonincreasing_trajectory p dt hAdm t _
+      _ ≤ cascadeEnergy p s := hStep
+
+/-- Joint MC1+MC2 guarantee over the admissible region: weighted memory is
+bit-exactly conserved AND Lyapunov energy never increases, at any horizon. -/
+theorem mc1_mc2_cascade_full_guarantee_admissible
+    (p : CascadeParams) (dt : ℝ) (hAdm : CascadeCFLAdmissible p dt) :
+    ∀ (T : ℕ) (s : CascadeState),
+      cascadeWeightedMemory p (runCascade p dt T s) = cascadeWeightedMemory p s ∧
+      cascadeEnergy p (runCascade p dt T s) ≤ cascadeEnergy p s := by
+  intro T s
+  obtain ⟨hC1, hC2, hC3, hg12, hg23, hdt, hc1, hc2, hc3⟩ := hAdm
+  have hAdm' : CascadeCFLAdmissible p dt :=
+    ⟨hC1, hC2, hC3, hg12, hg23, hdt, hc1, hc2, hc3⟩
+  exact ⟨MC1b_cascade_weighted_memory_conservation_trajectory p dt
+    (ne_of_gt hC1) (ne_of_gt hC2) (ne_of_gt hC3) T s,
+    MC2b_cascade_energy_nonincreasing_trajectory p dt hAdm' T s⟩
+
 end MGDAN

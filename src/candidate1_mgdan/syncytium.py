@@ -59,6 +59,34 @@ class CascadeConfig:
             raise ValueError(f"Violates Lean MC2 CFL3: dt*g23={dt * self.g23} > c3={self.c3}")
 
 
+def assert_quadratic_step_regime(lr: float, curvature: float) -> None:
+    """Sufficient condition `η·μ ≤ 1` for Lean `OS2a`/`CL1a` exponential IID convergence.
+
+    `lr` is the deployed step size and `curvature` is the local quadratic loss curvature `μ`
+    (data-dependent; estimate from the loss landscape before relying on the convergence bound).
+    """
+    if lr <= 0.0:
+        raise ValueError(f"Step size must be > 0 for VD1a/OS2a, got lr={lr}")
+    if lr * curvature > 1.0 + 1e-9:
+        raise ValueError(
+            f"Violates Lean OS2a/CL1a step regime: eta*mu={lr * curvature} > 1 "
+            f"(lr={lr}, curvature={curvature})"
+        )
+
+
+def _validate_adam_hyperparams(lr: float, betas: Tuple[float, float], eps: float, weight_decay: float = 0.0) -> None:
+    """Shared sufficient conditions for the variational bio-optimizers (Lean VD1a/VD1b/O1)."""
+    if lr <= 0.0:
+        raise ValueError(f"lr must be > 0 (Lean VD1a requires eta > 0), got {lr}")
+    beta1, beta2 = betas
+    if not (0.0 < beta1 < 1.0) or not (0.0 < beta2 < 1.0):
+        raise ValueError(f"betas must lie in (0, 1), got {betas}")
+    if eps <= 0.0:
+        raise ValueError(f"eps must be > 0, got {eps}")
+    if weight_decay < 0.0:
+        raise ValueError(f"weight_decay must be >= 0, got {weight_decay}")
+
+
 class HomeostaticBioAct(nn.Module):
     """Smooth non-dead homeostatic dendritic activation (Lean P2): derivative >= eps_homeo everywhere, h(0)=0."""
 
@@ -142,6 +170,37 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         self.top_k = min(top_k, num_territories)
         if act_type not in ("zero", "homeo"):
             raise ValueError(f"Illegal act_type={act_type!r}; expected 'zero' or 'homeo'")
+        # Sufficient conditions backed by Lean hypotheses (P4-P8, CT1, P2, VD1d, CL1/LC-NE):
+        if tau_a < 1.0:
+            raise ValueError(f"tau_a must be >= 1.0 so inv_tau=1/tau_a in (0,1] (Lean CT1/P4-P8), got {tau_a}")
+        if alpha_spend < 0.0:
+            raise ValueError(f"alpha_spend must be >= 0 (Lean astroSpend), got {alpha_spend}")
+        if not (0.0 <= theta_a <= 1.0):
+            raise ValueError(f"theta_a spend threshold must lie in [0,1] (ca/pi_bar ranges), got {theta_a}")
+        if not (0.0 <= eps_homeo < 1.0):
+            raise ValueError(f"eps_homeo must lie in [0,1) (Lean P2 non-dead derivative), got {eps_homeo}")
+        if route_temp <= 0.0:
+            raise ValueError(f"route_temp must be > 0 (softmax temperature), got {route_temp}")
+        if inv_two_sigma_sq <= 0.0:
+            raise ValueError(f"inv_two_sigma_sq must be > 0, got {inv_two_sigma_sq}")
+        if not (0.0 <= bcm_kappa):
+            raise ValueError(f"bcm_kappa must be >= 0, got {bcm_kappa}")
+        if not (0.0 <= ood_batch_frac <= 1.0):
+            raise ValueError(f"ood_batch_frac must lie in [0,1], got {ood_batch_frac}")
+        if lambda_sync < 0.0:
+            raise ValueError(f"lambda_sync must be >= 0 (Lean F9 coupling), got {lambda_sync}")
+        if alpha_res < 0.0:
+            raise ValueError(f"alpha_res must be >= 0, got {alpha_res}")
+        if not (0.0 <= key_lr <= 1.0):
+            raise ValueError(f"key_lr is a convex lerp weight, must lie in [0,1] (Lean P1), got {key_lr}")
+        if not (0.0 <= sat_thresh <= 1.0):
+            raise ValueError(f"sat_thresh must lie in [0,1] (budget range), got {sat_thresh}")
+        if loss_thresh <= 0.0:
+            raise ValueError(f"loss_thresh must be > 0, got {loss_thresh}")
+        if not (0.0 <= e_min_replenish <= 1.0):
+            raise ValueError(f"e_min_replenish is a budget fraction, must lie in [0,1] (Lean H1), got {e_min_replenish}")
+        if num_territories < 1 or top_k < 1:
+            raise ValueError(f"num_territories and top_k must be >= 1, got {num_territories}/{top_k}")
         self.act_type = act_type
         self.dynamic_rank = dynamic_rank and use_astrocyte
         self.use_inter_laminar = use_inter_laminar and (prev_territories is not None)
@@ -729,6 +788,7 @@ class MetaplasticAdamW(torch.optim.Optimizer):
         gamma_map: Optional[Dict[int, Callable[[], torch.Tensor]]] = None,
         reset_map: Optional[Dict[int, Callable[[], torch.Tensor]]] = None,
     ) -> None:
+        _validate_adam_hyperparams(lr, betas, eps, weight_decay)
         defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
         super().__init__(params, defaults)
         self._gamma_map: Dict[int, Callable[[], torch.Tensor]] = gamma_map or {}
@@ -862,6 +922,11 @@ class HomeostaticCascadeOptimizer(torch.optim.Optimizer):
         gamma_map: Optional[Dict[int, Callable[[], torch.Tensor]]] = None,
         reset_map: Optional[Dict[int, Callable[[], torch.Tensor]]] = None,
     ) -> None:
+        _validate_adam_hyperparams(lr, betas, eps)
+        if omega_scale < 0.0:
+            raise ValueError(f"omega_scale must be >= 0 (Lean VD1a/VD1b require omega >= 0), got {omega_scale}")
+        if local_decay_k < 0.0:
+            raise ValueError(f"local_decay_k must be >= 0 (Lean VD1d), got {local_decay_k}")
         cfg = cascade_cfg or CascadeConfig(
             omega_scale=omega_scale,
             c1=c1,

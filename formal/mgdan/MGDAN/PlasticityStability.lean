@@ -120,6 +120,22 @@ theorem LoP2b_homeostatic_infinite_horizon_no_weight_explosion
     exact LoP2b_homeostatic_infinite_horizon_no_weight_explosion eta omega R_anchor G hEta hOmega
       rest (homeostaticBioStep theta0 anchor grad eta omega) hNext hTail
 
+/--
+Region corollary (`lop2_invariant_ball_region`, C1): over the admissible region
+`η > 0 ∧ ω > 0`, EVERY bounded-gradient/bounded-anchor trajectory of
+`homeostaticBioStep` remains inside the explicit invariant ball
+`|θ| ≤ R_anchor + G / ω` at every horizon — the anti-Loss-of-Plasticity
+guarantee stated as a citable parameter-region claim.
+-/
+theorem lop2_invariant_ball_region
+    (eta omega R_anchor G : ℝ)
+    (hEta : 0 < eta) (hOmega : 0 < omega) :
+    ∀ (steps : List (ℝ × ℝ)) (theta0 : ℝ),
+      |theta0| ≤ R_anchor + G / omega →
+      (∀ s ∈ steps, |s.1| ≤ G ∧ |s.2| ≤ R_anchor) →
+      |runHomeostaticBio eta omega theta0 steps| ≤ R_anchor + G / omega :=
+  LoP2b_homeostatic_infinite_horizon_no_weight_explosion eta omega R_anchor G hEta hOmega
+
 -- ============================================================================
 -- Theorem LoP3: Horizon-Independent Positive Learning Gain After MEGF10 Reset
 -- ============================================================================

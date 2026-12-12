@@ -37,14 +37,14 @@
 | B1 | `A_owner` integrity contract test | ✅ Xong | `test_f5_a_owner_integrity_under_forced_grow_prune_cycles` — [0,1], colsum≤1, conservation, [r_min,r_max] qua forced grow/prune cycles (đóng gap G1) |
 | B2 | Differential coverage cho closed-loop | ✅ Xong | `test_differential_closed_loop_astrocyte_recurrence_vs_naive_lean_reference` (naive-ref cho ca/spend/budget/rep/gamma chain) + coverage matrix §14 contract map. **Bonus:** bắt được spec divergence — `domainStep` spend trên `ca'` → sửa về `st.astro.ca` (prior Ca²⁺), rebuild pass |
 | B3 | `gammaFn` properties discharge | ✅ Xong | `budgetGamma` + 6 lemmas trong DynamicalSystem.lean (`mono`, `eq_zero_iff`, `eq_one_of_ge`, `pos_of_gt`, `stays_zero_of_quiet_budget_update`, `lock_persists_of_quiet_step`). `hStayLocked` universal = false by design (LC-NE revive) → quiet-step discharge |
-| B4 | Config validation mở rộng | ⬜ Chưa | Pattern CFL → `ημ ≤ 1` và các sufficient conditions còn lại |
+| B4 | Config validation mở rộng | ✅ Xong | `_validate_adam_hyperparams` (lr>0, betas∈(0,1), eps>0, wd≥0) + `omega_scale≥0`/`local_decay_k≥0` (VD1a–d) + layer params (tau_a≥1→inv_tau∈(0,1], theta_a∈[0,1], eps_homeo∈[0,1), key_lr∈[0,1], e_min_replenish∈[0,1]…) + `assert_quadratic_step_regime` (ημ≤1 cho OS2a/CL1a) + `test_sufficient_conditions_rejected_at_construction` |
 
 ## WS-C: Robustness packaging (Lean)
 
 | ID | Hạng mục | Trạng thái |
 |---|---|---|
-| C1 | Named region corollaries | ⬜ `astrocyte_contraction_robust`, `lop2_invariant_ball_region`, `mc2_cfl_admissible_set` |
-| C2 | Bio parameter → literature range map | ⬜ Section trong spec 07: param → range → hypothesis covered → Stage 5 link |
+| C1 | Named region corollaries | ✅ Xong | `astrocyte_contraction_robust` (∀ inv_tau∈Ioo 0 1), `lop2_invariant_ball_region`, `CascadeCFLAdmissible` + `mc2_cfl_admissible_set` + `MC2b` trajectory + `mc1_mc2_cascade_full_guarantee_admissible` |
+| C2 | Bio parameter → literature range map | ✅ Xong | §15 contract map: 16 params → literature range → hypothesis → Stage 5 falsifiable link |
 
 ## WS-D: Proof mới (khi có proof-time)
 
@@ -85,3 +85,4 @@
 - **2026-12-12:** Đợt 1 hoàn tất — A5 (SKILL.md Gate 1 boundary + Stage 1 triage), A4 (`formal/mgdan/README.md` scope limits), A1 (`docs/specs/07_lean_contract_map.md`), A2 (provenance template §4 + MGDAN provenance doc: 0 L1 / ~12 L2 / ~5 L3). Tiếp theo: Đợt 2 — A3 novelty audit, B1–B3.
 - **2026-12-12:** CI fix — `operator_provenance.md` vi phạm `test_no_legacy_research_md_bloat` (research/ chỉ chứa JSON) → move sang `docs/operator_provenance_mgdan.md` (commit `c1878a9`, CI xanh).
 - **2026-12-12:** Đợt 2 hoàn tất — B1 (A_owner contract test), B3 (`budgetGamma` + 6 lemmas, `lake build` 6400 jobs pass), B2 (naive-ref differential cho closed-loop recurrence + coverage matrix §14; fix spec divergence spend-trên-prior-ca), A3 (`docs/specs/08_operator_novelty_audit.md`: 15 operators, neighbors AGMP/Maya-Prana, verdict contribution = system lifecycle). Tiếp theo: Đợt 3 — C1/C2 robustness packaging, B4 config validation; song song E-track.
+- **2026-12-12:** Đợt 3 hoàn tất — C1 (3 region corollaries + `MC2b` trajectory energy monotonicity + joint MC1+MC2 guarantee, `lake build` pass), C2 (§15 bio_params map trong contract map: 16 params → literature → hypothesis → Stage 5), B4 (config validation mở rộng: `_validate_adam_hyperparams`, 14 layer-param checks, `assert_quadratic_step_regime` cho ημ≤1; test mới pass). **WS-B + WS-C hoàn tất** — gap discharge backlog chỉ còn G4 (D1 deep composition, proof mới) và G2b-partial (CL1–CL3 mới ở mức contract test, chưa naive-ref). Tiếp theo: E-track (E1 spec 06 fill-in, E2 baseline_fidelity harness, E3 SOTA baselines) hoặc F2 deep-check novelty trước khi đầu tư benchmark.

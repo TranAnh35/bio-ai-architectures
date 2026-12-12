@@ -316,6 +316,20 @@ theorem CT1b_astrocyte_ca_strict_contraction
   have hAbsPos : 0 < |c0 - c0'| := abs_pos.mpr (sub_ne_zero.mpr hNe)
   nlinarith
 
+/--
+Region corollary (`astrocyte_contraction_robust`, C1): for EVERY
+`inv_tau ∈ (0, 1)` — the full admissible leaky-integrator region deployed via
+`tau_a > 1` — the astrocytic Ca²⁺ recurrence contracts any two initial states
+by the exact factor `(1 - inv_tau)^T` and strictly contracts over any
+nonempty horizon. Citably uniform over the whole open interval.
+-/
+theorem astrocyte_contraction_robust
+    (inv_tau : ℝ) (hInv : inv_tau ∈ Set.Ioo 0 1)
+    (c0 c0' : ℝ) (pi_seq : List ℝ)
+    (hNonEmpty : 0 < pi_seq.length) (hNe : c0 ≠ c0') :
+    |runAstroCa inv_tau c0 pi_seq - runAstroCa inv_tau c0' pi_seq| < |c0 - c0'| :=
+  CT1b_astrocyte_ca_strict_contraction inv_tau c0 c0' pi_seq hInv.1 hInv.2 hNonEmpty hNe
+
 -- ============================================================================
 -- Deployed γ(E) Discharge (contract-map backlog B3)
 --

@@ -23,6 +23,8 @@ from src.candidate1_mgdan.syncytium import (
     CascadeConfig,
     DynamicSpineSyncytiumLayer,
     HomeostaticCascadeOptimizer,
+    MetaplasticAdamW,
+    assert_quadratic_step_regime,
 )
 
 
@@ -286,6 +288,46 @@ def test_cascade_config_rejects_illegal_cfl_states() -> None:
     # Illegal act_type -> MUST raise ValueError
     with pytest.raises(ValueError, match="act_type"):
         DynamicSpineSyncytiumLayer(d_in=8, d_out=8, num_territories=2, act_type="invalid")  # type: ignore[arg-type]
+
+
+def test_sufficient_conditions_rejected_at_construction() -> None:
+    """B4: remaining Lean sufficient conditions (VD1a/VD1b/VD1d/P2/CT1/OS2a) enforced at construction."""
+    p = nn.Parameter(torch.randn(4))
+
+    # VD1a requires eta > 0
+    with pytest.raises(ValueError, match="lr"):
+        MetaplasticAdamW([p], lr=0.0)
+    # betas must lie in (0, 1)
+    with pytest.raises(ValueError, match="betas"):
+        MetaplasticAdamW([p], betas=(0.9, 1.0))
+    with pytest.raises(ValueError, match="betas"):
+        HomeostaticCascadeOptimizer([p], betas=(0.0, 0.999))
+    # eps > 0
+    with pytest.raises(ValueError, match="eps"):
+        MetaplasticAdamW([p], eps=0.0)
+    # omega_scale >= 0 keeps denominator 1 + eta*omega > 0 (VD1a/VD1b)
+    with pytest.raises(ValueError, match="omega_scale"):
+        HomeostaticCascadeOptimizer([p], omega_scale=-0.1)
+    # local_decay_k >= 0 (VD1d local clock)
+    with pytest.raises(ValueError, match="local_decay_k"):
+        HomeostaticCascadeOptimizer([p], local_decay_k=-1.0)
+
+    # Layer level: inv_tau = 1/tau_a must stay in (0,1] (Lean CT1/P4-P8)
+    with pytest.raises(ValueError, match="tau_a"):
+        DynamicSpineSyncytiumLayer(d_in=8, d_out=8, num_territories=2, tau_a=0.5)
+    with pytest.raises(ValueError, match="theta_a"):
+        DynamicSpineSyncytiumLayer(d_in=8, d_out=8, num_territories=2, theta_a=1.5)
+    with pytest.raises(ValueError, match="eps_homeo"):
+        DynamicSpineSyncytiumLayer(d_in=8, d_out=8, num_territories=2, eps_homeo=1.0)
+    with pytest.raises(ValueError, match="key_lr"):
+        DynamicSpineSyncytiumLayer(d_in=8, d_out=8, num_territories=2, key_lr=1.5)
+    with pytest.raises(ValueError, match="e_min_replenish"):
+        DynamicSpineSyncytiumLayer(d_in=8, d_out=8, num_territories=2, e_min_replenish=1.5)
+
+    # OS2a/CL1a quadratic step regime eta*mu <= 1
+    assert_quadratic_step_regime(2e-3, 100.0)  # 0.2 <= 1: inside regime
+    with pytest.raises(ValueError, match="step regime"):
+        assert_quadratic_step_regime(2e-3, 1000.0)  # 2.0 > 1: outside regime
 
 
 @pytest.mark.parametrize(

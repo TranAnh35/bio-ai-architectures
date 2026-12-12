@@ -160,7 +160,7 @@
 | ~~G1~~ | `NonOverlappingOwnership`, `hFree`, `hOwn/hOther` trên `A_owner` | F5/F8/O5/D1/Master2 | ✅ **B1 done**: `test_f5_a_owner_integrity_under_forced_grow_prune_cycles` |
 | ~~G2~~ | `hStayLocked`, `hMono`, `hGammaMin` trên `cfg.gammaFn` | S1/L2/Master1 | ✅ **B3 done**: `budgetGamma` + 6 lemmas trong DynamicalSystem.lean; `hStayLocked` universal = false by design → quiet-step lemma |
 | ~~G2b~~ | CL1–CL3 recurrences chưa chắc có naive-lean differential test | CL1a/b, CL2a/b, CL3a | ✅ **B2 done**: `test_differential_closed_loop_astrocyte_recurrence_vs_naive_lean_reference` + coverage matrix §14 |
-| G3 | Step-size `ημ≤1`, CFL (đã cfg ✅), các sufficient conditions khác | OS2a, MC2, CL1a | **B4**: mở rộng config validation |
+| G3 | Step-size `ημ≤1`, CFL (đã cfg ✅), các sufficient conditions khác | OS2a, MC2, CL1a | ✅ **B4 done**: `_validate_adam_hyperparams`, layer param validation, `assert_quadratic_step_regime`, `test_sufficient_conditions_rejected_at_construction` |
 | G4 | Deep composition — KHÔNG có theorem (không phải gap discharge) | mọi bound per-layer | **D1**: proof mới |
 
 ## 14. Differential coverage matrix (B2 — verified 2026-12)
@@ -189,6 +189,36 @@ chất/invariant trên trajectory thật; `invariant` = algebraic property test.
   → Lean đã sửa về `st.astro.ca`, rebuild pass, L1 proof cập nhật.
 - Lean `domainStep` chưa mô hình `astro_ca.mul_(1-rep_mask)` (Ca²⁺ reset khi
   LC-NE replenish) — abstraction gap đã biết; CL3b cover phần đếm số lượng.
+
+## 15. `bio_params` mapping (C2) — tham số sinh học → literature → hypothesis → Stage 5
+
+> Mỗi tham số deployed phải trace được về (a) khoảng literature, (b) hypothesis Lean nó discharge,
+> (c) dự đoán falsifiable ở Stage 5. Giá trị "deployed" là default trong `syncytium.py` / optimizers.
+> **Lưu ý trung thực:** hầu hết giá trị là *tunable* trong khoảng rộng — literature range ở đây là
+> order-of-magnitude sinh học, KHÔNG phải fit định lượng (fidelity grade L2/L3, xem provenance doc).
+
+| Param (deployed) | Vai trò sinh học | Literature range (order-of-mag) | Hypothesis Lean cover | Stage 5 falsifiable link |
+|---|---|---|---|---|
+| `tau_a = 3.0` (bước; ×`astro_stride=8` → chu kỳ chậm ~24 step) | Hằng thời gian tích phân Ca²⁺ astrocyte — chậm hơn neuron ~10²–10³× | τ_Ca astrocyte ~ giây–phút vs spike ~ms → tỉ lệ ≥100 | `inv_tau=1/τ_a ∈ (0,1]` → CT1a/b, `astrocyte_contraction_robust` (C1), P4–P8 | Đo thời gian hội tụ khóa miền sau regime shift — phải scale với `tau_a`, không phụ thuộc số task |
+| `theta_a = 0.04` | Ngưỡng Ca²⁺ kích hoạt tiêu hao metabolic budget | Ca²⁺ event detection threshold ~ vài % above baseline | `astroSpend` nonneg, CL1b spend-on-prior-Ca | Tần suất tiêu hao budget ∝ thời gian ca > θ_a dưới chuỗi task |
+| `alpha_spend = 5.0` | Gain tiêu hao budget per đơn vị (ca−θ_a)·shift | Chi phí chuyển hóa mỗi sự kiện plasticity (định tính) | CL1b conservation `Σr_m + r_free = S` gián tiếp qua budget | Đường cong suy giảm budget dưới continual stream phải khớp `(1-ημ_eff)^T`-style bound |
+| `metabolic_budget` γ-map: dead-zone 0.05, scale 0.50 (`budgetGamma`) | "Sức khỏe" chuyển hóa → cổng plasticity | Energy availability gating (định tính, Maya-Prana analog) | `budgetGamma_mono/eq_zero_iff/pos_of_gt`, L2, OS2, S1 | γ(E)=0 phải tương ứng zero drift bit-exact (O1) — đo drift khi budget cạn |
+| `e_min_replenish = 0.85`, `sat_thresh = 0.20`, `loss_thresh = 0.85` | LC-NE/noradrenergic revival: replenish budget khi bão hòa + loss cao | NE phasic burst ~20–30% amplitude, hiếm (hàng trăm–nghìn step) | H1, CL3b (≤ top_k slots), `lock_persists_of_quiet_step` | Số lần revival / tổng step phải nhỏ; revival chỉ xảy ra sau mastered+shifted |
+| `bcm_kappa = 0.85`, `bcm_d2_var` init 0.06 | BCM sliding modification threshold (Bienenstock-Cooper-Munro 1982) | κ ~ O(1); var ~ phân tán cụm | P1/P1c receptive radius, E3 error-guided tighten | Radius co lại khi loss_fast > 1.25·loss_slow — đo phân hoạch lại territory |
+| `inv_two_sigma_sq = 2.5` | Độ rộng receptive field / affinity Gaussian | σ ~ bán kính dendritic integration | P0 shift-invariance, P1 affinity | Không falsifiable trực tiếp — structural |
+| `route_temp = 8.0`, `top_k = 4`, `ood_batch_frac = 0.15` | Softmax routing + sparse glial code | Sparse coding ~5–10% active (Olshausen-Field) | F5/F7/F8, F4 active-FLOPs | Active fraction ~ top_k/M — đo sparsity thực tế |
+| `key_lr = 0.20` | Tốc độ học dendritic keys (WTA) | Hebbian/LTP timescale nhanh | P1, `_vectorized_key_update` | Keys hội tụ về centroid cluster — đo intra-territory variance giảm |
+| `omega_scale = 0.05`, `c1=1, c2=8, c3=64`, `g12=0.20, g23=0.05`, `cascade_stride=4` | Benna–Fusi 3-timescale cascade θ→θ_a→θ_p | Power-law retention ~ cascade capacity ratio (Benna & Fusi 2016) | MC1 conservation, MC2 CFL (`CascadeCFLAdmissible` C1), MC3 shielding, MC4 consensus | Retention vs horizon phải theo power-law chứ không exponential — đo trên permuted stream |
+| `lr = 2e-3`, `betas=(0.9,0.999)`, `eps=1e-8`, `local_decay_k` | AdamW step + local clock `η(age)=η0/(1+k·age)` | — (optimizer hyperparams, không phải sinh học) | VD1a–d, O1, OS2a (`ημ≤1` qua `assert_quadratic_step_regime`) | Learning rate trên spine mới (age=0) phải = η0 bất kể global step — đo plasticity recovery sau MEGF10 |
+| `eps_homeo = 0.1` | Độ dốc tối thiểu activation (non-dead) | — (smoothness prior) | P2 derivative ≥ eps | — |
+| `alpha_res = 0.75` | Residual scale nhánh glial | — | F-series forward contract | — |
+| `spine_util` decay (0.85/0.15), `spine_age > 12`, `free_frac < 0.10` | MEGF10-mediated pruning eligibility | Microglia/astrocyte pruning ~ tuổi spine + utilization | D1b, CL2a/b (W_up-only trap vs full rebirth) | Tỉ lệ prune/fire ratio dưới stream — đo turnover spines |
+| `r_min`, `r_max` (dynamic rank bounds) | Số spine tối thiểu/tối đa mỗi territory | Homeostatic structural bounds | F5 conservation, D1a/b non-overlap | Rank distribution phải nằm trong [r_min, r_max] mọi step |
+| `lambda_sync = 0.65` | Inter-laminar Hebbian coupling C | Gap-junction / ephaptic coupling (định tính) | F9, OS1 | Coupling matrix C học được — đo correlation giữa layer l-1/l activations |
+
+**Quy tắc bảo trì:** thêm param mới → thêm dòng; đổi default → cập nhật "deployed" + kiểm tra literature range còn đúng; param chỉ là optimizer hyperparam (lr/betas) → ghi rõ "không phải sinh học" để tránh overclaim `[I]`.
+
+---
 
 ## Cách dùng file này
 
