@@ -190,9 +190,10 @@ def test_benchmark_audit_fixes_pure_timing_memory_and_no_placeholder_gate2() -> 
     assert '"placeholder": 0.01' not in runner_src
     import json
     nb = json.load((Path(__file__).resolve().parent.parent / "notebooks" / "mgdan_colab_benchmarks.ipynb").open(encoding="utf-8"))
-    # Cell count is pinned: 1 header + 11 run cells (Track 3 ablation + fidelity
-    # math-checks were added in E3-đợt-2/E4; update this pin deliberately, never drift).
-    assert len(nb["cells"]) == 12
+    # Cell count is pinned: 1 header + 13 cells (Track 3 ablation, fidelity
+    # math-checks, --record runbook+generator added in E3-đợt-2/E4; update
+    # this pin deliberately, never drift).
+    assert len(nb["cells"]) == 14
 
 
 def _load_baseline_fidelity_module():
