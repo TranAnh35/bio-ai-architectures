@@ -191,3 +191,58 @@ def test_benchmark_audit_fixes_pure_timing_memory_and_no_placeholder_gate2() -> 
     import json
     nb = json.load((Path(__file__).resolve().parent.parent / "notebooks" / "mgdan_colab_benchmarks.ipynb").open(encoding="utf-8"))
     assert len(nb["cells"]) == 10
+
+
+def _load_baseline_fidelity_module():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "baseline_fidelity", REPO_ROOT / "scripts" / "baseline_fidelity.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_baseline_fidelity_verdict_thresholds_and_record() -> None:
+    """E2: spec 06 §4 verdict gates — <=20% PASS, 20-30% REVIEW, >30% FAIL; record writes JSON."""
+    bf = _load_baseline_fidelity_module()
+    assert bf.verdict_for(0.19) == "PASS"
+    assert bf.verdict_for(0.20) == "PASS"
+    assert bf.verdict_for(0.25) == "REVIEW"
+    assert bf.verdict_for(0.30) == "REVIEW"
+    assert bf.verdict_for(0.31) == "FAIL"
+    assert abs(bf.deviation_pct(0.8, 1.0) - 0.2) < 1e-9
+
+    # record_entry ghi đúng schema + tính lại verdict, ghi vào file tạm
+    import tempfile
+
+    tmp_dir = Path(tempfile.mkdtemp())
+    bf.FIDELITY_JSON = tmp_dir / "baseline_fidelity.json"
+    entry = {
+        "baseline": "Online-EWC",
+        "paper": {"doi": "10.1073/pnas.1611835114", "reported_value": 0.62},
+        "reproduced": {"config": "smoke", "value": 0.60, "seeds": [0]},
+        "deviation_pct": bf.deviation_pct(0.60, 0.62),
+        "verdict": "PENDING",
+        "notes": "sanity check",
+    }
+    out = bf.record_entry(entry)
+    assert out["verdict"] == "PASS"
+    import json
+
+    data = json.loads((tmp_dir / "baseline_fidelity.json").read_text(encoding="utf-8"))
+    assert data["entries"][0]["baseline"] == "Online-EWC"
+
+    # REVIEW entry phải có review_reason
+    entry2 = dict(entry, baseline="SI", deviation_pct=0.25)
+    out2 = bf.record_entry(entry2)
+    assert out2["verdict"] == "REVIEW" and "review_reason" in out2
+
+
+def test_baseline_fidelity_registry_covers_deployed_baselines() -> None:
+    """Mọi baseline có math-fidelity test phải nằm trong registry của harness."""
+    bf = _load_baseline_fidelity_module()
+    for name in ("Online-EWC", "SI", "RanPAC", "CBP", "XdG+SI"):
+        assert name in bf.BASELINE_REGISTRY, f"{name} thiếu trong BASELINE_REGISTRY"
+        assert bf.BASELINE_REGISTRY[name]["math_check"].startswith("test_")

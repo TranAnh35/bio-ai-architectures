@@ -87,6 +87,12 @@ Trước khi một baseline tái lập được dùng trong bảng so sánh:
 
 Ngưỡng gợi ý: `|deviation| ≤ 20%` → PASS; 20–30% → REVIEW (phải giải thích); >30% → FAIL (bug hoặc protocol lệch — điều tra trước khi tiếp tục).
 
+**Harness (E2, đã implement):** `scripts/baseline_fidelity.py`
+- `--list`: registry baseline → paper DOI/venue → math-check test → sanity suite.
+- `--math-check <name>`: chạy lại math-fidelity test (`tests/test_baselines_fidelity.py`).
+- `--record entry.json`: validate schema, tính lại `verdict` từ `deviation_pct`, append vào `research/candidate1_dendritic_astrocyte/baseline_fidelity.json` (tự thêm `review_reason` khi verdict ≠ PASS).
+- Contract test: `test_baseline_fidelity_verdict_thresholds_and_record` + `test_baseline_fidelity_registry_covers_deployed_baselines`.
+
 ## 5. Anti-Deviation Rules
 
 - Mọi hyperparameter của baseline phải trace được về paper hoặc ghi rõ "tuned by us" — cấm lẫn lộn.
