@@ -121,24 +121,24 @@
 
 | Theorem | Lean def | PyTorch counterpart | Discharge | Tag |
 |---|---|---|---|---|
-| CL1a (shift-gated stationary IID → budgetE=1, ω=0, conv `(1-ημ)^T`) | `shiftGatedBudgetStep`, `budgetInducedOmega`, `runClosedLoopIID` | `set_last_loss`/`post_step_update` closed-loop (syncytium.py:428–568) | `test` (**B2 verify**) | S/C (`hStationary` = `asm` by design) |
-| CL1b (consolidation on shift; IP3R2/KO4 necessity) | `shiftGatedBudgetStep` | như trên + knockout path `knockouts.py` | `test` | S/I — **bio prediction candidate cho Stage 5** |
-| CL2a (W_up-only prune → 0 gradient trap) | `spineOutput`, `spineWupGrad` | MEGF10 prune path (syncytium.py:~510–560) | `test` (**B2**) | S/I |
-| CL2b (full rebirth → continuity + positive grad) | `spineOutput`, `spineWupGrad` | rebirth path | `test` (**B2**) | S/I |
+| CL1a (shift-gated stationary IID → budgetE=1, ω=0, conv `(1-ημ)^T`) | `shiftGatedBudgetStep`, `budgetInducedOmega`, `runClosedLoopIID` | `set_last_loss`/`post_step_update` closed-loop (syncytium.py:428–568) | `test` ✅ naive-ref differential (B2) | S/C (`hStationary` = `asm` by design) |
+| CL1b (consolidation on shift; IP3R2/KO4 necessity) | `shiftGatedBudgetStep` | như trên + knockout path `knockouts.py` | `test` ✅ naive-ref + contract (B2) | S/I — **bio prediction candidate cho Stage 5** |
+| CL2a (W_up-only prune → 0 gradient trap) | `spineOutput`, `spineWupGrad` | MEGF10 prune path (syncytium.py:~510–560) | `test` ✅ contract (B2) | S/I |
+| CL2b (full rebirth → continuity + positive grad) | `spineOutput`, `spineWupGrad` | rebirth path | `test` ✅ contract (B2) | S/I |
 | CL3a (anchored stream kills drift term) | `MG2a` reuse | anchored sensory stream trong readout | `ctor` + `test` | S/C |
-| CL3b (targeted minimal recycling preserves more) | — | `top_k` recycle selection | `test` | S |
+| CL3b (targeted minimal recycling preserves more) | — | `top_k` recycle selection | `test` ✅ contract (B2) | S |
 
 ## 12. `DynamicalSystem.lean` — Full lifecycle `[S]`/`[C]`/`[I]`
 
 | Theorem | Lean def | PyTorch counterpart | Discharge | Tag |
 |---|---|---|---|---|
 | R1 (recruitment monotone) | `domainStep`, `systemStep`, `runTrajectory` | territory commit trong `post_step_update` | `test` | S |
-| S1 (locked domain zero drift) | `domainStep`, `runTrajectory` | `gammaFn`-gated update | `asm` (`hStayLocked` — **B3**) | C |
+| S1 (locked domain zero drift) | `domainStep`, `runTrajectory` | `gammaFn`-gated update | `ctor` ✅ `budgetGamma_lock_persists_of_quiet_step` (B3 — quiet steps only; universal `hStayLocked` false by design, LC-NE revive = H1) | C |
 | S2 (deep multilayer horizon zero drift) | `recursiveLayerDrift`, `horizonLayerDrift` | — (structural recursion model) | n/a | S |
 | L1 (zero pre-allocation starvation) | `runTrajectory` | fresh territory path | `test` | S/C (`hThetaNonneg` — `asm`) |
-| H1 (homeostatic saturation recovery) | `astroBudgetUpdate` | budget replenish path | `test` | S |
-| L2 (plastic capacity availability) | `homeoSlope`, `cfg.gammaFn` | `_cached_gamma`/`_refresh_gamma` (syncytium.py:246) | `asm` (`hMono`,`hGammaMin` — **B3**) | C |
-| D1a/b (synaptogenesis/MEGF10 preserve non-overlap+conservation) | `synaptogenesisStep`, `megf10PruneStep`, `NonOverlappingOwnership` | `A_owner.add_/mul_` (syncytium.py:508–521) | `ctor` + **`gap`→B1** | C |
+| H1 (homeostatic saturation recovery) | `astroBudgetUpdate` | budget replenish path | `test` ✅ naive-ref (B2) | S |
+| L2 (plastic capacity availability) | `homeoSlope`, `cfg.gammaFn` | `_cached_gamma`/`_refresh_gamma` (syncytium.py:246) | `ctor` ✅ `budgetGamma_mono`/`pos_of_gt`/`eq_one_of_ge` (B3) | C→S |
+| D1a/b (synaptogenesis/MEGF10 preserve non-overlap+conservation) | `synaptogenesisStep`, `megf10PruneStep`, `NonOverlappingOwnership` | `A_owner.add_/mul_` (syncytium.py:508–521) | `ctor` + `test` ✅ forced grow/prune cycles (B1) | C |
 | PNN1 (Track-2 backbone zero drift khi pnn_gamma=0) | `pnnBackboneStep`, `runPnnBackbone` | `_BioPNNMixin._update_pnn_from_loss` (models_dropin.py:66) | `test` | S/I |
 | CT1a/b (astro Ca exact contraction `|(1-inv_tau)^T·Δc0|`) | `runAstroCa`, `astroCaUpdate` | astrocyte Ca state update | `test` | S/I — **robustness region ∀ inv_tau∈(0,1) → C1** |
 
@@ -157,11 +157,38 @@
 
 | Gap | Hypothesis | Ảnh hưởng | Work item |
 |---|---|---|---|
-| G1 | `NonOverlappingOwnership`, `hFree`, `hOwn/hOther` trên `A_owner` | F5/F8/O5/D1/Master2 | **B1**: contract test binary + colsum ≤ 1 |
-| G2 | `hStayLocked`, `hMono`, `hGammaMin` trên `cfg.gammaFn` | S1/L2/Master1 | **B3**: prove hoặc differential test theo functional form |
-| G2b | CL1–CL3 recurrences chưa chắc có naive-lean differential test | CL1a/b, CL2a/b, CL3a | **B2**: coverage matrix + bổ sung |
+| ~~G1~~ | `NonOverlappingOwnership`, `hFree`, `hOwn/hOther` trên `A_owner` | F5/F8/O5/D1/Master2 | ✅ **B1 done**: `test_f5_a_owner_integrity_under_forced_grow_prune_cycles` |
+| ~~G2~~ | `hStayLocked`, `hMono`, `hGammaMin` trên `cfg.gammaFn` | S1/L2/Master1 | ✅ **B3 done**: `budgetGamma` + 6 lemmas trong DynamicalSystem.lean; `hStayLocked` universal = false by design → quiet-step lemma |
+| ~~G2b~~ | CL1–CL3 recurrences chưa chắc có naive-lean differential test | CL1a/b, CL2a/b, CL3a | ✅ **B2 done**: `test_differential_closed_loop_astrocyte_recurrence_vs_naive_lean_reference` + coverage matrix §14 |
 | G3 | Step-size `ημ≤1`, CFL (đã cfg ✅), các sufficient conditions khác | OS2a, MC2, CL1a | **B4**: mở rộng config validation |
 | G4 | Deep composition — KHÔNG có theorem (không phải gap discharge) | mọi bound per-layer | **D1**: proof mới |
+
+## 14. Differential coverage matrix (B2 — verified 2026-12)
+
+Recurrence PyTorch → Lean primitive → test loại nào. `naive-ref` = test so với
+implement lại trực tiếp công thức Lean (gold standard); `contract` = test tính
+chất/invariant trên trajectory thật; `invariant` = algebraic property test.
+
+| PyTorch recurrence | Lean primitive(s) | Test | Loại |
+|---|---|---|---|
+| `HomeostaticCascadeOptimizer.step` (packed `_foreach`) | VD1a + MC1/MC2 + O1/O4 + localClockLR | `test_differential_homeostatic_cascade_packed_vs_naive_lean_reference` | naive-ref ✅ |
+| `DynamicSpineSyncytiumLayer.forward` spine_gate | F5/F7/F8 `spineGate`/`sparseGlialCode` | `test_differential_dynamic_spine_forward_vs_naive_lean_sum` | naive-ref ✅ |
+| `set_last_loss` + `post_step_update` (ca/spend/budget/rep/gamma chain) | `astroCaUpdate`, `astroSpend`, `astroBudgetUpdate`, `budgetGamma`, LC-NE replenish | `test_differential_closed_loop_astrocyte_recurrence_vs_naive_lean_reference` | naive-ref ✅ **(B2 mới)** |
+| CL1a stationary-IID no-lock + convergence | `CL1a`, `OS2a` | `test_contract_cl1_static_iid_never_prematurely_locks` | contract |
+| CL1b shift consolidation + KO4/IP3R2 | `CL1b` | `test_contract_cl1_continual_shift_consolidates_and_ip3r2_is_necessary` | contract |
+| CL2a/b MEGF10 trap vs rebirth | `CL2a`, `CL2b` | `test_contract_cl2_megf10_full_rebirth_escapes_rank1_collapse` | contract |
+| CL3b targeted recycling ≤ top_k | `CL3b` | `test_contract_cl3_targeted_minimal_recycling_preserves_old_territories` | contract |
+| CL3a anchored drop-in stream | `CL3a` | `test_contract_cl3_dropin_anchored_stream_handles_disjoint_tasks` | contract |
+| `A_owner` grow/prune cycles | D1a/D1b, F5 | `test_f5_a_owner_integrity_under_forced_grow_prune_cycles` (**B1 mới**) | contract |
+| `assocFold`/`online_hebbian_capture` | P9/P10, OS1, MG3 | `test_os1_mg3_*`, `test_p9_p10_*` | invariant |
+| `MetaplasticAdamW.step` | O1–O5 | `test_o1_o4_o5_*` | invariant |
+
+**Spec divergences fixed during B2:**
+- `domainStep` trước đây spend trên `ca'` (Ca²⁺ mới); PyTorch spend trên `astro_ca`
+  cũ (pre-integration, chủ đích: territory mới recruit không bị retroactive spend).
+  → Lean đã sửa về `st.astro.ca`, rebuild pass, L1 proof cập nhật.
+- Lean `domainStep` chưa mô hình `astro_ca.mul_(1-rep_mask)` (Ca²⁺ reset khi
+  LC-NE replenish) — abstraction gap đã biết; CL3b cover phần đếm số lượng.
 
 ## Cách dùng file này
 

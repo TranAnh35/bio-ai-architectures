@@ -26,7 +26,7 @@
 |---|---|---|---|
 | A1 | Lean Contract Map | ✅ Xong (draft) | `docs/specs/07_lean_contract_map.md` — 13 modules, ~55 theorems, hypothesis discharge backlog |
 | A2 | Spec Provenance + Fidelity Grade | ✅ Xong (draft) | Template §4 + `docs/operator_provenance_mgdan.md` — 0×L1, ~12×L2, ~5×L3 |
-| A3 | Operator Novelty Audit (nearest ML analog) | ⬜ Chưa | `docs/specs/08_operator_novelty_audit.md` — delta + theorem backing per operator |
+| A3 | Operator Novelty Audit (nearest ML analog) | ✅ Xong (draft v1) | `docs/specs/08_operator_novelty_audit.md` — 15 operators audited; neighbors AGMP/Maya-Prana found; contribution = system-level lifecycle |
 | A4 | Lean scope-limit statement | ✅ Xong | `formal/mgdan/README.md` |
 | A5 | SKILL.md boundary + triage questions | ✅ Xong | Gate 1 scope sentence; Stage 1 thêm 2 câu triage |
 
@@ -34,9 +34,9 @@
 
 | ID | Hạng mục | Trạng thái | Ghi chú |
 |---|---|---|---|
-| B1 | `A_owner` integrity contract test | ⬜ Chưa | Assert binary + colsum ≤ 1 sau grow/prune (đóng gap G1) |
-| B2 | Differential coverage cho closed-loop | ⬜ Chưa | `shiftGatedBudgetStep`, `runClosedLoopIID`, `spineWupGrad`/rebirth vs naive-lean reference |
-| B3 | `gammaFn` properties discharge | ⬜ Chưa | `hMono`/`hStayLocked` — prove hoặc differential test theo functional form deployed |
+| B1 | `A_owner` integrity contract test | ✅ Xong | `test_f5_a_owner_integrity_under_forced_grow_prune_cycles` — [0,1], colsum≤1, conservation, [r_min,r_max] qua forced grow/prune cycles (đóng gap G1) |
+| B2 | Differential coverage cho closed-loop | ✅ Xong | `test_differential_closed_loop_astrocyte_recurrence_vs_naive_lean_reference` (naive-ref cho ca/spend/budget/rep/gamma chain) + coverage matrix §14 contract map. **Bonus:** bắt được spec divergence — `domainStep` spend trên `ca'` → sửa về `st.astro.ca` (prior Ca²⁺), rebuild pass |
+| B3 | `gammaFn` properties discharge | ✅ Xong | `budgetGamma` + 6 lemmas trong DynamicalSystem.lean (`mono`, `eq_zero_iff`, `eq_one_of_ge`, `pos_of_gt`, `stays_zero_of_quiet_budget_update`, `lock_persists_of_quiet_step`). `hStayLocked` universal = false by design (LC-NE revive) → quiet-step discharge |
 | B4 | Config validation mở rộng | ⬜ Chưa | Pattern CFL → `ημ ≤ 1` và các sufficient conditions còn lại |
 
 ## WS-C: Robustness packaging (Lean)
@@ -83,3 +83,5 @@
 
 - **2026-12-12:** Tạo roadmap. Đợt 1 khởi động: A5, A4, A1, A2.
 - **2026-12-12:** Đợt 1 hoàn tất — A5 (SKILL.md Gate 1 boundary + Stage 1 triage), A4 (`formal/mgdan/README.md` scope limits), A1 (`docs/specs/07_lean_contract_map.md`), A2 (provenance template §4 + MGDAN provenance doc: 0 L1 / ~12 L2 / ~5 L3). Tiếp theo: Đợt 2 — A3 novelty audit, B1–B3.
+- **2026-12-12:** CI fix — `operator_provenance.md` vi phạm `test_no_legacy_research_md_bloat` (research/ chỉ chứa JSON) → move sang `docs/operator_provenance_mgdan.md` (commit `c1878a9`, CI xanh).
+- **2026-12-12:** Đợt 2 hoàn tất — B1 (A_owner contract test), B3 (`budgetGamma` + 6 lemmas, `lake build` 6400 jobs pass), B2 (naive-ref differential cho closed-loop recurrence + coverage matrix §14; fix spec divergence spend-trên-prior-ca), A3 (`docs/specs/08_operator_novelty_audit.md`: 15 operators, neighbors AGMP/Maya-Prana, verdict contribution = system lifecycle). Tiếp theo: Đợt 3 — C1/C2 robustness packaging, B4 config validation; song song E-track.

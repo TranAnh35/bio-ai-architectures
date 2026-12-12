@@ -280,6 +280,76 @@ def test_l1_d1_h1_zero_starvation_dynamic_conservation_and_homeostatic_recovery(
     assert float(blk.metabolic_budget.max().item()) >= blk.e_min_replenish - 1e-4
 
 
+def test_f5_a_owner_integrity_under_forced_grow_prune_cycles() -> None:
+    """Lean F5/D1 machine-checked: `A_owner` stays in [0,1], non-overlapping (col sum <= 1),
+    pool-conserving (`sum_m r_m + r_free == S`), and inside `[r_min, r_max]` across forced
+    synaptogenesis (D1a) and MEGF10 prune (D1b) cycles — not just by-construction intent."""
+    torch.manual_seed(23)
+    blk = DynamicSpineSyncytiumLayer(
+        d_in=16, d_out=16, num_territories=4, num_spines=32, top_k=2,
+        dynamic_rank=True, astro_stride=1,
+    )
+    blk.train()
+    x = torch.randn(8, 16)
+
+    def assert_a_owner_contract() -> None:
+        A = blk.A_owner
+        assert bool(((A >= 0.0) & (A <= 1.0)).all().item())
+        assert float(A.sum(dim=0).max().item()) <= 1.0 + 1e-5
+        _, _, _, r_free = blk.rank_stats()
+        assert int(A.sum().item()) + r_free == blk.S
+        row = A.sum(dim=1)
+        assert float(row.min().item()) >= float(blk.r_min) - 1e-5
+        assert float(row.max().item()) <= float(blk.r_max) + 1e-5
+
+    def step() -> None:
+        with torch.no_grad():
+            _ = blk(x)
+        blk.post_step_update()
+        assert_a_owner_contract()
+
+    # Phase A — forced synaptogenesis: high-but-sub-threshold loss keeps need_cap true
+    # while metabolic replenishment stays off (loss_fast < loss_thresh => no LC-NE reset).
+    owned0 = int(blk.A_owner.sum().item())
+    blk.key_committed.fill_(1.0)
+    blk.metabolic_budget.fill_(1.0)
+    blk.astro_ca.fill_(0.0)
+    for _ in range(40):
+        blk.loss_fast.fill_(0.5)
+        step()
+    owned_grown = int(blk.A_owner.sum().item())
+    assert owned_grown > owned0, "synaptogenesis never fired — test would be vacuous"
+
+    # Phase B — forced MEGF10 prune: dense valid ownership (every column singly owned,
+    # every territory at r_max) + saturated spine_age/utility -> prune must fire.
+    blk.A_owner.zero_()
+    for s in range(blk.S):
+        blk.A_owner[s % blk.M, s] = 1.0
+    blk.spine_age.fill_(20.0)
+    blk.spine_util.fill_(0.01)
+    blk._cached_gamma.fill_(1.0)
+    blk.loss_fast.fill_(0.5)
+    owned_dense = int(blk.A_owner.sum().item())
+    assert owned_dense == blk.S  # free_frac == 0 < 0.10 precondition
+    step()
+    assert int(blk.A_owner.sum().item()) == owned_dense - 1, "MEGF10 prune never fired"
+    assert_a_owner_contract()
+
+    # Phase C — prune->grow->prune cycles: freed spine must be re-claimable without
+    # ever violating non-overlap or pool conservation. Grow runs before prune within
+    # a step, so detect churn via the owned-spine set, not the owned count.
+    churned = False
+    for _ in range(30):
+        blk.key_committed.fill_(1.0)
+        blk.metabolic_budget.fill_(1.0)
+        blk.loss_fast.fill_(0.5)
+        owned_before = (blk.A_owner.sum(dim=0) > 0.5)
+        step()
+        owned_after = (blk.A_owner.sum(dim=0) > 0.5)
+        churned = churned or bool((owned_before != owned_after).any().item())
+    assert churned, "no ownership churn observed during cycle stress"
+
+
 def test_zero_item_in_hot_train_paths() -> None:
     """Zero `.item()` host sync allowed in route(), _vectorized_key_update(), or post_step_update()."""
     for fn in (

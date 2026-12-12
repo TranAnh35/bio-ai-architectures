@@ -50,6 +50,40 @@ theorem clipUnit_ge_of_mem_unit {x y : ℝ} (hy1 : y ≤ 1) (hxy : y ≤ x) :
   unfold clipUnit
   exact le_min hy1 (le_trans hxy (le_max_right 0 x))
 
+theorem clipUnit_mono : Monotone clipUnit := by
+  intro x y hxy
+  exact min_le_min le_rfl (max_le_max le_rfl hxy)
+
+theorem clipUnit_eq_zero_iff {x : ℝ} : clipUnit x = 0 ↔ x ≤ 0 := by
+  unfold clipUnit
+  constructor
+  · intro h
+    have hy0 : 0 ≤ max 0 x := le_max_left 0 x
+    have hy : max 0 x = 0 := by
+      by_contra hyne
+      have hypos : 0 < max 0 x := lt_of_le_of_ne hy0 (Ne.symm hyne)
+      have hpos : (0 : ℝ) < min 1 (max 0 x) := lt_min (by norm_num) hypos
+      rw [h] at hpos
+      exact absurd hpos (lt_irrefl _)
+    have hx : x ≤ max 0 x := le_max_right 0 x
+    rwa [hy] at hx
+  · intro h
+    rw [max_eq_left h, min_eq_right (by norm_num : (0 : ℝ) ≤ 1)]
+
+theorem clipUnit_eq_one_iff {x : ℝ} : clipUnit x = 1 ↔ 1 ≤ x := by
+  unfold clipUnit
+  constructor
+  · intro h
+    by_contra hx
+    push_neg at hx
+    have hmax : max 0 x < 1 := max_lt (by norm_num) hx
+    have hle : min 1 (max 0 x) ≤ max 0 x := min_le_right _ _
+    linarith
+  · intro h
+    apply le_antisymm (min_le_left _ _)
+    rw [le_min_iff]
+    exact ⟨le_rfl, le_trans h (le_max_right _ _)⟩
+
 /-- Convex combination of two elements in `[0, 1]` remains in `[0, 1]`. -/
 theorem convex_comb_mem_unit {t a b : ℝ}
     (ht0 : 0 ≤ t) (ht1 : t ≤ 1)

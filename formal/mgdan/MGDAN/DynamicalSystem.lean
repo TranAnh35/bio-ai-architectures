@@ -49,7 +49,9 @@ def domainStep (cfg : DynamicsConfig)
   let g_m := cfg.gammaFn st.astro.budgetE
   let param' := metaplasticAdamStep cfg.beta1 cfg.beta2 cfg.eta cfg.wd cfg.inv_denom g_m keep_m grad_m st.param
   let ca' := astroCaUpdate cfg.inv_tau st.astro.ca pi_m
-  let spend := astroSpend cfg.alpha_spend cfg.theta_a ca' surprise
+  -- Spend on PRIOR Ca2+ (`st.astro.ca`), mirroring `post_step_update`: newly
+  -- recruited post-shift territories stay 100% plastic (no retroactive spend).
+  let spend := astroSpend cfg.alpha_spend cfg.theta_a st.astro.ca surprise
   let budgetE' := astroBudgetUpdate st.astro.budgetE spend replenish_m
   let comm' := st.astro.committed || recruit_m
   { param := param', astro := { ca := ca', budgetE := budgetE', committed := comm' } }
@@ -162,7 +164,7 @@ theorem L1_zero_preallocation_starvation
       rw [hCa, hHead.1, P5_astro_ca_zero_fixed_point]
     have hE1 : (systemStep cfg s inp m).astro.budgetE = 1 := by
       simp only [systemStep, domainStep]
-      rw [hCa, hHead.1, P5_astro_ca_zero_fixed_point, hE, hHead.2]
+      rw [hCa, hE, hHead.2]
       exact P7_astro_budget_preserved_when_unrecruited cfg.alpha_spend cfg.theta_a 0 inp.surprise hThetaNonneg
     exact L1_zero_preallocation_starvation cfg m hThetaNonneg rest (systemStep cfg s inp) hCa1 hE1 hTail
 
@@ -313,5 +315,110 @@ theorem CT1b_astrocyte_ca_strict_contraction
     pow_lt_one₀ (le_of_lt hBasePos) hBaseLt1 (Nat.pos_iff_ne_zero.mp hNonEmpty)
   have hAbsPos : 0 < |c0 - c0'| := abs_pos.mpr (sub_ne_zero.mpr hNe)
   nlinarith
+
+-- ============================================================================
+-- Deployed γ(E) Discharge (contract-map backlog B3)
+--
+-- `DynamicsConfig.gammaFn` is abstract; the deployed implementation is
+-- `DynamicSpineSyncytiumLayer._refresh_gamma`:
+--   γ(E) = clipUnit((E - 0.05) / 0.50)   (E = metabolic_budget ∈ [0,1])
+-- The following lemmas discharge the `L2`/`S1` runtime hypotheses for this
+-- concrete form. NOTE: `S1`'s universal `hStayLocked` (∀ inputs) is FALSE by
+-- design — `replenish > 0` is the intended LC-NE/H1 revival path. The
+-- dischargeable content is lock persistence on quiet steps (replenish = 0,
+-- spend ≥ 0), proved below.
+-- ============================================================================
+
+/-- Deployed metabolic plasticity gate γ(E), mirroring `_refresh_gamma`. -/
+noncomputable def budgetGamma (E : ℝ) : ℝ := clipUnit ((E - 0.05) / 0.5)
+
+/-- `L2` hypothesis `hMono` discharged for the deployed γ. -/
+theorem budgetGamma_mono : Monotone budgetGamma := by
+  intro a b hab
+  unfold budgetGamma
+  apply clipUnit_mono
+  have hsub : a - 0.05 ≤ b - 0.05 := sub_le_sub_right hab _
+  calc (a - 0.05) / 0.5 = 2 * (a - 0.05) := by ring
+    _ ≤ 2 * (b - 0.05) := mul_le_mul_of_nonneg_left hsub (by norm_num)
+    _ = (b - 0.05) / 0.5 := by ring
+
+/-- Lock region characterization: γ(E) = 0 ↔ E ≤ 0.05 (deployment `sat` floor). -/
+theorem budgetGamma_eq_zero_iff (E : ℝ) : budgetGamma E = 0 ↔ E ≤ 0.05 := by
+  unfold budgetGamma
+  rw [clipUnit_eq_zero_iff]
+  have h05 : (0 : ℝ) < 0.5 := by norm_num
+  constructor
+  · intro h
+    rw [div_le_iff₀ h05, zero_mul] at h
+    exact sub_nonpos.mp h
+  · intro h
+    rw [div_le_iff₀ h05, zero_mul]
+    exact sub_nonpos.mpr h
+
+/-- Saturation region: γ(E) = 1 once E ≥ 1.05 (budget headroom fully open). -/
+theorem budgetGamma_eq_one_of_ge (E : ℝ) (hE : 1.05 ≤ E) : budgetGamma E = 1 := by
+  unfold budgetGamma
+  rw [clipUnit_eq_one_iff]
+  have : (1 : ℝ) ≤ (E - 0.05) / 0.5 := by
+    rw [le_div_iff₀ (by norm_num : (0 : ℝ) < 0.5)]
+    nlinarith
+  linarith
+
+/-- γ is strictly positive above the lock threshold (supports `L2`'s `hGammaMin`
+with `gamma_min := budgetGamma E_min`). -/
+theorem budgetGamma_pos_of_gt (E : ℝ) (hE : 0.05 < E) : 0 < budgetGamma E := by
+  have hge : 0 ≤ budgetGamma E := by
+    unfold budgetGamma
+    exact (clipUnit_mem_unit _).1
+  have hne : budgetGamma E ≠ 0 := by
+    intro h
+    exact absurd ((budgetGamma_eq_zero_iff E).mp h) (not_le.mpr hE)
+  exact lt_of_le_of_ne' hge hne
+
+/-- Pure budget-level fact: a locked domain (γ(E) = 0) stays locked after a
+budget update with zero replenish and nonnegative spend. -/
+theorem budgetGamma_stays_zero_of_quiet_budget_update
+    (E spend : ℝ) (hLock : budgetGamma E = 0) (hSpend : 0 ≤ spend) :
+    budgetGamma (astroBudgetUpdate E spend 0) = 0 := by
+  have hE05 : E ≤ 0.05 := (budgetGamma_eq_zero_iff E).mp hLock
+  rw [budgetGamma_eq_zero_iff]
+  have hBudget : astroBudgetUpdate E spend 0 ≤ 0.05 := by
+    unfold astroBudgetUpdate
+    rw [add_zero]
+    have hClip : clipUnit (E - spend) ≤ clipUnit E := by
+      apply clipUnit_mono
+      linarith
+    have hClipE : clipUnit E ≤ 0.05 := by
+      have h := clipUnit_mono hE05
+      have h005 : clipUnit (0.05 : ℝ) = 0.05 := by
+        unfold clipUnit; norm_num
+      rwa [h005] at h
+    linarith
+  exact hBudget
+
+/--
+`S1` stay-locked discharge for the deployed γ on QUIET steps: if domain `m` is
+locked (γ(budgetE) = 0, i.e. budgetE ≤ 0.05) and the step has `replenish_m = 0`
+with nonnegative spend inputs, the next budget stays ≤ 0.05 so γ stays 0 and
+`O1` gives bit-exact zero drift. This is the precise sufficient condition
+under which `S1_consolidated_domain_zero_drift_trajectory` applies; trajectories
+containing `replenish_m > 0` are the designed H1 revival regime, not covered.
+-/
+theorem budgetGamma_lock_persists_of_quiet_step
+    (cfg : DynamicsConfig) (hGamma : cfg.gammaFn = budgetGamma)
+    (pi_m grad_m keep_m surprise replenish_m : ℝ) (recruit_m : Bool)
+    (st : DomainFullState)
+    (hAlpha : 0 ≤ cfg.alpha_spend) (hSurp : 0 ≤ surprise)
+    (hLock : cfg.gammaFn st.astro.budgetE = 0) (hRep : replenish_m = 0) :
+    cfg.gammaFn (domainStep cfg pi_m grad_m keep_m surprise replenish_m recruit_m st).astro.budgetE = 0 := by
+  rw [hGamma] at hLock ⊢
+  rw [hRep]
+  have hSpend : 0 ≤ astroSpend cfg.alpha_spend cfg.theta_a
+      st.astro.ca surprise := by
+    unfold astroSpend
+    exact mul_nonneg hAlpha (mul_nonneg (relu_nonneg _) hSurp)
+  show budgetGamma (astroBudgetUpdate st.astro.budgetE
+    (astroSpend cfg.alpha_spend cfg.theta_a st.astro.ca surprise) 0) = 0
+  exact budgetGamma_stays_zero_of_quiet_budget_update _ _ hLock hSpend
 
 end MGDAN

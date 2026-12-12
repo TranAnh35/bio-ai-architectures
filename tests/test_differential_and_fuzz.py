@@ -130,6 +130,115 @@ def test_differential_homeostatic_cascade_packed_vs_naive_lean_reference() -> No
             assert torch.allclose(opt.state[p_fast]["theta_p"], st["tp"], atol=1e-5, rtol=1e-5)
 
 
+def test_differential_closed_loop_astrocyte_recurrence_vs_naive_lean_reference() -> None:
+    """Differential Test: `set_last_loss` + `post_step_update` astrocyte recurrence
+    (Lean `astroCaUpdate` + `astroSpend` + `astroBudgetUpdate` + `budgetGamma` + LC-NE
+    replenish) matches a naive scalar reference implementing the Lean 4 primitives
+    literally, across a loss sequence that triggers genuine regime shifts (CL1b).
+
+    Restricted config (`dynamic_rank=False`, `use_inter_laminar=False`) isolates the
+    slow-timescale recurrence; structural plasticity (D1) is covered separately by
+    `test_f5_a_owner_integrity_under_forced_grow_prune_cycles`."""
+    torch.manual_seed(7)
+    M, d_in = 4, 16
+    blk = DynamicSpineSyncytiumLayer(
+        d_in=d_in, d_out=16, num_territories=M, num_spines=32, top_k=2,
+        dynamic_rank=False, use_inter_laminar=False, astro_stride=1,
+    )
+    blk.train()
+    blk.key_committed.fill_(1.0)
+    A_owner = blk.A_owner.detach().clone()
+    colsum = A_owner.sum(dim=0).clamp(0.0, 1.0)
+
+    # ---- Naive Lean reference state (all scalar Python floats) ----
+    inv_tau = 1.0 / blk.tau_a
+    alpha_spend, theta_a = blk.alpha_spend, blk.theta_a
+    sat_thresh, loss_thresh = blk.sat_thresh, blk.loss_thresh
+    e_min, top_k = blk.e_min_replenish, blk.top_k
+    ca = [0.0] * M
+    budget = [1.0] * M
+    committed = [1.0] * M
+    last_active = [0.0] * M
+    lf = ls = li = lm = 2.0
+    loss_init_flag = 0.0
+    shift_trace = 0.0
+    step_int = 0
+    n_shifts = 0
+
+    def naive_set_last_loss(loss_v: float) -> None:
+        nonlocal lf, ls, li, lm, loss_init_flag, shift_trace, n_shifts
+        is_init = loss_init_flag > 0.5
+        init_next = li if is_init else max(loss_v, 1e-6)
+        fast_next = 0.5 * lf + 0.5 * loss_v if is_init else loss_v
+        slow_next = 0.9 * ls + 0.1 * loss_v if is_init else loss_v
+        min_next = min(lm, slow_next) if is_init else max(loss_v, 1e-6)
+        base_min = max(min_next, 1e-6)
+        base_init = max(init_next, 1e-6)
+        mastered = base_min / base_init < 0.55
+        shifted = (loss_v > 2.2 * base_min) and (loss_v > 0.35 * base_init)
+        is_shift = is_init and mastered and shifted
+        li = max(loss_v, 1e-6) if is_shift else init_next
+        lf = fast_next
+        ls = loss_v if is_shift else slow_next
+        lm = max(loss_v, 1e-6) if is_shift else min_next
+        loss_init_flag = 1.0
+        if is_shift:
+            shift_trace = 1.0
+            n_shifts += 1
+
+    def naive_post_step(pi_bar: list[float]) -> None:
+        nonlocal ca, budget, committed, last_active, lf, shift_trace, step_int
+        step_int += 1
+        # Metabolic block: shift-gated spend on PRIOR ca (Lean astroSpend), then
+        # targeted LC-NE replenish (Lean H1/CL3b) + clipUnit budget update.
+        spend = [alpha_spend * max(0.0, ca[m] - theta_a) * shift_trace for m in range(M)]
+        shift_trace = 0.0
+        do_rep = 1.0 if (max(budget) < sat_thresh and lf >= loss_thresh) else 0.0
+        lru = sorted(range(M), key=lambda m: last_active[m])[:top_k]
+        rep = [do_rep if m in lru else 0.0 for m in range(M)]
+        for m in range(M):
+            budget[m] = min(1.0, max(0.0, budget[m] - spend[m] + rep[m] * e_min))
+            ca[m] *= 1.0 - rep[m]
+            committed[m] *= 1.0 - rep[m]
+        for m in range(M):
+            pi_bar_comm = pi_bar[m] * committed[m]
+            ca[m] = (1.0 - inv_tau) * ca[m] + inv_tau * pi_bar_comm
+            if pi_bar_comm > theta_a:
+                last_active[m] = float(step_int)
+
+    def naive_gamma() -> list[float]:
+        return [min(1.0, max(0.0, (budget[m] - 0.05) / 0.50)) for m in range(M)]
+
+    # Loss schedule: master -> long drift (loss_min must fall below 0.55*init AND
+    # spike must exceed 2.2*min simultaneously) -> shift -> re-master -> 2nd spike.
+    losses = [1.0] * 4 + [0.1] * 16 + [0.7] + [0.1] * 10 + [0.9] + [0.1] * 4
+    g = torch.Generator().manual_seed(3)
+    for loss_v in losses:
+        x = torch.randn(8, d_in, generator=g)
+        with torch.no_grad():
+            _, pi = blk(x)
+        pi_bar = pi.mean(dim=0).tolist()
+        blk.set_last_loss(loss_v)
+        blk.post_step_update()
+        naive_set_last_loss(loss_v)
+        naive_post_step(pi_bar)
+
+        ca_ref = torch.tensor(ca, dtype=torch.float64)
+        bud_ref = torch.tensor(budget, dtype=torch.float64)
+        gam_ref = torch.tensor(naive_gamma(), dtype=torch.float64)
+        assert torch.allclose(blk.astro_ca.double(), ca_ref, atol=1e-5, rtol=1e-4), f"astro_ca mismatch @loss={loss_v}"
+        assert torch.allclose(blk.metabolic_budget.double(), bud_ref, atol=1e-5, rtol=1e-4), (
+            f"metabolic_budget mismatch @loss={loss_v}: {blk.metabolic_budget.tolist()} vs {budget}"
+        )
+        assert torch.allclose(blk.get_domain_gammas().double(), gam_ref, atol=1e-5, rtol=1e-4), "gamma mismatch"
+        # Spine-level inheritance gamma (Lean O5a/O5b) follows domain gamma exactly.
+        spine_ref = gam_ref @ A_owner.double() + (1.0 - colsum.double())
+        assert torch.allclose(blk.get_spine_gammas().double(), spine_ref, atol=1e-5, rtol=1e-4), "spine_gamma mismatch"
+
+    assert n_shifts >= 1, "loss schedule never triggered a regime shift — test vacuous"
+    assert float(blk.metabolic_budget.min().item()) < 0.95, "shift-gated spend never drained budget (CL1b)"
+
+
 def test_differential_dynamic_spine_forward_vs_naive_lean_sum() -> None:
     """Differential Test: Vectorized DynamicSpineSyncytiumLayer.forward matches naive explicit Lean F5/F7 sum."""
     torch.manual_seed(102)
