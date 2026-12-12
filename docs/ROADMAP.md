@@ -25,7 +25,7 @@
 | ID | Hạng mục | Trạng thái | Deliverable |
 |---|---|---|---|
 | A1 | Lean Contract Map | ✅ Xong (draft) | `docs/specs/07_lean_contract_map.md` — 13 modules, ~55 theorems, hypothesis discharge backlog |
-| A2 | Spec Provenance + Fidelity Grade | ✅ Xong (draft) | Template §4 + `research/candidate1_dendritic_astrocyte/operator_provenance.md` — 0×L1, ~12×L2, ~5×L3 |
+| A2 | Spec Provenance + Fidelity Grade | ✅ Xong (draft) | Template §4 + `docs/operator_provenance_mgdan.md` — 0×L1, ~12×L2, ~5×L3 |
 | A3 | Operator Novelty Audit (nearest ML analog) | ⬜ Chưa | `docs/specs/08_operator_novelty_audit.md` — delta + theorem backing per operator |
 | A4 | Lean scope-limit statement | ✅ Xong | `formal/mgdan/README.md` |
 | A5 | SKILL.md boundary + triage questions | ✅ Xong | Gate 1 scope sentence; Stage 1 thêm 2 câu triage |
