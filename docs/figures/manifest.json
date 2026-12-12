@@ -1,0 +1,96 @@
+{
+  "ieee_width_in": 7.16,
+  "dpi": 600,
+  "figures": [
+    {
+      "id": "fig1",
+      "title": "Deep MGDAN block (neuron level)",
+      "stem": "fig1_block_structure",
+      "pdf": "fig1_block_structure.pdf",
+      "svg": "fig1_block_structure.svg",
+      "png": "fig1_block_structure.png",
+      "png_px": [
+        4296,
+        2790
+      ],
+      "width_in": 7.16,
+      "height_in": 4.65,
+      "pdf_bytes": 78815,
+      "svg_bytes": 89226,
+      "png_bytes": 405798,
+      "sha256_pdf": "3274c0b7b1ac168529c6da6f0c5aace4d38388e69850948e3b296a75efd9cfb9"
+    },
+    {
+      "id": "fig2",
+      "title": "Deep MGDAN network (L blocks)",
+      "stem": "fig2_deep_network",
+      "pdf": "fig2_deep_network.pdf",
+      "svg": "fig2_deep_network.svg",
+      "png": "fig2_deep_network.png",
+      "png_px": [
+        4296,
+        2610
+      ],
+      "width_in": 7.16,
+      "height_in": 4.35,
+      "pdf_bytes": 64743,
+      "svg_bytes": 87992,
+      "png_bytes": 225248,
+      "sha256_pdf": "6b90f0a95c06cfac263bb96919ac84812b225ccf5cf4a8a24e62970cde291aae"
+    },
+    {
+      "id": "fig3",
+      "title": "Forward pipeline",
+      "stem": "fig3_forward_pipeline",
+      "pdf": "fig3_forward_pipeline.pdf",
+      "svg": "fig3_forward_pipeline.svg",
+      "png": "fig3_forward_pipeline.png",
+      "png_px": [
+        4296,
+        2730
+      ],
+      "width_in": 7.16,
+      "height_in": 4.55,
+      "pdf_bytes": 72995,
+      "svg_bytes": 115949,
+      "png_bytes": 286048,
+      "sha256_pdf": "eacbe1dfe6aa3e369801072c8797d77e25d372a84846639107a6e2ea72cfb0f9"
+    },
+    {
+      "id": "fig4",
+      "title": "Learning system",
+      "stem": "fig4_learning_system",
+      "pdf": "fig4_learning_system.pdf",
+      "svg": "fig4_learning_system.svg",
+      "png": "fig4_learning_system.png",
+      "png_px": [
+        4296,
+        2748
+      ],
+      "width_in": 7.16,
+      "height_in": 4.58,
+      "pdf_bytes": 76804,
+      "svg_bytes": 68436,
+      "png_bytes": 375862,
+      "sha256_pdf": "f0bc970e386d6023dd37f05b71b8eb75456da4f1c809c0e04017cc7a4750f8a3"
+    },
+    {
+      "id": "fig5",
+      "title": "MLP vs Deep MGDAN + drop-in",
+      "stem": "fig5_mlp_vs_deep",
+      "pdf": "fig5_mlp_vs_deep.pdf",
+      "svg": "fig5_mlp_vs_deep.svg",
+      "png": "fig5_mlp_vs_deep.png",
+      "png_px": [
+        4296,
+        2670
+      ],
+      "width_in": 7.16,
+      "height_in": 4.45,
+      "pdf_bytes": 61230,
+      "svg_bytes": 68658,
+      "png_bytes": 660606,
+      "sha256_pdf": "673b7401e512b61ef593b5e4206e507c33d645347c22170dfdda8f35e518bc8a"
+    }
+  ]
+}

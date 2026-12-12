@@ -1,3 +1,25 @@
+[project]
+name = "bio-ai-research"
+version = "0.1.0"
+description = "Bio-AI architectures research workspace (MGDAN) — Lean-4-first, anti-metaphor, Pareto-4 evaluation"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.14",
+    "torchvision>=0.29",
+    "numpy>=2.0",
+    "scipy>=1.11",
+    "scikit-learn>=1.4",
+    "matplotlib>=3.8",
+    "pillow>=10.0",
+    "rich>=13.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
 [tool.ruff]
 line-length = 120
 target-version = "py311"

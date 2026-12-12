@@ -190,4 +190,4 @@ def test_benchmark_audit_fixes_pure_timing_memory_and_no_placeholder_gate2() -> 
     assert '"placeholder": 0.01' not in runner_src
     import json
     nb = json.load((Path(__file__).resolve().parent.parent / "notebooks" / "mgdan_colab_benchmarks.ipynb").open(encoding="utf-8"))
-    assert len(nb["cells"]) == 9
+    assert len(nb["cells"]) == 10

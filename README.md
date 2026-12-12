@@ -6,16 +6,31 @@ Nghiên cứu và thiết kế các kiến trúc AI thế hệ mới lấy cảm
 
 ```text
 .
-├── GEMINI.md                                      # Nguyên tắc thực thi & kỹ nghệ nghiên cứu (Meta-craft)
+├── GEMINI.md                                      # Nguyên tắc phán đoán không ép được bằng máy (7 điều)
 ├── b_n_chi_n_l_c_bio_ai_chu_n_nature.html         # Tổng hợp chiến lược Bio-AI (7 khoảng trống & 3 kiến trúc ứng viên)
-└── .agents/
-    ├── rules/
-    │   └── bio-ai-research-standards.md           # Kỷ luật nghiên cứu (Anti-Metaphor, Pareto 4 trục, Benchmark sống còn)
-    └── skills/
-        └── bio-ai-research-pipeline/              # Quy trình nghiên cứu 6 giai đoạn (Stage 0 → Stage 5) kèm Go/No-Go Gates
-            ├── SKILL.md
-            ├── references/bio_gaps_and_precedents.md
-            └── resources/                         # 3 mẫu phiếu: Scorecard, Operator Spec, Ablation & Pareto Matrix
+├── pyproject.toml                                 # Dependencies + ruff/pytest config
+├── src/candidate1_mgdan/                          # Toán tử MGDAN, baselines, protocols, runner
+├── tests/                                         # Guardrails, contract, differential/fuzz, math invariants
+├── formal/mgdan/                                  # Lean 4 + Mathlib proofs (lake build, 0 sorry/axiom)
+├── docs/
+│   ├── specs/                                     # Spec 01–06: architecture → benchmark fidelity
+│   └── figures/                                   # Bộ hình Deep MGDAN (PDF/SVG/PNG)
+├── research/candidate1_dendritic_astrocyte/       # JSON kết quả theo stage/gate
+├── notebooks/mgdan_colab_benchmarks.ipynb        # Suite benchmark chạy trên Colab T4
+├── scripts/                                       # verify_ci_gate.py, visualize/
+└── .agents/skills/bio-ai-research-pipeline/      # Quy trình nghiên cứu 6 giai đoạn (Stage 0 → 5) + phiếu mẫu
+    ├── SKILL.md
+    └── resources/                                 # 3 mẫu phiếu: Scorecard, Operator Spec, Ablation & Pareto Matrix
+```
+
+## Hình kiến trúc (Deep MGDAN)
+
+Bộ 5 hình methodology `Deep MGDAN` (neuron-level, double-column 7.16 in, Arial/STIX-Sans,
+PDF + SVG + PNG 600 dpi) nằm trong [`docs/figures/`](docs/figures/README.md). Caption tiếng Anh,
+snippet LaTeX và hướng dẫn tái lập có trong [`docs/figures/README.md`](docs/figures/README.md).
+
+```bash
+python -m scripts.visualize.build_all
 ```
 
 ## Quy ước Nhánh (Branching Workflow)
