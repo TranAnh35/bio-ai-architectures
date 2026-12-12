@@ -119,6 +119,8 @@ class TripartiteMGDANNet(ContinualModelBase):
         use_forward_gain: bool = True,
         use_metabolic_gate: bool = True,
         use_associative_eval: bool = True,
+        use_structural_plasticity: bool = True,
+        use_cascade_optimizer: bool = True,
         ridge_frac: float = 0.05,
     ) -> None:
         super().__init__()
@@ -139,6 +141,8 @@ class TripartiteMGDANNet(ContinualModelBase):
         self.use_astrocyte = use_astrocyte
         self.use_forward_gain = use_forward_gain
         self.use_metabolic_gate = use_metabolic_gate
+        self.use_structural_plasticity = use_structural_plasticity
+        self.use_cascade_optimizer = use_cascade_optimizer
 
         # Minimal fixed orthonormal sensory bridge preserving full input geometry into d_model (no random expansion)
         W_bridge = torch.empty(d_in, d_model)
@@ -164,6 +168,7 @@ class TripartiteMGDANNet(ContinualModelBase):
                     use_astrocyte=use_astrocyte,
                     use_forward_gain=use_forward_gain,
                     use_metabolic_gate=use_metabolic_gate,
+                    use_structural_updates=use_structural_plasticity,
                     zero_init_up=False,
                     residual=(layer_idx > 0),
                 )
@@ -188,6 +193,9 @@ class TripartiteMGDANNet(ContinualModelBase):
     def build_optimizer(
         self, lr: float, weight_decay: float = 0.0, optimizer_type: str = "adamw"
     ) -> torch.optim.Optimizer:
+        if not self.use_cascade_optimizer:
+            # E4 lifecycle ablation: cascade OFF -> plain AdamW (all other hooks still run).
+            return super().build_optimizer(lr, weight_decay, optimizer_type)
         del optimizer_type  # Co-designed Local-Clock Homeostatic Cascade Optimizer (Lean VD1 + MC + LoP + OS2)
         gamma_map: Dict[int, Callable[[], torch.Tensor]] = {}
         reset_map: Dict[int, Callable[[], torch.Tensor]] = {}

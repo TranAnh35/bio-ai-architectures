@@ -153,6 +153,7 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         use_astrocyte: bool = True,
         use_forward_gain: bool = True,
         use_metabolic_gate: bool = True,
+        use_structural_updates: bool = True,
         zero_init_up: bool = False,
         residual: bool = True,
     ) -> None:
@@ -221,6 +222,7 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         self.use_astrocyte = use_astrocyte
         self.use_forward_gain = use_forward_gain
         self.use_metabolic_gate = use_metabolic_gate
+        self.use_structural_updates = use_structural_updates
         self.residual = residual and (d_in == d_out)
 
         # Contiguous cortical spine pool (axis 0 == spine s for O1/O5 per-spine metaplastic gating)
@@ -550,7 +552,7 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         pi_bar = pi_full.mean(dim=0)
 
         # 4. Dynamic Structural Plasticity (Lean D1a/D1b & F6: zero-init synaptogenesis + MEGF10 pruning)
-        if self.dynamic_rank:
+        if self.dynamic_rank and self.use_structural_updates:
             owned_sum = self.A_owner.sum(dim=0)
             free_mask = owned_sum < 0.5
             r_per_m = self.A_owner.sum(dim=1)

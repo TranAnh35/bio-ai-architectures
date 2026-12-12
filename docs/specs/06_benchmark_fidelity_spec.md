@@ -33,6 +33,7 @@ Với mỗi benchmark, khóa cứng trong bảng:
 | Track 1B Split UCI HAR | UCI HAR | 3 tasks × 2 classes, contiguous | `load_uci_har_raw` | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc |
 | Track 1B Permuted MNIST | MNIST (60k/10k) | **200 tasks × 1 epoch** (Dohare Nature 2024 protocol); permutation `torch.randperm(784, generator=seed+9000)` cố định per seed | `load_flat_dataset` | 1 | 128 | **1e-2** | 3 | after every task | early_plasticity / late_plasticity / anchor_retention |
 | Track 2 Drop-In | FMNIST / 20NG / UCI HAR | giống Track 1B tương ứng | giống Track 1B | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc (A/B: w/o forward-gain, w/o metabolic-lock, full) |
+| Track 3 Lifecycle Ablation (E4) | Fashion-MNIST | giống `track1b_split_fmnist`: 5 tasks × 2 classes, contiguous | `load_flat_dataset` | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc + `worst/mean_ablation_drop` (interaction metric) |
 | Plasticity stress | MNIST | curriculum stress | `load_flat_dataset` | theo `eval_plasticity_stress` | — | — | 3 | theo protocol | loss-of-plasticity metrics |
 
 **Quy ước chung (áp cho mọi suite):** `mode="smoke"` chỉ dùng cho debug (1 seed, 2 task, 2 epoch) — KHÔNG tính vào kết quả báo cáo. Eval dùng 100% test split, không subsample. Task order cố định theo seed (`seed_all`), cấm `randint`/hardcoded slice (contract test `test_no_randint_or_hardcoded_slices_in_protocols`).

@@ -215,6 +215,7 @@ ALL_SUITES = (
     "track2_mlp_dropin",
     "track2_transformer_dropin",
     "track2_resnet1d_dropin",
+    "track3_lifecycle_ablation",
 )
 
 PRIMARY_KEY = "Tripartite-MGDAN (Full)"
@@ -638,6 +639,87 @@ def run_track2_dropin(suite: str, mode: str, dirs: Dict[str, str], device: torch
     return summary
 
 
+def run_track3_lifecycle_ablation(mode: str, dirs: Dict[str, str], device: torch.device, force: bool = False) -> Dict[str, Any]:
+    """Track 3 (E4): System-level Anti-Metaphor ablation — full closed lifecycle vs single-block removal.
+
+    Same frozen protocol as `track1b_split_fmnist` (5 tasks x 2 classes, lr 2e-3,
+    eval_split_class_il). Unlike Track 2 component ablations (w/o ForwardGain etc.),
+    each variant here removes ONE lifecycle block of the closed loop:
+      - StructuralPlasticity: grow/prune/rebirth (Lean D1) off, A_owner frozen at init
+      - MetabolicBudget: Ca2+-budget spend + gamma-lock + LC-NE replenish off
+        (note: also disables associative eval via model-level AND — blocks are coupled)
+      - AssociativeReadout: sleep-phase Hebbian consolidation off (fast head remains)
+      - CascadeOptimizer: HomeostaticCascadeOptimizer -> plain AdamW
+      - AstrocyteCore: use_astrocyte=False (removes Ca-integration + key recruitment +
+        dynamic rank together — the "no bio loop at all" control)
+      - ForwardGain: component-level reference (Track-2-style, for comparability)
+    Anti-metaphor criterion: Full must beat EVERY single-block removal; interaction
+    (non-additivity) is reported via worst/mean ablation drop in the summary JSON.
+    """
+    suite = "track3_lifecycle_ablation"
+    seeds = 1 if mode == "smoke" else 3
+    epochs = 2 if mode == "smoke" else 15
+    X_tr, y_tr, X_te, y_te = load_flat_dataset("fashion_mnist", dirs["datasets"], device)
+    num_tasks, cpt = (2, 2) if mode == "smoke" else (5, 2)
+
+    def _mgdan(**kw) -> TripartiteMGDANNet:
+        return TripartiteMGDANNet(784, 256, 10, num_layers=2, num_territories=20, rank=16, top_k=4, **kw).to(device)
+
+    make_models = lambda: {
+        "FineTuning (Floor)": DenseMLP(784, 256, 10, num_layers=2).to(device),
+        PRIMARY_KEY: _mgdan(),
+        "w/o StructuralPlasticity": _mgdan(use_structural_plasticity=False),
+        "w/o MetabolicBudget": _mgdan(use_metabolic_gate=False),
+        "w/o AssociativeReadout": _mgdan(use_associative_eval=False),
+        "w/o CascadeOptimizer": _mgdan(use_cascade_optimizer=False),
+        "w/o AstrocyteCore": _mgdan(use_astrocyte=False),
+        "w/o ForwardGain (component ref)": _mgdan(use_forward_gain=False),
+    }
+    ref = PRIMARY_KEY
+
+    _log_suite_header(f"Track 3 Lifecycle Ablation — {suite} ({seeds} seeds × {num_tasks} tasks × {epochs} ep)")
+    runs: Dict[str, List[Dict[str, Any]]] = {}
+    for seed in range(seeds):
+        _seed_all(seed)
+        for name, model in make_models().items():
+            cfg = {"num_tasks": num_tasks, "classes_per_task": cpt, "epochs_per_task": epochs, "batch_size": 128, "lr": 2e-3}
+
+            def _train_t3(_m=model, _lbl=f"{suite} S{seed+1}/{seeds} | {name}"):
+                with _RunProgressLogger(_lbl, num_tasks, "task", "task_acc", is_percent=True) as prog:
+                    return eval_split_class_il(
+                        _m, X_tr, y_tr, X_te, y_te,
+                        num_tasks=num_tasks, classes_per_task=cpt, epochs_per_task=epochs, device=device,
+                        progress_cb=prog.update,
+                    )
+
+            res = _run_or_load(dirs, suite, mode, seed, name, model, cfg, _train_t3, force=force)
+            runs.setdefault(name, []).append(res)
+            msg = f"[{suite} | S{seed+1}] {name:<36} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}% Last={res['last_task_acc']*100:5.1f}% ms={res['ms_per_step']:.2f}"
+            if _CONSOLE is not None:
+                _CONSOLE.print(f"[green]✓[/green] {msg}")
+            else:
+                print(msg, flush=True)
+        _cleanup_gpu()
+    summary = _aggregate(runs, "class_il_avg", ref)
+    # Interaction metrics: how much each single-block removal costs the full lifecycle.
+    if PRIMARY_KEY in summary:
+        full_il = float(summary[PRIMARY_KEY].get("class_il_avg_mean", 0.0))
+        ablated = {
+            k: float(v.get("class_il_avg_mean", 0.0))
+            for k, v in summary.items()
+            if k not in (PRIMARY_KEY, "FineTuning (Floor)")
+        }
+        if ablated:
+            drops = {k: full_il - v for k, v in ablated.items()}
+            summary[PRIMARY_KEY]["worst_ablation_drop"] = max(drops.values())
+            summary[PRIMARY_KEY]["mean_ablation_drop"] = sum(drops.values()) / len(drops)
+            summary[PRIMARY_KEY]["ablation_drops_vs_full"] = drops
+    _print_suite_table("Track 3 Summary — Lifecycle Ablation", summary, "class_il")
+    with open(os.path.join(dirs["results"], f"{mode}_{suite}_summary.json"), "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+    return summary
+
+
 def run_track1b_permuted_mnist(mode: str, dirs: Dict[str, str], device: torch.device, force: bool = False) -> Dict[str, Any]:
     """Track 1B: Long-Horizon Plasticity (Dohare Nature 2024: 200 tasks x 1 full epoch, unified architecture)."""
     seeds = 1 if mode == "smoke" else 3
@@ -841,6 +923,8 @@ def main() -> None:
             run_track1b_split_domain(suite, args.mode, dirs, device, force=args.force)
         elif suite == "track1b_permuted_mnist":
             run_track1b_permuted_mnist(args.mode, dirs, device, force=args.force)
+        elif suite == "track3_lifecycle_ablation":
+            run_track3_lifecycle_ablation(args.mode, dirs, device, force=args.force)
         elif suite.startswith("track2_"):
             run_track2_dropin(suite, args.mode, dirs, device, force=args.force)
 

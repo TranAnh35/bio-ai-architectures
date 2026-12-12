@@ -246,3 +246,48 @@ def test_baseline_fidelity_registry_covers_deployed_baselines() -> None:
     for name in ("Online-EWC", "SI", "RanPAC", "CBP", "XdG+SI"):
         assert name in bf.BASELINE_REGISTRY, f"{name} thiếu trong BASELINE_REGISTRY"
         assert bf.BASELINE_REGISTRY[name]["math_check"].startswith("test_")
+
+
+def test_track3_lifecycle_ablation_suite_registered_and_flags_propagate() -> None:
+    """E4: track3_lifecycle_ablation must be a registered suite; each lifecycle flag must
+    actually change the corresponding mechanism (not a no-op label)."""
+    import src.candidate1_mgdan.runner as runner
+    from src.candidate1_mgdan.models_native import TripartiteMGDANNet
+    from src.candidate1_mgdan.syncytium import DynamicSpineSyncytiumLayer
+
+    assert "track3_lifecycle_ablation" in runner.ALL_SUITES
+
+    torch.manual_seed(701)
+    full = TripartiteMGDANNet(16, 32, 4, num_layers=2, num_territories=8, rank=8, top_k=2)
+    no_struct = TripartiteMGDANNet(
+        16, 32, 4, num_layers=2, num_territories=8, rank=8, top_k=2, use_structural_plasticity=False
+    )
+    no_cascade = TripartiteMGDANNet(
+        16, 32, 4, num_layers=2, num_territories=8, rank=8, top_k=2, use_cascade_optimizer=False
+    )
+
+    # Flag propagation: layer-level + model-level
+    assert all(blk.use_structural_updates for blk in full.blocks)
+    assert all(not blk.use_structural_updates for blk in no_struct.blocks)
+    assert isinstance(full.build_optimizer(1e-3), __import__("src.candidate1_mgdan.syncytium", fromlist=["HomeostaticCascadeOptimizer"]).HomeostaticCascadeOptimizer)
+    assert not isinstance(no_cascade.build_optimizer(1e-3), __import__("src.candidate1_mgdan.syncytium", fromlist=["HomeostaticCascadeOptimizer"]).HomeostaticCascadeOptimizer)
+
+    # Structural OFF must freeze A_owner through a full forward/backward/step cycle,
+    # while FULL may legitimately change it (grow/prune) — assert the OFF case is exact.
+    x = torch.randn(8, 16)
+    y = torch.randint(0, 4, (8,))
+    a_before = [blk.A_owner.clone() for blk in no_struct.blocks]
+    for _ in range(3):
+        logits = no_struct(x)
+        loss = nn.functional.cross_entropy(logits, y) + no_struct.compute_extra_loss(x, logits)
+        loss.backward()
+        no_struct.post_backward_gate()
+        no_struct.post_step_update()
+        no_struct.set_last_loss(loss.detach())
+    for blk, a0 in zip(no_struct.blocks, a_before):
+        assert torch.equal(blk.A_owner, a0), "use_structural_plasticity=False failed to freeze A_owner"
+
+    # Direct layer-level check: DynamicSpineSyncytiumLayer honors use_structural_updates
+    lay = DynamicSpineSyncytiumLayer(d_in=8, d_out=8, num_territories=4, num_spines=16, top_k=2,
+                                     use_structural_updates=False)
+    assert lay.use_structural_updates is False
