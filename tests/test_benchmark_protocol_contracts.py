@@ -375,3 +375,60 @@ def test_runner_full_baseline_factories_and_json_merge_contract() -> None:
             (bio_tmp / f"FOV_excerpt_recording_{idx:02d}.tif").write_bytes(b"II*\x00")
         got_dir = datasets.download_rupprecht2024_recordings(str(bio_tmp), num_recordings=2)
         assert got_dir == str(bio_tmp)
+
+
+def test_hardened_metrics_and_ptbxl_zip_parser_offline() -> None:
+    """Verify Macro-F1, Forgetting/BWT, WP/TP decomposition, and offline PTB-XL ZIP parser."""
+    import tempfile
+    import zipfile
+    import numpy as np
+    from src.sdas import datasets, diagnostics, protocols
+    from src.sdas.models_baselines import DenseMLP
+
+    # 1. Exact Macro-F1 on imbalanced classes
+    y_true = torch.tensor([0, 0, 0, 0, 1, 1])
+    y_pred = torch.tensor([0, 0, 0, 0, 0, 1])  # cls0: tp=4,fp=1,fn=0 -> 8/9; cls1: tp=1,fp=0,fn=1 -> 2/3
+    expected_f1 = 0.5 * (8.0 / 9.0 + 2.0 / 3.0)
+    assert abs(diagnostics.compute_macro_f1(y_pred, y_true, num_classes=2) - expected_f1) < 1e-6
+
+    # 2. Split Class-IL returns forgetting, bwt, task_il_avg (WP), tp_acc (TP), macro_f1
+    torch.manual_seed(709)
+    X_tr = torch.randn(64, 12)
+    y_tr = torch.cat([torch.randint(0, 2, (32,)), torch.randint(2, 4, (32,))])
+    X_te = torch.randn(32, 12)
+    y_te = torch.cat([torch.randint(0, 2, (16,)), torch.randint(2, 4, (16,))])
+    res_cl = protocols.eval_split_class_il(
+        DenseMLP(12, 24, 4, num_layers=2), X_tr, y_tr, X_te, y_te,
+        num_tasks=2, classes_per_task=2, epochs_per_task=1, batch_size=16, lr=1e-2,
+    )
+    for k in ("macro_f1", "forgetting", "bwt", "task_il_avg", "tp_acc"):
+        assert k in res_cl, f"Missing hardened metric '{k}' in eval_split_class_il"
+    assert 0.0 <= res_cl["task_il_avg"] <= 1.0 and 0.0 <= res_cl["tp_acc"] <= 1.0
+    assert res_cl["class_il_avg"] <= res_cl["task_il_avg"] + 1e-6
+
+    # 3. Static IID & Streaming return macro_f1
+    res_iid = protocols.eval_static_iid(
+        DenseMLP(12, 24, 4, num_layers=2), X_tr, y_tr, X_te, y_te, epochs=1, batch_size=16, lr=1e-2
+    )
+    assert 0.0 <= res_iid["macro_f1"] <= 1.0
+
+    # 4. Offline PTB-XL ZIP parser (zero network, exact [N, 12, 125] shape & patient-stratified split)
+    with tempfile.TemporaryDirectory() as tmp:
+        zpath = Path(tmp) / "fake_ptbxl.zip"
+        scp_csv = ",diagnostic,diagnostic_subclass\nNORM,1.0,NORM\nIMI,1.0,IMI\n"
+        db_csv = (
+            "ecg_id,strat_fold,scp_codes,filename_lr\n"
+            "1,1,\"{'NORM': 100.0}\",records100/00000/00001_lr\n"
+            "2,2,\"{'IMI': 80.0}\",records100/00000/00002_lr\n"
+            "3,9,\"{'NORM': 100.0}\",records100/00000/00003_lr\n"
+            "4,10,\"{'NORM': 100.0, 'IMI': 100.0}\",records100/00000/00004_lr\n"  # multi-label -> skipped
+        )
+        sig_bytes = (np.arange(1000 * 12, dtype="<i2")).tobytes()
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr("ptb-xl/scp_statements.csv", scp_csv)
+            zf.writestr("ptb-xl/ptbxl_database.csv", db_csv)
+            for i in range(1, 5):
+                zf.writestr(f"ptb-xl/records100/00000/0000{i}_lr.dat", sig_bytes)
+        Xtr_e, ytr_e, Xte_e, yte_e = datasets._parse_ptbxl_zip(str(zpath), downsample=8)
+        assert Xtr_e.shape == (2, 12, 125) and ytr_e.tolist() == [0, 2]
+        assert Xte_e.shape == (1, 12, 125) and yte_e.tolist() == [0]

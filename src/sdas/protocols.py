@@ -20,6 +20,7 @@ from .diagnostics import (
     audit_benchmark_run,
     compute_dormant_ratio,
     compute_effective_rank,
+    compute_macro_f1,
     compute_total_memory_kb,
 )
 from .models_baselines import ContinualModelBase
@@ -53,25 +54,50 @@ def _train_step(
 
 
 @torch.no_grad()
+def _eval_full_logits(
+    model: ContinualModelBase,
+    X: torch.Tensor,
+    chunk_size: int = 512,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    model.eval()
+    logits_list: List[torch.Tensor] = []
+    hiddens: List[torch.Tensor] = []
+    n = int(X.shape[0])
+    for i in range(0, n, chunk_size):
+        logits_list.append(model(X[i : i + chunk_size]))
+        h = model.get_last_hidden()
+        if h is not None and len(hiddens) < 4:
+            hiddens.append(h[:128])
+    logits = torch.cat(logits_list, dim=0)
+    h_cat = torch.cat(hiddens, dim=0) if hiddens else None
+    return logits, h_cat
+
+
+@torch.no_grad()
 def _eval_full_tensor(
     model: ContinualModelBase,
     X: torch.Tensor,
     y: torch.Tensor,
     chunk_size: int = 512,
 ) -> tuple[float, int, Optional[torch.Tensor]]:
-    model.eval()
-    preds_list: List[torch.Tensor] = []
-    hiddens: List[torch.Tensor] = []
-    n = int(X.shape[0])
-    for i in range(0, n, chunk_size):
-        preds_list.append(model(X[i : i + chunk_size]).argmax(dim=-1))
-        h = model.get_last_hidden()
-        if h is not None and len(hiddens) < 4:
-            hiddens.append(h[:128])
-    preds = torch.cat(preds_list, dim=0)
+    logits, h_cat = _eval_full_logits(model, X, chunk_size=chunk_size)
+    preds = logits.argmax(dim=-1)
     acc = float((preds == y).float().mean().item())
-    h_cat = torch.cat(hiddens, dim=0) if hiddens else None
-    return acc, n, h_cat
+    return acc, int(X.shape[0]), h_cat
+
+
+@torch.no_grad()
+def _eval_full_metrics(
+    model: ContinualModelBase,
+    X: torch.Tensor,
+    y: torch.Tensor,
+    chunk_size: int = 512,
+) -> tuple[float, float, int, Optional[torch.Tensor], torch.Tensor]:
+    logits, h_cat = _eval_full_logits(model, X, chunk_size=chunk_size)
+    preds = logits.argmax(dim=-1)
+    acc = float((preds == y).float().mean().item())
+    mf1 = compute_macro_f1(preds, y, num_classes=int(logits.shape[-1]))
+    return acc, mf1, int(X.shape[0]), h_cat, logits
 
 
 def eval_static_iid(
@@ -134,7 +160,7 @@ def eval_static_iid(
     consolidation_ms = (time.perf_counter() - t_cons0) * 1000.0
     last_loss = float(last_loss_t.item())
 
-    iid_acc, test_eval_count, h_cat = _eval_full_tensor(model, X_te, y_te)
+    iid_acc, macro_f1, test_eval_count, h_cat, _ = _eval_full_metrics(model, X_te, y_te)
     mem = compute_total_memory_kb(model, optimizer)
     act_spars = float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0
     stamp = audit_benchmark_run(
@@ -142,6 +168,7 @@ def eval_static_iid(
     )
     return {
         "iid_acc": iid_acc,
+        "macro_f1": macro_f1,
         "ms_per_step": ms_per_step,
         "consolidation_ms": consolidation_ms,
         "total_mem_kb": mem["total_kb"],
@@ -189,6 +216,8 @@ def eval_split_class_il(
     last_loss_t = torch.tensor(0.0, device=device)
     per_task_aia: List[float] = []
     seen_classes: List[int] = []
+    n_tasks = len(task_class_lists)
+    acc_matrix: List[List[float]] = [[0.0] * n_tasks for _ in range(n_tasks)]
 
     for t_idx, t_classes in enumerate(task_class_lists):
         model.train()
@@ -235,44 +264,54 @@ def eval_split_class_il(
             torch.cuda.synchronize()
         consolidation_sec += time.perf_counter() - t_tr1
 
-        # Per-task Average Incremental Accuracy (AIA) on all seen classes so far
+        # Per-task accuracy matrix R[t_idx][prev_idx] & Average Incremental Accuracy (AIA)
         seen_classes.extend(t_classes)
-        if not allow_task_id_eval:
-            seen_t = torch.tensor(seen_classes, device=y_te.device, dtype=y_te.dtype)
-            m_seen = torch.isin(y_te, seen_t)
-            aia_t, _, _ = _eval_full_tensor(model, X_te[m_seen], y_te[m_seen])
-            per_task_aia.append(aia_t)
-        else:
-            seen_accs = []
-            for prev_idx in range(t_idx + 1):
+        seen_accs: List[float] = []
+        for prev_idx in range(t_idx + 1):
+            if allow_task_id_eval:
                 model.set_task_id(prev_idx)
-                p_t = torch.tensor(task_class_lists[prev_idx], device=y_te.device, dtype=y_te.dtype)
-                m_p = torch.isin(y_te, p_t)
-                acc_p, _, _ = _eval_full_tensor(model, X_te[m_p], y_te[m_p])
-                seen_accs.append(acc_p)
-            per_task_aia.append(sum(seen_accs) / max(1, len(seen_accs)))
+            p_t = torch.tensor(task_class_lists[prev_idx], device=y_te.device, dtype=y_te.dtype)
+            m_p = torch.isin(y_te, p_t)
+            acc_p, _, _ = _eval_full_tensor(model, X_te[m_p], y_te[m_p])
+            acc_matrix[t_idx][prev_idx] = acc_p
+            seen_accs.append(acc_p)
+        per_task_aia.append(sum(seen_accs) / max(1, len(seen_accs)))
 
         if progress_cb is not None:
-            m_te = torch.isin(y_te, cls_tensor)
-            if allow_task_id_eval:
-                model.set_task_id(t_idx)
-            t_acc, _, _ = _eval_full_tensor(model, X_te[m_te], y_te[m_te])
-            progress_cb(t_idx + 1, len(task_class_lists), t_acc, time.perf_counter() - t_wall0)
+            progress_cb(t_idx + 1, len(task_class_lists), acc_matrix[t_idx][t_idx], time.perf_counter() - t_wall0)
 
     ms_per_step = (train_sec * 1000.0) / max(1, total_steps)
     consolidation_ms = consolidation_sec * 1000.0
     last_loss = float(last_loss_t.item())
 
     per_task_acc: List[float] = []
+    per_task_wp: List[float] = []
+    per_task_tp: List[float] = []
+    all_final_preds: List[torch.Tensor] = []
+    all_final_targets: List[torch.Tensor] = []
     eval_hiddens: List[torch.Tensor] = []
     test_eval_total = 0
+    num_out_classes: Optional[int] = None
     for t_idx, t_classes in enumerate(task_class_lists):
         if allow_task_id_eval:
             model.set_task_id(t_idx)
         cls_tensor = torch.tensor(t_classes, device=y_te.device, dtype=y_te.dtype)
         mask = torch.isin(y_te, cls_tensor)
-        acc_t, n_ev, h_t = _eval_full_tensor(model, X_te[mask], y_te[mask])
+        acc_t, _, n_ev, h_t, logits_t = _eval_full_metrics(model, X_te[mask], y_te[mask])
+        num_out_classes = int(logits_t.shape[-1])
+        preds_t = logits_t.argmax(dim=-1)
+        yt_m = y_te[mask]
+        all_final_preds.append(preds_t)
+        all_final_targets.append(yt_m)
+
+        # WP (Within-Task / Task-IL accuracy) & TP (Task-ID Prediction accuracy)
+        wp_idx = logits_t[:, cls_tensor].argmax(dim=-1)
+        wp_preds = cls_tensor[wp_idx]
+        per_task_wp.append(float((wp_preds == yt_m).float().mean().item()))
+        per_task_tp.append(float(torch.isin(preds_t, cls_tensor).float().mean().item()))
+
         per_task_acc.append(acc_t)
+        acc_matrix[n_tasks - 1][t_idx] = acc_t
         test_eval_total += n_ev
         if h_t is not None:
             eval_hiddens.append(h_t)
@@ -281,6 +320,21 @@ def eval_split_class_il(
     avg_class_il = sum(per_task_acc) / max(1, len(per_task_acc))
     old_ret = sum(per_task_acc[:-1]) / max(1, len(per_task_acc) - 1)
     aia = sum(per_task_aia) / max(1, len(per_task_aia))
+    task_il_avg = sum(per_task_wp) / max(1, len(per_task_wp))
+    tp_acc = sum(per_task_tp) / max(1, len(per_task_tp))
+    if n_tasks > 1:
+        forgetting = sum(
+            max(acc_matrix[t][i] for t in range(i, n_tasks)) - acc_matrix[n_tasks - 1][i]
+            for i in range(n_tasks - 1)
+        ) / float(n_tasks - 1)
+        bwt = sum(acc_matrix[n_tasks - 1][i] - acc_matrix[i][i] for i in range(n_tasks - 1)) / float(n_tasks - 1)
+    else:
+        forgetting, bwt = 0.0, 0.0
+    macro_f1 = (
+        compute_macro_f1(torch.cat(all_final_preds, dim=0), torch.cat(all_final_targets, dim=0), num_classes=num_out_classes)
+        if all_final_preds
+        else 0.0
+    )
     mem = compute_total_memory_kb(model, optimizer)
     act_spars = float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0
 
@@ -292,9 +346,14 @@ def eval_split_class_il(
     )
     return {
         "class_il_avg": avg_class_il,
+        "macro_f1": macro_f1,
         "aia": aia,
         "old_tasks_ret": old_ret,
         "last_task_acc": per_task_acc[-1],
+        "forgetting": forgetting,
+        "bwt": bwt,
+        "task_il_avg": task_il_avg,
+        "tp_acc": tp_acc,
         "ms_per_step": ms_per_step,
         "consolidation_ms": consolidation_ms,
         "total_mem_kb": mem["total_kb"],
@@ -383,13 +442,19 @@ def eval_boundary_free_stream(
     last_loss = float(last_loss_t.item())
 
     per_seg_acc: List[float] = []
+    all_seg_preds: List[torch.Tensor] = []
+    all_seg_targets: List[torch.Tensor] = []
     eval_hiddens: List[torch.Tensor] = []
     test_eval_total = 0
+    num_out_classes: Optional[int] = None
     for seg_idx in range(num_segments):
         c_lo = seg_idx * classes_per_segment
         c_hi = (seg_idx + 1) * classes_per_segment
         mask = (y_te >= c_lo) & (y_te < c_hi)
-        acc_s, n_ev, h_s = _eval_full_tensor(model, X_te[mask], y_te[mask])
+        acc_s, _, n_ev, h_s, logits_s = _eval_full_metrics(model, X_te[mask], y_te[mask])
+        num_out_classes = int(logits_s.shape[-1])
+        all_seg_preds.append(logits_s.argmax(dim=-1))
+        all_seg_targets.append(y_te[mask])
         per_seg_acc.append(acc_s)
         test_eval_total += n_ev
         if h_s is not None:
@@ -398,6 +463,11 @@ def eval_boundary_free_stream(
     h_cat = torch.cat(eval_hiddens, dim=0) if eval_hiddens else None
     avg_class_il = sum(per_seg_acc) / max(1, len(per_seg_acc))
     old_ret = sum(per_seg_acc[:-1]) / max(1, len(per_seg_acc) - 1)
+    macro_f1 = (
+        compute_macro_f1(torch.cat(all_seg_preds, dim=0), torch.cat(all_seg_targets, dim=0), num_classes=num_out_classes)
+        if all_seg_preds
+        else 0.0
+    )
     mem = compute_total_memory_kb(model, optimizer)
     act_spars = float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0
 
@@ -410,6 +480,7 @@ def eval_boundary_free_stream(
     del total_classes
     return {
         "class_il_avg": avg_class_il,
+        "macro_f1": macro_f1,
         "old_tasks_ret": old_ret,
         "last_task_acc": per_seg_acc[-1],
         "ms_per_step": ms_per_step,

@@ -61,7 +61,7 @@ BASELINE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "paper": {"doi": "10.1038/s41586-024-07711-7", "venue": "Nature 2024 (Dohare et al.)"},
         "kind": "plasticity",
         "math_check": "test_cbp_unit_replacement_exact",
-        "sanity_config": {"suite": "permuted_mnist"},
+        "sanity_config": {"suite": "permuted_fmnist"},
     },
     "XdG+SI": {
         "paper": {"doi": "10.1073/pnas.1803839115", "venue": "PNAS 2018 (Masse et al.) + ICML 2017 (SI)"},

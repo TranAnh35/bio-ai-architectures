@@ -8,13 +8,16 @@
 
 from __future__ import annotations
 
+import ast
+import csv
+import io
 import os
 import re
 import time
 import urllib.request
 import zipfile
 from collections import Counter
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -36,17 +39,16 @@ def _log_data(msg: str) -> None:
     else:
         print(f"[dataset] {msg}", flush=True)
 
-UCI_HAR_URL = "https://archive.ics.uci.edu/ml/machine-learning-databases/00240/UCI%20HAR%20Dataset.zip"
+PTBXL_ZIP_URL = (
+    "https://physionet.org/static/published-projects/ptb-xl/"
+    "ptb-xl-a-large-publicly-available-electrocardiography-dataset-1.0.3.zip"
+)
+PTBXL_10_CLASSES = ("NORM", "STTC", "IMI", "AMI", "LAFB/LPFB", "NST_", "IRBBB", "CLBBB", "ISCA", "LVH")
 RUPPRECHT2024_BASE_URL = (
     "https://raw.githubusercontent.com/HelmchenLabSoftware/Centripetal_propagation_astrocytes/"
     "main/Raw%20calcium%20imaging%20data"
 )
 RUPPRECHT2024_NUM_RECORDINGS = 14
-UCI_HAR_SIGNALS = (
-    "body_acc_x", "body_acc_y", "body_acc_z",
-    "body_gyro_x", "body_gyro_y", "body_gyro_z",
-    "total_acc_x", "total_acc_y", "total_acc_z",
-)
 
 
 def load_flat_dataset(
@@ -232,53 +234,115 @@ def load_20newsgroups_sequences(
     return X_tr.to(device), y_tr.to(device), X_te.to(device), y_te.to(device)
 
 
-def _load_uci_har_split(extract_root: str, split: str) -> Tuple[torch.Tensor, torch.Tensor]:
-    sig_dir = os.path.join(extract_root, "UCI HAR Dataset", split, "Inertial Signals")
-    channels = [np.loadtxt(os.path.join(sig_dir, f"{sig}_{split}.txt"), dtype=np.float32) for sig in UCI_HAR_SIGNALS]
-    X = np.stack(channels, axis=1)  # [N, 9, 128]
-    y = np.loadtxt(os.path.join(extract_root, "UCI HAR Dataset", split, f"y_{split}.txt"), dtype=np.int64) - 1
-    return torch.from_numpy(X), torch.from_numpy(y)
-
-
-def load_uci_har_raw(
-    data_dir: str, device: torch.device = torch.device("cpu")
+def _parse_ptbxl_zip(
+    zip_path: str, downsample: int = 8
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Load 100% UCI HAR raw wearable inertial signals [N, 9, 128] (7,352 train / 2,947 test)."""
-    t0 = time.perf_counter()
-    os.makedirs(data_dir, exist_ok=True)
-    cache_path = os.path.join(data_dir, "uci_har_raw_9x128.pt")
-    if os.path.exists(cache_path):
-        blob = torch.load(cache_path, map_location="cpu", weights_only=True)
-        _log_data(f"Loaded cached UCI HAR from {cache_path} in {time.perf_counter() - t0:.1f}s")
-        return blob["X_tr"].to(device), blob["y_tr"].to(device), blob["X_te"].to(device), blob["y_te"].to(device)
+    """Parse PTB-XL 100Hz 12-lead ECGs directly from the official PhysioNet ZIP (zero wfdb dependency).
 
-    zip_path = os.path.join(data_dir, "UCI_HAR_Dataset.zip")
-    extract_root = os.path.join(data_dir, "uci_har_raw")
-    if not os.path.exists(os.path.join(extract_root, "UCI HAR Dataset")):
-        if not os.path.exists(zip_path):
-            _log_data(f"Downloading UCI HAR Dataset (~61 MB) -> {zip_path} ...")
-            last_pct = [-1]
+    Filters strictly to single-label clinical records in `PTBXL_10_CLASSES` (top-10 diagnostic subclasses,
+    likelihood >= 50%), splits by official patient-stratified `strat_fold` (1-8 train, 9-10 test — zero
+    patient leakage), and average-pools [12, 1000] -> [12, 125].
+    """
+    cls_to_idx: Dict[str, int] = {name: i for i, name in enumerate(PTBXL_10_CLASSES)}
+    target_len = 1000
+    out_len = target_len // downsample
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = zf.namelist()
+        scp_member = next(n for n in names if n.endswith("scp_statements.csv"))
+        db_member = next(n for n in names if n.endswith("ptbxl_database.csv"))
+        prefix = db_member[: -len("ptbxl_database.csv")]
 
-            def _reporthook(blocks: int, block_size: int, total_size: int) -> None:
-                if total_size > 0:
-                    pct = min(100, int(100 * blocks * block_size / total_size))
-                    if pct >= last_pct[0] + 20 or pct == 100:
-                        last_pct[0] = pct
-                        _log_data(f"UCI HAR download: {pct}%")
+        scp_txt = zf.read(scp_member).decode("utf-8")
+        diag_map: Dict[str, str] = {}
+        for row in csv.DictReader(io.StringIO(scp_txt)):
+            code = row.get("", "").strip()
+            if code and row.get("diagnostic") == "1.0" and row.get("diagnostic_subclass"):
+                diag_map[code] = row["diagnostic_subclass"].strip()
 
-            urllib.request.urlretrieve(UCI_HAR_URL, zip_path, reporthook=_reporthook)
-        _log_data("Extracting & parsing UCI HAR 9x128 inertial signals ...")
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(extract_root)
+        db_txt = zf.read(db_member).decode("utf-8")
+        tr_x: List[np.ndarray] = []
+        tr_y: List[int] = []
+        te_x: List[np.ndarray] = []
+        te_y: List[int] = []
+        for row in csv.DictReader(io.StringIO(db_txt)):
+            codes = ast.literal_eval(row["scp_codes"])
+            subs = {diag_map[k] for k, v in codes.items() if k in diag_map and float(v) >= 50.0}
+            if len(subs) != 1:
+                continue
+            sub = next(iter(subs))
+            if sub not in cls_to_idx:
+                continue
+            dat_member = prefix + row["filename_lr"] + ".dat"
+            if dat_member not in zf.NameToInfo:
+                continue
+            raw = zf.read(dat_member)
+            arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 1000.0
+            n_samples = arr.size // 12
+            sig = arr[: n_samples * 12].reshape(n_samples, 12).T  # [12, T]
+            if sig.shape[1] < target_len:
+                pad = np.zeros((12, target_len - sig.shape[1]), dtype=np.float32)
+                sig = np.concatenate([sig, pad], axis=1)
+            else:
+                sig = sig[:, :target_len]
+            sig_ds = sig.reshape(12, out_len, downsample).mean(axis=-1)  # [12, 125]
+            fold = int(row["strat_fold"])
+            if fold <= 8:
+                tr_x.append(sig_ds)
+                tr_y.append(cls_to_idx[sub])
+            else:
+                te_x.append(sig_ds)
+                te_y.append(cls_to_idx[sub])
 
-    X_tr, y_tr = _load_uci_har_split(extract_root, "train")
-    X_te, y_te = _load_uci_har_split(extract_root, "test")
+    X_tr = torch.from_numpy(np.stack(tr_x, axis=0))
+    y_tr = torch.tensor(tr_y, dtype=torch.long)
+    X_te = torch.from_numpy(np.stack(te_x, axis=0))
+    y_te = torch.tensor(te_y, dtype=torch.long)
     mean = X_tr.mean(dim=(0, 2), keepdim=True)
     std = X_tr.std(dim=(0, 2), keepdim=True).clamp(min=1e-6)
     X_tr = (X_tr - mean) / std
     X_te = (X_te - mean) / std
+    return X_tr, y_tr, X_te, y_te
+
+
+def load_ptbxl_ecg(
+    data_dir: str, device: torch.device = torch.device("cpu")
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Load PTB-XL 12-lead clinical ECG [N, 12, 125] (10 single-label diagnostic subclasses, zero patient leakage)."""
+    t0 = time.perf_counter()
+    os.makedirs(data_dir, exist_ok=True)
+    cache_path = os.path.join(data_dir, "ptbxl_10cls_12x125.pt")
+    if os.path.exists(cache_path):
+        blob = torch.load(cache_path, map_location="cpu", weights_only=True)
+        _log_data(
+            f"Loaded cached PTB-XL 12-lead ECG (train={len(blob['X_tr'])}, test={len(blob['X_te'])}) "
+            f"from {cache_path} in {time.perf_counter() - t0:.1f}s"
+        )
+        return blob["X_tr"].to(device), blob["y_tr"].to(device), blob["X_te"].to(device), blob["y_te"].to(device)
+
+    zip_path = os.path.join(data_dir, "_tmp_ptbxl_1.0.3.zip")
+    if not os.path.exists(zip_path):
+        _log_data(f"Downloading PTB-XL v1.0.3 (~1.7 GB from PhysioNet, one-time cache) -> {zip_path} ...")
+        last_pct = [-1]
+
+        def _reporthook(blocks: int, block_size: int, total_size: int) -> None:
+            if total_size > 0:
+                pct = min(100, int(100 * blocks * block_size / total_size))
+                if pct >= last_pct[0] + 10 or pct == 100:
+                    last_pct[0] = pct
+                    _log_data(f"PTB-XL download: {pct}%")
+
+        urllib.request.urlretrieve(PTBXL_ZIP_URL, zip_path, reporthook=_reporthook)
+
+    _log_data("Parsing 12-lead 100Hz ECGs (top-10 single-label subclasses, patient-stratified) from ZIP ...")
+    X_tr, y_tr, X_te, y_te = _parse_ptbxl_zip(zip_path, downsample=8)
     torch.save({"X_tr": X_tr, "y_tr": y_tr, "X_te": X_te, "y_te": y_te}, cache_path)
-    _log_data(f"Saved UCI HAR cache -> {cache_path} in {time.perf_counter() - t0:.1f}s")
+    try:
+        os.remove(zip_path)
+    except OSError:
+        pass
+    _log_data(
+        f"Saved PTB-XL cache (train={len(X_tr)}, test={len(X_te)}) -> {cache_path} in {time.perf_counter() - t0:.1f}s"
+    )
     return X_tr.to(device), y_tr.to(device), X_te.to(device), y_te.to(device)
 
 

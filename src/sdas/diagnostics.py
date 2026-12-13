@@ -12,10 +12,34 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, Dict, List, Sized, Tuple
+from typing import Any, Dict, List, Optional, Sized, Tuple
 
 import torch
 import torch.nn as nn
+
+
+@torch.no_grad()
+def compute_macro_f1(
+    preds: torch.Tensor, targets: torch.Tensor, num_classes: Optional[int] = None
+) -> float:
+    """Unweighted Macro-F1 across all classes present in `targets` (handles imbalanced clinical datasets)."""
+    p = preds.detach().long().reshape(-1)
+    y = targets.detach().long().reshape(-1)
+    if y.numel() == 0:
+        return 0.0
+    n_cls = int(num_classes) if num_classes is not None else int(max(int(p.max().item()), int(y.max().item())) + 1)
+    f1s: List[float] = []
+    for c in range(n_cls):
+        y_c = y == c
+        if not bool(y_c.any().item()):
+            continue
+        p_c = p == c
+        tp = int((p_c & y_c).sum().item())
+        fp = int((p_c & ~y_c).sum().item())
+        fn = int((~p_c & y_c).sum().item())
+        denom = 2 * tp + fp + fn
+        f1s.append((2.0 * tp / float(denom)) if denom > 0 else 0.0)
+    return float(sum(f1s) / max(1, len(f1s)))
 
 
 @torch.no_grad()

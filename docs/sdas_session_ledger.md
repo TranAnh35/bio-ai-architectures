@@ -65,4 +65,9 @@
 
 - Vá 2 bug trong `src/sdas/runner.py`: (1) `XdG(..., max_tasks=...)` + `allow_task_id_eval=True` cho `XdG(Oracle)`, (2) `_merge_and_save_results` lưu riêng từng suite + merge vào `sdas_{mode}_results.json` không ghi đè giữa các cell Colab.
 - Mở rộng `src/sdas/runner.py` & `notebooks/sdas_colab_benchmarks.ipynb` (12 cells) lên đầy đủ **9 suites, 4 miền** (`static_iid` 3 miền, `split_fmnist`, `split_cifar100`, `nlp_20ng`, `biosignal_har`, `streaming_fmnist`, `permuted_mnist` 200 tasks ở `full`, `ablation_suite`, `bio_rupprecht2024`) với toàn bộ baselines khớp ngang tham số (`match_mlp_hidden`, `match_active_dendrites_hidden`).
-- Thêm `download_rupprecht2024_recordings()` (`src/sdas/datasets.py`) tự tải & cache 14 file 2-photon TIFF vào Google Drive ở Cell 1 để Colab pass đủ **49/49 tests (0 skipped)** và chạy thật Stage 5 ở Cell 9.
+- Thêm `download_rupprecht2024_recordings()` (`src/sdas/datasets.py`) tự tải & cache 14 file 2-photon TIFF vào Google Drive ở Cell 1 để Colab pass đủ **50/50 tests (0 skipped, 0 warnings)** và chạy thật Stage 5 ở Cell 9.
+- **Nâng cấp Hardened Benchmark v2 & Metrics:**
+  - Thay `UCI-HAR` (6 lớp dễ, ceiling) bằng **`PTB-XL` (12-lead Clinical ECG, *Nature Scientific Data 2020*, top-10 lớp đơn nhãn → 5×2, zero patient leakage, zero `wfdb` dependency)**.
+  - Nâng độ khó `streaming_cifar100` (**Blurry-5%**, 10×10) và `permuted_fmnist` (**200 tasks**, có cả `DenseMLP(ReLU,noLN)` chuẩn Dohare *Nature 2024* lẫn `DenseMLP(SiLU+LN)`).
+  - Chuẩn hóa lịch epoch `--mode full` (`Static IID = 25 ep`, `Split Class-IL & Ablation = 15 ep/T`, `Streaming = 5 ep/seg`, `Permuted = 200T × 1 ep`) và chốt **1 cấu hình SDAS thống nhất duy nhất (`M=32, tau=50, alpha=25`)** cho mọi suite.
+  - Bổ sung 4 metrics lõi trong `protocols.py`/`diagnostics.py`/`runner.py`: **`macro_f1`**, **`forgetting` & `bwt`**, **`task_il_avg (WP)` & `tp_acc (TP)`**, và **`p_vs_SDAS` (Welch t-test)**.
