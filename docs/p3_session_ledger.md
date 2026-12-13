@@ -6,8 +6,8 @@
 
 ## 1. Trạng thái Hiện tại
 
-- **Mốc hiện tại:** Hoàn tất **Mốc 0** (lưu checkpoint Phase 1–2 tại commit `1890e18`, gỡ hard speed gate `<= 2.5x`, lược bỏ tài liệu MGDAN cũ lỗi thời, cập nhật `GEMINI.md` và khởi tạo 2 file xương sống P3).
-- **Việc duy nhất tiếp theo (Mốc 1):** Dẫn xuất và phản biện **1 hệ phương trình lõi P3 duy nhất** trên giấy, cập nhật vào `docs/p3_equation_spec.md` (chưa viết code PyTorch cho đến khi bạn duyệt phương trình).
+- **Mốc hiện tại:** Hoàn tất **Mốc 1 & Mốc 2** — đã đóng băng hệ phương trình P3 trong `docs/p3_equation_spec.md` (kèm ADR #3: thống nhất $\lambda_m = \gamma_m^{-1} - 1 = \operatorname{expm1}(\min(\alpha \tilde{a}_m, 16))$ và Step-Level Woodbury Projection bảo toàn trực giao dưới AdamW), cài đặt `src/candidate1_mgdan/p3_syncytium.py` (`P3Layer`, `P3Net`), khóa whitelist tham số bằng máy trong `tests/test_repo_guardrails.py`, và pass toàn bộ bộ test 5 tầng trong `tests/test_p3_syncytium.py`.
+- **Việc duy nhất tiếp theo (Mốc 3):** Chạy thực nghiệm "sống còn" không shortcut trên RTX 3050 (Static CIFAR-100, Split FMNIST, Streaming FMNIST, Permuted MNIST & Ablations `P3 Full` vs `w/o Modulation` vs `w/o Interlaminar` vs `DenseMLP`/`ACIL`/`CBP`).
 
 ---
 

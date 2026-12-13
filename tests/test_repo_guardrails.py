@@ -23,6 +23,7 @@ import torch
 from src.candidate1_mgdan import diagnostics, protocols
 from src.candidate1_mgdan.baselines_cl import AGEM
 from src.candidate1_mgdan.models_native import TripartiteMGDANNet
+from src.candidate1_mgdan.p3_syncytium import P3Layer, P3Net
 from src.candidate1_mgdan.syncytium import (
     AstrocyticAssociativeReadout,
     DynamicSpineSyncytiumLayer,
@@ -224,9 +225,10 @@ def test_architecture_import_boundaries_and_no_dead_legacy_apis() -> None:
         return mods
 
     # 1. Core bio-operators must stay pure (no datasets, protocols, or runner dependencies)
-    sync_imports = _imported_modules(pkg / "syncytium.py")
-    for forbidden in ("datasets", "protocols", "runner"):
-        assert not any(forbidden in m for m in sync_imports), f"syncytium.py must not import {forbidden}: {sync_imports}"
+    for core_name in ("syncytium.py", "p3_syncytium.py"):
+        core_imports = _imported_modules(pkg / core_name)
+        for forbidden in ("datasets", "protocols", "runner"):
+            assert not any(forbidden in m for m in core_imports), f"{core_name} must not import {forbidden}: {core_imports}"
 
     # 2. All baseline modules must remain 100% isolated from candidate1 syncytium / drop-in wrappers
     for base_file in sorted(pkg.glob("baselines_*.py")):
@@ -308,3 +310,69 @@ def test_evaluate_gates_reports_speed_ratio_without_hard_speed_fail() -> None:
     res_low_acc = diagnostics.evaluate_gates(0.65, 0.70, 1.0, 2.0, {"astro": 0.05})
     assert res_low_acc["gate1_pass"] is False
     assert any("Gate1-Accuracy FAIL" in f for f in res_low_acc["failures"])
+
+
+def test_p3_parameter_budget_whitelist_exact() -> None:
+    """Mechanically enforce frozen P3Layer.__init__ parameter whitelist (2 physical params: tau, alpha)."""
+    expected = {
+        "self",
+        "d_in",
+        "d_out",
+        "num_astrocytes",
+        "is_output",
+        "tau",
+        "alpha",
+        "use_modulation",
+        "use_interlaminar",
+    }
+    actual = set(inspect.signature(P3Layer.__init__).parameters.keys())
+    assert actual == expected, f"P3Layer.__init__ drifted from frozen whitelist: {actual ^ expected}"
+
+
+def test_p3_hot_path_zero_sync_zero_legacy_zero_loops() -> None:
+    """Mechanically enforce zero host-device sync, zero .data/Variable, and zero Python loops in P3Layer."""
+    forbidden_syncs = {"item", "tolist", "cpu", "numpy"}
+    for fn in (P3Layer.forward, P3Layer.post_backward_gate, P3Layer.post_step_update):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        sync_calls = [
+            (node.lineno, node.func.attr)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in forbidden_syncs
+        ]
+        assert not sync_calls, f"Forbidden host-device sync in {fn.__qualname__}: {sync_calls}"
+        for_loops = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.For)]
+        assert not for_loops, f"Unvectorized Python for-loop in {fn.__qualname__}: {for_loops}"
+
+    src_path = REPO_ROOT / "src" / "candidate1_mgdan" / "p3_syncytium.py"
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    legacy_hits = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr == "data"]
+    assert not legacy_hits, f"Deprecated .data access in p3_syncytium.py at lines {legacy_hits}"
+
+
+def test_p3_zero_shortcut_and_eval_invariance() -> None:
+    """Enforce zero raw-input shortcut, zero Ridge/G_gram crutch, and bit-exact eval invariance."""
+    torch.manual_seed(11)
+    net = P3Net(d_in=16, d_model=24, d_out=6, num_layers=2, num_astrocytes=4)
+    for mod in net.modules():
+        assert not hasattr(mod, "G_gram"), "P3Net must not contain Ridge G_gram shortcut"
+        assert not isinstance(mod, AstrocyticAssociativeReadout), "P3Net must not use AstrocyticAssociativeReadout"
+
+    net.eval()
+    x = torch.randn(5, 16)
+    fake_y = torch.tensor([0, 1, 2, 3, 4])
+    u0 = [layer.U.clone() for layer in net.layers]
+    a0 = [layer.a.clone() for layer in net.layers]
+    with torch.no_grad():
+        out_no_y = net(x)
+        out_with_y = net(x, targets=fake_y)
+        assert torch.equal(out_no_y, out_with_y)
+    for layer, u_prev, a_prev in zip(net.layers, u0, a0):
+        assert torch.equal(layer.U, u_prev)
+        assert torch.equal(layer.a, a_prev)
+
+    # Zeroing hidden W must zero the output completely (proving zero raw-input x_hat bypass)
+    with torch.no_grad():
+        net.layers[0].W.zero_()
+        assert torch.equal(net(x), torch.zeros(5, 6))

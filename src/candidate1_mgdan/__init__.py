@@ -3,6 +3,7 @@
 from .baselines_cl import ACIL
 from .models_dropin import MLPWithAstrocyte, ResNet1DWithAstrocyte, TransformerWithAstrocyte
 from .models_native import DenseMLP, ResNet1D, StandardTransformer, TripartiteMGDANNet
+from .p3_syncytium import P3Layer, P3Net
 from .syncytium import (
     AstrocyticAssociativeReadout,
     BioDivisiveNorm,
@@ -25,6 +26,8 @@ __all__ = [
     "TripartiteAstrocyteSyncytium",
     "AstrocyticAssociativeReadout",
     "MetaplasticAdamW",
+    "P3Layer",
+    "P3Net",
     "TripartiteMGDANNet",
     "ACIL",
     "DenseMLP",
