@@ -85,6 +85,88 @@ def match_mlp_hidden(
     return max(16, int(round(h)))
 
 
+def match_active_dendrites_hidden(
+    target_params: int, d_in: int, d_out: int, num_segments: int = 8
+) -> int:
+    """Closed-form hidden width so 2-layer ActiveDendrites matches target_params."""
+    d_ctx = min(64, d_in)
+    b = float(d_in + d_out + 2 + 2 * num_segments * d_ctx)
+    c = float(d_out - target_params)
+    disc = max(0.0, b * b - 4.0 * c)
+    h = (-b + math.sqrt(disc)) / 2.0
+    return max(16, int(round(h)))
+
+
+class _InputAdapterWrapper(ContinualModelBase):
+    """Zero-parameter input adapter delegating all ContinualModelBase hooks to `self.base`."""
+
+    def __init__(self, base: ContinualModelBase) -> None:
+        super().__init__()
+        self.base = base
+        self.uses_endogenous_clock = getattr(base, "uses_endogenous_clock", False)
+
+    def _prep(self, x: torch.Tensor) -> torch.Tensor:
+        return x
+
+    def forward(self, x: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
+        xp = self._prep(x)
+        if targets is not None:
+            return self.base(xp, targets=targets)
+        return self.base(xp)
+
+    def build_optimizer(
+        self, lr: float, weight_decay: float = 0.0, optimizer_type: str = "adamw"
+    ) -> torch.optim.Optimizer:
+        return self.base.build_optimizer(lr=lr, weight_decay=weight_decay, optimizer_type=optimizer_type)
+
+    def compute_task_loss(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return self.base.compute_task_loss(logits, targets)
+
+    def compute_extra_loss(self, x: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        return self.base.compute_extra_loss(self._prep(x), logits)
+
+    def post_backward_gate(self) -> None:
+        self.base.post_backward_gate()
+
+    def post_step_update(self) -> None:
+        self.base.post_step_update()
+
+    def on_task_end(self, x_task: torch.Tensor, y_task: torch.Tensor) -> None:
+        self.base.on_task_end(self._prep(x_task), y_task)
+
+    def online_capture_step(self, xb: torch.Tensor, yb: torch.Tensor) -> None:
+        self.base.online_capture_step(self._prep(xb), yb)
+
+    def set_active_classes(self, c_lo: int, c_hi: int) -> None:
+        self.base.set_active_classes(c_lo, c_hi)
+
+    def set_task_id(self, task_id: int) -> None:
+        self.base.set_task_id(task_id)
+
+    def set_last_loss(self, loss_val: float | torch.Tensor) -> None:
+        self.base.set_last_loss(loss_val)
+
+    def get_last_hidden(self) -> Optional[torch.Tensor]:
+        return self.base.get_last_hidden()
+
+    def flops_per_sample(self) -> int:
+        return self.base.flops_per_sample()
+
+
+class MeanPoolWrapper(_InputAdapterWrapper):
+    """Mean-pools 3D sequence tensors [N, L, D] -> [N, D] for 2D models."""
+
+    def _prep(self, x: torch.Tensor) -> torch.Tensor:
+        return x.mean(dim=1) if x.ndim == 3 else x
+
+
+class FlattenWrapper(_InputAdapterWrapper):
+    """Flattens multi-dimensional tensors [N, ...] -> [N, -1] for 2D models."""
+
+    def _prep(self, x: torch.Tensor) -> torch.Tensor:
+        return x.reshape(x.shape[0], -1) if x.ndim > 2 else x
+
+
 class DenseMLP(ContinualModelBase):
     """Static Dense Residual MLP baseline."""
 

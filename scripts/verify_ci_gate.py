@@ -29,7 +29,7 @@ def _run(cmd: list[str], cwd: Path = REPO_ROOT) -> int:
 def run_local_gate(include_lean: bool = False) -> int:
     if include_lean:
         lake = shutil.which("lake") or str(Path.home() / ".elan" / "bin" / "lake.exe")
-        if _run([lake, "--dir", "formal/mgdan", "build"]) != 0:
+        if _run([lake, "--dir", "formal/sdas", "build"]) != 0:
             return 1
 
     ruff = shutil.which("ruff")

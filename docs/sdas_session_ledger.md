@@ -58,3 +58,11 @@
 | | `SDAS_wo_Mod` | `67.38 ± 0.98%` (`-0.27%`) | 6.21 | 3,383 | 102.7 |
 | | `SDAS_wo_InterLam` | `67.08 ± 2.10%` (`-0.57%`) | 7.37 | 3,449 | 103.8 |
 | **Stage 5 Bio (`rupprecht2024`)** | `SDAS Intact (a=25)` vs `KO4 (a=2.5)` | **`48.2%` vs `16.1%` (`p = 1.38e-06`, n=14)** | — | — | — |
+
+---
+
+## 4. Cập nhật Runner & Colab Notebook (9 Suites Đa Miền, Auto-Cache Rupprecht 2024)
+
+- Vá 2 bug trong `src/sdas/runner.py`: (1) `XdG(..., max_tasks=...)` + `allow_task_id_eval=True` cho `XdG(Oracle)`, (2) `_merge_and_save_results` lưu riêng từng suite + merge vào `sdas_{mode}_results.json` không ghi đè giữa các cell Colab.
+- Mở rộng `src/sdas/runner.py` & `notebooks/sdas_colab_benchmarks.ipynb` (12 cells) lên đầy đủ **9 suites, 4 miền** (`static_iid` 3 miền, `split_fmnist`, `split_cifar100`, `nlp_20ng`, `biosignal_har`, `streaming_fmnist`, `permuted_mnist` 200 tasks ở `full`, `ablation_suite`, `bio_rupprecht2024`) với toàn bộ baselines khớp ngang tham số (`match_mlp_hidden`, `match_active_dendrites_hidden`).
+- Thêm `download_rupprecht2024_recordings()` (`src/sdas/datasets.py`) tự tải & cache 14 file 2-photon TIFF vào Google Drive ở Cell 1 để Colab pass đủ **49/49 tests (0 skipped)** và chạy thật Stage 5 ở Cell 9.

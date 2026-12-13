@@ -19,7 +19,7 @@ Formalizes the 5 core mathematical theorems of SDAS (Superposed Dendrite-Astrocy
    `gamma` (strictly weakens metabolic locking) on every active mode `a_tilde > 0`.
 -/
 
-import MGDAN.Basic
+import SDAS.Basic
 
 namespace MGDAN
 

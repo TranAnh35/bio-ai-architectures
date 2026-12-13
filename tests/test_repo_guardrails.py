@@ -45,12 +45,12 @@ def test_no_versioned_duplicate_modules_in_src() -> None:
 
 
 def test_lean4_sdas_theorems_zero_sorry_zero_axioms_and_imported() -> None:
-    formal_root = REPO_ROOT / "formal" / "mgdan"
+    formal_root = REPO_ROOT / "formal" / "sdas"
     lakefile = (formal_root / "lakefile.toml").read_text(encoding="utf-8")
     assert 'name = "mathlib"' in lakefile
 
-    root_lean = formal_root / "MGDAN.lean"
-    mod_dir = formal_root / "MGDAN"
+    root_lean = formal_root / "SDAS.lean"
+    mod_dir = formal_root / "SDAS"
     lean_files = [root_lean] + sorted(mod_dir.glob("*.lean"))
     assert (mod_dir / "Basic.lean").is_file()
     assert (mod_dir / "SDASTheorems.lean").is_file()
@@ -63,7 +63,7 @@ def test_lean4_sdas_theorems_zero_sorry_zero_axioms_and_imported() -> None:
 
     root_text = _strip_lean_comments(root_lean.read_text(encoding="utf-8"))
     for lf in sorted(mod_dir.glob("*.lean")):
-        assert f"import MGDAN.{lf.stem}" in root_text, f"MGDAN.{lf.stem} missing from MGDAN.lean"
+        assert f"import SDAS.{lf.stem}" in root_text, f"SDAS.{lf.stem} missing from SDAS.lean"
 
 
 def test_auxiliary_buffers_included_in_memory_footprint() -> None:
@@ -195,7 +195,7 @@ def test_architecture_import_boundaries() -> None:
 
 def test_docs_hygiene_no_file_urls_or_ci_traps() -> None:
     md_paths = (
-        [REPO_ROOT / "README.md", REPO_ROOT / "formal" / "mgdan" / "README.md"]
+        [REPO_ROOT / "README.md", REPO_ROOT / "formal" / "sdas" / "README.md"]
         + sorted((REPO_ROOT / "docs").rglob("*.md"))
         + sorted((REPO_ROOT / ".agents" / "skills").rglob("*.md"))
     )

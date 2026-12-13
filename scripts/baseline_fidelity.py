@@ -76,7 +76,7 @@ BASELINE_REGISTRY: Dict[str, Dict[str, Any]] = {
         },
         "kind": "bio_neighbor",
         "math_check": "test_neuron_astrocyte_pnas2023_sequence_state_recurrence",
-        "sanity_config": {"suite": "streaming_fmnist"},
+        "sanity_config": {"suite": "nlp_20ng"},
     },
     "ActiveDendrites": {
         "paper": {"doi": "10.48550/arXiv.2201.00042", "venue": "Frontiers in Neurorobotics 2022 (Iyer et al.)"},

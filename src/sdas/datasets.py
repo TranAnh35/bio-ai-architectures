@@ -22,6 +22,11 @@ from torch.utils.data import DataLoader
 from torchvision import datasets, models as tv_models, transforms
 
 UCI_HAR_URL = "https://archive.ics.uci.edu/ml/machine-learning-databases/00240/UCI%20HAR%20Dataset.zip"
+RUPPRECHT2024_BASE_URL = (
+    "https://raw.githubusercontent.com/HelmchenLabSoftware/Centripetal_propagation_astrocytes/"
+    "main/Raw%20calcium%20imaging%20data"
+)
+RUPPRECHT2024_NUM_RECORDINGS = 14
 UCI_HAR_SIGNALS = (
     "body_acc_x", "body_acc_y", "body_acc_z",
     "body_gyro_x", "body_gyro_y", "body_gyro_z",
@@ -223,3 +228,17 @@ def load_uci_har_raw(
     X_te = (X_te - mean) / std
     torch.save({"X_tr": X_tr, "y_tr": y_tr, "X_te": X_te, "y_te": y_te}, cache_path)
     return X_tr.to(device), y_tr.to(device), X_te.to(device), y_te.to(device)
+
+
+def download_rupprecht2024_recordings(
+    data_dir: str = "data/rupprecht2024",
+    num_recordings: int = RUPPRECHT2024_NUM_RECORDINGS,
+) -> str:
+    """Download the 14 real 2-photon astrocyte Ca2+ TIFF recordings from Rupprecht et al. (2024)."""
+    os.makedirs(data_dir, exist_ok=True)
+    for idx in range(1, num_recordings + 1):
+        fname = f"FOV_excerpt_recording_{idx:02d}.tif"
+        dst = os.path.join(data_dir, fname)
+        if not os.path.exists(dst) or os.path.getsize(dst) == 0:
+            urllib.request.urlretrieve(f"{RUPPRECHT2024_BASE_URL}/{fname}", dst)
+    return data_dir

@@ -1,14 +1,16 @@
 """Unified Benchmark Runner for SDAS (Superposed Dendrite-Astrocyte Syncytium).
 
 Runs full 4-axis Pareto benchmarks (ZERO `x_hat` shortcut, ZERO dataset truncation, frozen AuditStamp)
-across 7 suites:
-  1. `static_iid`: Static IID CIFAR-100 (ResNet-18 features)
-  2. `split_fmnist`: Replay-Free Split Fashion-MNIST (5 tasks x 2 classes)
-  3. `split_cifar100`: Replay-Free Split CIFAR-100 (10 tasks x 10 classes)
-  4. `streaming_fmnist`: Boundary-Free Blurry Streaming Fashion-MNIST
-  5. `permuted_mnist`: Loss of Plasticity (20 tasks in smoke/quick, 100 tasks in full)
-  6. `ablation_suite`: Anti-Metaphor Ablation on Split FMNIST & Static CIFAR-100
-  7. `bio_rupprecht2024`: Stage 5 Real 2-Photon Bio Validation (Intact vs IP3R2-KO 0.1x alpha)
+across 9 multi-domain suites:
+  1. `static_iid`: Static IID across 3 domains (CIFAR-100 Vision, 20 Newsgroups NLP, UCI HAR Bio-Signal)
+  2. `split_fmnist`: Replay-Free Split Fashion-MNIST (5 tasks x 2 classes, param-matched SOTA CL)
+  3. `split_cifar100`: Replay-Free Split CIFAR-100 (10 tasks x 10 classes, param-matched SOTA CL)
+  4. `nlp_20ng`: Replay-Free Split 20 Newsgroups (5 tasks x 4 classes, 3D sequences)
+  5. `biosignal_har`: Replay-Free Split UCI HAR (3 tasks x 2 classes, 9x128 inertial signals)
+  6. `streaming_fmnist`: Boundary-Free Blurry Streaming Fashion-MNIST (zero on_task_end)
+  7. `permuted_mnist`: Loss of Plasticity (5 tasks smoke, 20 quick, 200 full — Dohare Nature 2024)
+  8. `ablation_suite`: Anti-Metaphor Ablation on Split FMNIST
+  9. `bio_rupprecht2024`: Stage 5 Real 2-Photon Bio Validation (14 recordings, auto-downloaded if absent)
 """
 
 from __future__ import annotations
@@ -19,12 +21,12 @@ import math
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Tuple
 
 import torch
 
 from . import datasets, protocols
-from .baselines_bio import ActiveDendrites, XdG
+from .baselines_bio import ActiveDendrites, NeuronAstrocyteTransformer, XdG
 from .baselines_cl import (
     ACIL,
     AGEM,
@@ -37,13 +39,24 @@ from .baselines_cl import (
     SynapticIntelligenceWrapper,
 )
 from .bio_validation import run_rupprecht2024_validation
-from .models_baselines import DenseMLP, DenseMLPWithTP
+from .models_baselines import (
+    DenseMLP,
+    DenseMLPWithTP,
+    FlattenWrapper,
+    MeanPoolWrapper,
+    ResNet1D,
+    StandardTransformer,
+    match_active_dendrites_hidden,
+    match_mlp_hidden,
+)
 from .syncytium import SDASNet
 
 ALL_SUITES = [
     "static_iid",
     "split_fmnist",
     "split_cifar100",
+    "nlp_20ng",
+    "biosignal_har",
     "streaming_fmnist",
     "permuted_mnist",
     "ablation_suite",
@@ -56,6 +69,16 @@ def _git_short_sha() -> str:
         return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
     except Exception:
         return "unknown"
+
+
+def _param_matched_h(
+    sdas_fn: Callable[[], torch.nn.Module], d_in: int, d_out: int, num_layers: int = 2
+) -> Tuple[int, int]:
+    """Return (h_mlp, h_active_dendrites) matching SDAS trainable parameter count within <=5%."""
+    p = sdas_fn().memory_audit()["total_trainable"]
+    h_mlp = match_mlp_hidden(p, d_in, d_out, num_layers=num_layers, use_layernorm=True)
+    h_ad = match_active_dendrites_hidden(p, d_in, d_out, num_segments=8)
+    return h_mlp, h_ad
 
 
 def _agg(rows: List[Dict[str, Any]], keys: List[str]) -> Dict[str, Any]:
@@ -77,7 +100,7 @@ def _agg(rows: List[Dict[str, Any]], keys: List[str]) -> Dict[str, Any]:
 def _run_models(
     suite_name: str,
     factories: Dict[str, Callable[[], torch.nn.Module]],
-    eval_fn: Callable[[torch.nn.Module, int], Dict[str, Any]],
+    eval_fn: Callable[[torch.nn.Module, int, str], Dict[str, Any]],
     metric_keys: List[str],
     seeds: List[int],
     device: torch.device,
@@ -92,7 +115,7 @@ def _run_models(
             if device.type == "cuda":
                 torch.cuda.manual_seed_all(s)
             model = fn().to(device)
-            res = eval_fn(model, s)
+            res = eval_fn(model, s, name)
             st = res["audit_stamp"]
             assert st.data_coverage_ok, f"{suite_name}/{name} seed={s} failed data_coverage_ok"
             assert st.finite_ok, f"{suite_name}/{name} seed={s} produced NaN/Inf"
@@ -102,7 +125,7 @@ def _run_models(
         primary = metric_keys[0]
         dt = time.perf_counter() - t0
         print(
-            f"  {name:22s} | {primary}={agg[f'{primary}_mean']*100:5.2f}±{agg[f'{primary}_std']*100:4.2f}% | "
+            f"  {name:26s} | {primary}={agg[f'{primary}_mean']*100:5.2f}±{agg[f'{primary}_std']*100:4.2f}% | "
             f"ms={agg['ms_per_step_mean']:5.2f} | mem={agg['total_mem_kb_mean']:7.0f}KB | "
             f"rank={agg['effective_rank_mean']:5.1f} | ({dt:.1f}s)",
             flush=True,
@@ -110,8 +133,71 @@ def _run_models(
     return suite_out
 
 
+def _merge_and_save_results(out_dir: Path, mode: str, results: Dict[str, Any]) -> Path:
+    """Save per-suite JSONs and merge into `sdas_{mode}_results.json` without overwriting prior suites."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for suite_name, suite_data in results["suites"].items():
+        suite_path = out_dir / f"sdas_{mode}_{suite_name}.json"
+        suite_payload = {
+            "architecture": results["architecture"],
+            "mode": mode,
+            "commit": results["commit"],
+            "device": results["device"],
+            "seeds": results["seeds"],
+            "suite": suite_name,
+            "results": suite_data,
+        }
+        suite_path.write_text(json.dumps(suite_payload, indent=2), encoding="utf-8")
+
+    merged_path = out_dir / f"sdas_{mode}_results.json"
+    merged: Dict[str, Any]
+    if merged_path.is_file():
+        try:
+            merged = json.loads(merged_path.read_text(encoding="utf-8"))
+        except Exception:
+            merged = {"suites": {}}
+    else:
+        merged = {"suites": {}}
+    merged.setdefault("suites", {}).update(results["suites"])
+    merged["architecture"] = results["architecture"]
+    merged["mode"] = mode
+    merged["commit"] = results["commit"]
+    merged["device"] = results["device"]
+    merged["seeds"] = results["seeds"]
+    merged_path.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+    return merged_path
+
+
+def _build_split_class_il_factories(
+    d_in: int, d_out: int, num_tasks: int, mode: str, d_model: int = 256
+) -> Dict[str, Callable[[], torch.nn.Module]]:
+    """Build param-matched Replay-Free Split Class-IL baselines + SDASNet."""
+    sdas_fn = lambda: SDASNet(d_in, d_model, d_out, num_layers=2, num_astrocytes=32, tau=50.0, alpha=50.0)
+    h_mlp, h_ad = _param_matched_h(sdas_fn, d_in, d_out, num_layers=2)
+    factories: Dict[str, Callable[[], torch.nn.Module]] = {
+        "DenseMLP": lambda: DenseMLP(d_in, h_mlp, d_out, num_layers=2),
+        "DenseMLP_TP": lambda: DenseMLPWithTP(d_in, h_mlp, d_out, num_layers=2, tau=50.0),
+        "OnlineEWC": lambda: OnlineEWC(DenseMLP(d_in, h_mlp, d_out, num_layers=2), ewc_lambda=250.0),
+        "ACIL(2048)": lambda: ACIL(d_in, d_out, d_proj=2048),
+        "SDAS_Full(M=32,a=50)": sdas_fn,
+    }
+    if mode == "full":
+        factories.update(
+            {
+                "SI": lambda: SynapticIntelligenceWrapper(DenseMLP(d_in, h_mlp, d_out, num_layers=2)),
+                "LwF": lambda: LwF(DenseMLP(d_in, h_mlp, d_out, num_layers=2)),
+                "AGEM": lambda: AGEM(DenseMLP(d_in, h_mlp, d_out, num_layers=2)),
+                "DER": lambda: DER(DenseMLP(d_in, h_mlp, d_out, num_layers=2)),
+                "RanPAC(2048)": lambda: RanPAC(d_in, d_out, d_proj=2048),
+                "ActiveDendrites": lambda: ActiveDendrites(d_in, h_ad, d_out, num_segments=8),
+                "XdG(Oracle)": lambda: XdG(d_in, h_mlp, d_out, max_tasks=num_tasks),
+            }
+        )
+    return factories
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="SDAS Unified Benchmark Runner.")
+    parser = argparse.ArgumentParser(description="SDAS Unified 9-Suite Benchmark Runner.")
     parser.add_argument("--mode", choices=["smoke", "quick", "full"], default="quick")
     parser.add_argument("--seeds", type=int, default=None)
     parser.add_argument("--suites", nargs="+", default=ALL_SUITES)
@@ -133,59 +219,83 @@ def main() -> int:
     }
     print(f"SDAS Runner | mode={args.mode} | commit={results['commit']} | device={dev_name} | seeds={seeds}", flush=True)
 
-    # 1. Static IID CIFAR-100
+    # 1. Static IID (3 domains: Vision CIFAR-100, NLP 20NG, Bio-Signal UCI HAR)
     if "static_iid" in args.suites:
-        Z_tr, y_tr, Z_te, y_te = datasets.load_cifar100_features(args.data_dir, "resnet18", device)
         ep = 2 if args.mode == "smoke" else 10
-        factories = {
-            "DenseMLP": lambda: DenseMLP(512, 256, 100, num_layers=2),
-            "SDAS_Full(M=16)": lambda: SDASNet(512, 256, 100, num_layers=2, num_astrocytes=16, tau=50.0, alpha=10.0),
-            "SDAS_wo_Mod(M=16)": lambda: SDASNet(
-                512, 256, 100, num_layers=2, num_astrocytes=16, tau=50.0, alpha=10.0, use_modulation=False
-            ),
-            "SDAS_wo_Cons(M=16)": lambda: SDASNet(512, 256, 100, num_layers=2, num_astrocytes=16, tau=50.0, alpha=0.0),
-        }
-        results["suites"]["static_iid"] = _run_models(
-            "static_iid",
-            factories,
-            lambda m, _s: protocols.eval_static_iid(m, Z_tr, y_tr, Z_te, y_te, epochs=ep, batch_size=128, lr=2e-3, device=device),
-            ["iid_acc", "ms_per_step", "total_mem_kb", "eff_synops", "dormant_ratio", "effective_rank"],
+        iid_keys = ["iid_acc", "ms_per_step", "total_mem_kb", "eff_synops", "dormant_ratio", "effective_rank"]
+        iid_out: Dict[str, Any] = {}
+
+        # 1a. Vision CIFAR-100
+        Z_tr, y_tr, Z_te, y_te = datasets.load_cifar100_features(args.data_dir, "resnet18", device)
+        sdas_c100 = lambda: SDASNet(512, 256, 100, num_layers=2, num_astrocytes=16, tau=50.0, alpha=10.0)
+        h_c100, _ = _param_matched_h(sdas_c100, 512, 100, num_layers=2)
+        iid_out["vision_cifar100"] = _run_models(
+            "static_iid/vision_cifar100",
+            {
+                "DenseMLP": lambda: DenseMLP(512, h_c100, 100, num_layers=2),
+                "SDAS_Full(M=16)": sdas_c100,
+                "SDAS_wo_Mod(M=16)": lambda: SDASNet(
+                    512, 256, 100, num_layers=2, num_astrocytes=16, tau=50.0, alpha=10.0, use_modulation=False
+                ),
+                "SDAS_wo_Cons(M=16)": lambda: SDASNet(512, 256, 100, num_layers=2, num_astrocytes=16, tau=50.0, alpha=0.0),
+            },
+            lambda m, _s, _n: protocols.eval_static_iid(m, Z_tr, y_tr, Z_te, y_te, epochs=ep, batch_size=128, lr=2e-3, device=device),
+            iid_keys,
             seeds,
             device,
         )
 
-    # 2, 4, 6. Fashion-MNIST suites
+        # 1b. NLP 20 Newsgroups
+        Xn_tr, yn_tr, Xn_te, yn_te = datasets.load_20newsgroups_sequences(args.data_dir, device=device)
+        sdas_nlp = lambda: SDASNet(128, 256, 20, num_layers=2, num_astrocytes=16, tau=50.0, alpha=10.0)
+        h_nlp, _ = _param_matched_h(sdas_nlp, 128, 20, num_layers=2)
+        iid_out["nlp_20ng"] = _run_models(
+            "static_iid/nlp_20ng",
+            {
+                "StandardTransformer": lambda: StandardTransformer(128, 256, 20, num_layers=2, num_heads=4),
+                "NeuronAstrocyte(PNAS2023)": lambda: NeuronAstrocyteTransformer(128, 20, num_layers=2, num_heads=4),
+                "DenseMLP(Pool)": lambda: MeanPoolWrapper(DenseMLP(128, h_nlp, 20, num_layers=2)),
+                "SDAS_Full(Pool,M=16)": lambda: MeanPoolWrapper(sdas_nlp()),
+            },
+            lambda m, _s, _n: protocols.eval_static_iid(m, Xn_tr, yn_tr, Xn_te, yn_te, epochs=ep, batch_size=128, lr=2e-3, device=device),
+            iid_keys,
+            seeds,
+            device,
+        )
+
+        # 1c. Bio-Signal UCI HAR
+        Xh_tr, yh_tr, Xh_te, yh_te = datasets.load_uci_har_raw(args.data_dir, device=device)
+        sdas_har = lambda: SDASNet(9 * 128, 256, 6, num_layers=2, num_astrocytes=16, tau=50.0, alpha=10.0)
+        h_har, _ = _param_matched_h(sdas_har, 9 * 128, 6, num_layers=2)
+        iid_out["biosignal_har"] = _run_models(
+            "static_iid/biosignal_har",
+            {
+                "ResNet1D": lambda: ResNet1D(9, 128, 6),
+                "DenseMLP(Flat)": lambda: FlattenWrapper(DenseMLP(9 * 128, h_har, 6, num_layers=2)),
+                "SDAS_Full(M=16)": sdas_har,
+            },
+            lambda m, _s, _n: protocols.eval_static_iid(m, Xh_tr, yh_tr, Xh_te, yh_te, epochs=ep, batch_size=128, lr=2e-3, device=device),
+            iid_keys,
+            seeds,
+            device,
+        )
+        results["suites"]["static_iid"] = iid_out
+
+    # 2, 6, 8. Fashion-MNIST suites
     need_fmnist = any(s in args.suites for s in ("split_fmnist", "streaming_fmnist", "ablation_suite"))
     if need_fmnist:
         Xf_tr, yf_tr, Xf_te, yf_te = datasets.load_flat_dataset("fmnist", args.data_dir, device)
 
         if "split_fmnist" in args.suites:
             ep = 1 if args.mode == "smoke" else 4
-            factories = {
-                "DenseMLP": lambda: DenseMLP(784, 256, 10, num_layers=2),
-                "DenseMLP_TP": lambda: DenseMLPWithTP(784, 256, 10, num_layers=2, tau=50.0),
-                "OnlineEWC": lambda: OnlineEWC(DenseMLP(784, 256, 10, num_layers=2), ewc_lambda=250.0),
-                "ACIL(2048)": lambda: ACIL(784, 10, d_proj=2048),
-                "SDAS_Full(M=32,a=50)": lambda: SDASNet(784, 256, 10, num_layers=2, num_astrocytes=32, tau=50.0, alpha=50.0),
-            }
-            if args.mode == "full":
-                factories.update(
-                    {
-                        "SI": lambda: SynapticIntelligenceWrapper(DenseMLP(784, 256, 10, num_layers=2)),
-                        "LwF": lambda: LwF(DenseMLP(784, 256, 10, num_layers=2)),
-                        "AGEM": lambda: AGEM(DenseMLP(784, 256, 10, num_layers=2)),
-                        "DER": lambda: DER(DenseMLP(784, 256, 10, num_layers=2)),
-                        "RanPAC": lambda: RanPAC(784, 10, d_proj=2048),
-                        "ActiveDendrites": lambda: ActiveDendrites(784, 256, 10),
-                        "XdG": lambda: XdG(784, 256, 10, num_tasks=5),
-                    }
-                )
+            factories = _build_split_class_il_factories(784, 10, num_tasks=5, mode=args.mode)
             results["suites"]["split_fmnist"] = _run_models(
                 "split_fmnist",
                 factories,
-                lambda m, _s: protocols.eval_split_class_il(
+                lambda m, _s, n: protocols.eval_split_class_il(
                     m, Xf_tr, yf_tr, Xf_te, yf_te, num_tasks=5, classes_per_task=2,
                     epochs_per_task=ep, batch_size=128, lr=2e-3, device=device,
+                    allow_task_id_eval=("XdG" in n),
                 ),
                 [
                     "class_il_avg", "old_tasks_ret", "last_task_acc", "aia",
@@ -197,17 +307,21 @@ def main() -> int:
 
         if "streaming_fmnist" in args.suites:
             ep = 1 if args.mode == "smoke" else 3
+            sdas_st = lambda: SDASNet(784, 256, 10, num_layers=2, num_astrocytes=32, tau=50.0, alpha=50.0)
+            h_st, _ = _param_matched_h(sdas_st, 784, 10, num_layers=2)
             factories = {
-                "DenseMLP": lambda: DenseMLP(784, 256, 10, num_layers=2),
-                "DenseMLP_TP": lambda: DenseMLPWithTP(784, 256, 10, num_layers=2, tau=50.0),
+                "DenseMLP": lambda: DenseMLP(784, h_st, 10, num_layers=2),
+                "DenseMLP_TP": lambda: DenseMLPWithTP(784, h_st, 10, num_layers=2, tau=50.0),
+                "OnlineEWC": lambda: OnlineEWC(DenseMLP(784, h_st, 10, num_layers=2), ewc_lambda=250.0),
+                "DER": lambda: DER(DenseMLP(784, h_st, 10, num_layers=2)),
                 "ACIL(2048)": lambda: ACIL(784, 10, d_proj=2048),
                 "CosineNCM": lambda: CosineNCM(784, 10),
-                "SDAS_Full(M=32,a=50)": lambda: SDASNet(784, 256, 10, num_layers=2, num_astrocytes=32, tau=50.0, alpha=50.0),
+                "SDAS_Full(M=32,a=50)": sdas_st,
             }
             results["suites"]["streaming_fmnist"] = _run_models(
                 "streaming_fmnist",
                 factories,
-                lambda m, _s: protocols.eval_boundary_free_stream(
+                lambda m, _s, _n: protocols.eval_boundary_free_stream(
                     m, Xf_tr, yf_tr, Xf_te, yf_te, num_segments=5, classes_per_segment=2,
                     blurry_frac=0.25, epochs_per_segment=ep, batch_size=128, lr=2e-3, device=device,
                 ),
@@ -237,7 +351,7 @@ def main() -> int:
             results["suites"]["ablation_suite"] = _run_models(
                 "ablation_suite",
                 factories,
-                lambda m, _s: protocols.eval_split_class_il(
+                lambda m, _s, _n: protocols.eval_split_class_il(
                     m, Xf_tr, yf_tr, Xf_te, yf_te, num_tasks=5, classes_per_task=2,
                     epochs_per_task=ep, batch_size=128, lr=2e-3, device=device,
                 ),
@@ -250,17 +364,40 @@ def main() -> int:
     if "split_cifar100" in args.suites:
         Z_tr, y_tr, Z_te, y_te = datasets.load_cifar100_features(args.data_dir, "resnet18", device)
         ep = 1 if args.mode == "smoke" else 4
-        factories = {
-            "DenseMLP": lambda: DenseMLP(512, 256, 100, num_layers=2),
-            "DenseMLP_TP": lambda: DenseMLPWithTP(512, 256, 100, num_layers=2, tau=50.0),
-            "ACIL(2048)": lambda: ACIL(512, 100, d_proj=2048),
-            "SDAS_Full(M=32,a=50)": lambda: SDASNet(512, 256, 100, num_layers=2, num_astrocytes=32, tau=50.0, alpha=50.0),
-        }
+        factories = _build_split_class_il_factories(512, 100, num_tasks=10, mode=args.mode)
         results["suites"]["split_cifar100"] = _run_models(
             "split_cifar100",
             factories,
-            lambda m, _s: protocols.eval_split_class_il(
+            lambda m, _s, n: protocols.eval_split_class_il(
                 m, Z_tr, y_tr, Z_te, y_te, num_tasks=10, classes_per_task=10,
+                epochs_per_task=ep, batch_size=128, lr=2e-3, device=device,
+                allow_task_id_eval=("XdG" in n),
+            ),
+            ["class_il_avg", "old_tasks_ret", "aia", "ms_per_step", "total_mem_kb", "effective_rank"],
+            seeds,
+            device,
+        )
+
+    # 4. Split 20 Newsgroups (5 x 4, 3D sequences)
+    if "nlp_20ng" in args.suites:
+        Xn_tr, yn_tr, Xn_te, yn_te = datasets.load_20newsgroups_sequences(args.data_dir, device=device)
+        ep = 1 if args.mode == "smoke" else 5
+        sdas_nlp = lambda: SDASNet(128, 256, 20, num_layers=2, num_astrocytes=16, tau=50.0, alpha=50.0)
+        h_nlp, _ = _param_matched_h(sdas_nlp, 128, 20, num_layers=2)
+        factories = {
+            "StandardTransformer": lambda: StandardTransformer(128, 256, 20, num_layers=2, num_heads=4),
+            "NeuronAstrocyte(PNAS2023)": lambda: NeuronAstrocyteTransformer(128, 20, num_layers=2, num_heads=4),
+            "DenseMLP(Pool)": lambda: MeanPoolWrapper(DenseMLP(128, h_nlp, 20, num_layers=2)),
+            "DenseMLP_TP(Pool)": lambda: MeanPoolWrapper(DenseMLPWithTP(128, h_nlp, 20, num_layers=2, tau=50.0)),
+            "OnlineEWC(Pool)": lambda: OnlineEWC(MeanPoolWrapper(DenseMLP(128, h_nlp, 20, num_layers=2)), ewc_lambda=250.0),
+            "ACIL(Pool,1024)": lambda: MeanPoolWrapper(ACIL(128, 20, d_proj=1024)),
+            "SDAS_Full(Pool,M=16,a=50)": lambda: MeanPoolWrapper(sdas_nlp()),
+        }
+        results["suites"]["nlp_20ng"] = _run_models(
+            "nlp_20ng",
+            factories,
+            lambda m, _s, _n: protocols.eval_split_class_il(
+                m, Xn_tr, yn_tr, Xn_te, yn_te, num_tasks=5, classes_per_task=4,
                 epochs_per_task=ep, batch_size=128, lr=2e-3, device=device,
             ),
             ["class_il_avg", "old_tasks_ret", "aia", "ms_per_step", "total_mem_kb", "effective_rank"],
@@ -268,23 +405,51 @@ def main() -> int:
             device,
         )
 
-    # 5. Permuted MNIST (Loss of Plasticity)
+    # 5. Split UCI HAR (3 x 2, 9x128 inertial bio-signals)
+    if "biosignal_har" in args.suites:
+        Xh_tr, yh_tr, Xh_te, yh_te = datasets.load_uci_har_raw(args.data_dir, device=device)
+        ep = 1 if args.mode == "smoke" else 5
+        sdas_har = lambda: SDASNet(9 * 128, 256, 6, num_layers=2, num_astrocytes=16, tau=50.0, alpha=50.0)
+        h_har, _ = _param_matched_h(sdas_har, 9 * 128, 6, num_layers=2)
+        factories = {
+            "ResNet1D": lambda: ResNet1D(9, 128, 6),
+            "DenseMLP(Flat)": lambda: FlattenWrapper(DenseMLP(9 * 128, h_har, 6, num_layers=2)),
+            "DenseMLP_TP(Flat)": lambda: FlattenWrapper(DenseMLPWithTP(9 * 128, h_har, 6, num_layers=2, tau=50.0)),
+            "OnlineEWC(Flat)": lambda: OnlineEWC(FlattenWrapper(DenseMLP(9 * 128, h_har, 6, num_layers=2)), ewc_lambda=250.0),
+            "ACIL(Flat,1024)": lambda: FlattenWrapper(ACIL(9 * 128, 6, d_proj=1024)),
+            "SDAS_Full(M=16,a=50)": sdas_har,
+        }
+        results["suites"]["biosignal_har"] = _run_models(
+            "biosignal_har",
+            factories,
+            lambda m, _s, _n: protocols.eval_split_class_il(
+                m, Xh_tr, yh_tr, Xh_te, yh_te, num_tasks=3, classes_per_task=2,
+                epochs_per_task=ep, batch_size=128, lr=2e-3, device=device,
+            ),
+            ["class_il_avg", "old_tasks_ret", "aia", "ms_per_step", "total_mem_kb", "effective_rank"],
+            seeds,
+            device,
+        )
+
+    # 7. Permuted MNIST (Loss of Plasticity — Dohare Nature 2024: 200 tasks in full)
     if "permuted_mnist" in args.suites:
         Xm_tr, ym_tr, Xm_te, ym_te = datasets.load_flat_dataset("mnist", args.data_dir, device)
-        n_tasks = 5 if args.mode == "smoke" else (20 if args.mode == "quick" else 100)
+        n_tasks = 5 if args.mode == "smoke" else (20 if args.mode == "quick" else 200)
         perms_by_seed = {
             s: [torch.randperm(784, generator=torch.Generator(device="cpu").manual_seed(1000 + s)).to(device) for _ in range(n_tasks)]
             for s in seeds
         }
+        sdas_pm = lambda: SDASNet(784, 256, 10, num_layers=2, num_astrocytes=16, tau=50.0, alpha=10.0)
+        h_pm, _ = _param_matched_h(sdas_pm, 784, 10, num_layers=2)
         factories = {
-            "DenseMLP": lambda: DenseMLP(784, 256, 10, num_layers=2),
-            "CBP(2-layer)": lambda: CBP(784, 256, 10, num_layers=2),
-            "SDAS_Full(M=16)": lambda: SDASNet(784, 256, 10, num_layers=2, num_astrocytes=16, tau=50.0, alpha=10.0),
+            "DenseMLP": lambda: DenseMLP(784, h_pm, 10, num_layers=2),
+            "CBP(2-layer)": lambda: CBP(784, h_pm, 10, num_layers=2),
+            "SDAS_Full(M=16)": sdas_pm,
         }
         results["suites"]["permuted_mnist"] = _run_models(
             "permuted_mnist",
             factories,
-            lambda m, s: protocols.eval_plasticity_stress(
+            lambda m, s, _n: protocols.eval_plasticity_stress(
                 m, Xm_tr, ym_tr, Xm_te, ym_te, perms=perms_by_seed[s], epochs_per_task=1,
                 batch_size=128, lr=1e-2, device=device, optimizer_type="adam",
             ),
@@ -293,24 +458,23 @@ def main() -> int:
             device,
         )
 
-    # 7. Stage 5 Bio Validation (Rupprecht 2024)
+    # 9. Stage 5 Bio Validation (Rupprecht 2024 — auto-downloads 14 TIFFs if missing)
     if "bio_rupprecht2024" in args.suites:
         bio_dir = Path(args.data_dir) / "rupprecht2024"
-        if bio_dir.is_dir() and list(bio_dir.glob("*.tif")):
-            bio_res = run_rupprecht2024_validation(data_dir=str(bio_dir), max_files=(2 if args.mode == "smoke" else None))
-            results["suites"]["bio_rupprecht2024"] = {k: v for k, v in bio_res.items() if k != "recordings"}
-            print(
-                f"\n=== [bio_rupprecht2024] n={bio_res['num_recordings']} | "
-                f"Intact={bio_res['locked_frac_intact_mean']*100:.1f}% vs KO4(0.1x alpha)="
-                f"{bio_res['locked_frac_ko4_mean']*100:.1f}% (p={bio_res['p_ko4_vs_intact']:.2e}) ===",
-                flush=True,
-            )
+        if not bio_dir.is_dir() or not list(bio_dir.glob("*.tif")):
+            print(f"\n[bio_rupprecht2024] Downloading 14 Rupprecht 2024 TIFF recordings to {bio_dir} ...", flush=True)
+            datasets.download_rupprecht2024_recordings(str(bio_dir))
+        bio_res = run_rupprecht2024_validation(data_dir=str(bio_dir), max_files=(2 if args.mode == "smoke" else None))
+        results["suites"]["bio_rupprecht2024"] = {k: v for k, v in bio_res.items() if k != "recordings"}
+        print(
+            f"\n=== [bio_rupprecht2024] n={bio_res['num_recordings']} | "
+            f"Intact={bio_res['locked_frac_intact_mean']*100:.1f}% vs KO4(0.1x alpha)="
+            f"{bio_res['locked_frac_ko4_mean']*100:.1f}% (p={bio_res['p_ko4_vs_intact']:.2e}) ===",
+            flush=True,
+        )
 
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_json = out_dir / f"sdas_{args.mode}_results.json"
-    out_json.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    print(f"\nSaved SDAS results to {out_json}", flush=True)
+    out_json = _merge_and_save_results(Path(args.out_dir), args.mode, results)
+    print(f"\nSaved & merged SDAS results to {out_json}", flush=True)
     return 0
 
 

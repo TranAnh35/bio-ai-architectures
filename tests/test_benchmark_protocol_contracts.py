@@ -118,7 +118,7 @@ def test_single_unified_sdas_architecture() -> None:
     for legacy in ("DeepMGDANNet", "MGDANLayer", "TripartiteMGDANNet", "TransformerMGDANClassifier"):
         assert legacy not in src, f"Legacy architecture '{legacy}' leaked into runner.py"
     assert "SDASNet" in src
-    assert len(runner.ALL_SUITES) == 7
+    assert len(runner.ALL_SUITES) == 9
 
 
 def test_split_class_il_trains_all_tasks_nonzero_lr() -> None:
@@ -161,7 +161,7 @@ def test_benchmark_audit_fixes_pure_timing_memory_and_notebook_pin() -> None:
     assert mem["total_kb"] > 0.0 and mem["buffers_kb"] > 0.0
 
     nb = json.load((REPO_ROOT / "notebooks" / "sdas_colab_benchmarks.ipynb").open(encoding="utf-8"))
-    assert len(nb["cells"]) == 10
+    assert len(nb["cells"]) == 12
 
 
 def _load_baseline_fidelity_module():
@@ -335,3 +335,43 @@ def test_parameter_parity_matched_pairs() -> None:
     cbp = CBP(784, h_pm, 10, num_layers=2)
     rel_cbp = abs(cbp.memory_audit()["total_trainable"] - p_pm) / p_pm
     assert rel_cbp <= 0.05, f"2-layer CBP Permuted-MNIST param mismatch {rel_cbp*100:.1f}% > 5%"
+
+
+def test_runner_full_baseline_factories_and_json_merge_contract() -> None:
+    """Verify full-mode factories (incl. XdG max_tasks, ActiveDendrites, adapters), JSON merge, and downloader skip."""
+    import json
+    import tempfile
+    from src.sdas import datasets, runner
+    from src.sdas.models_baselines import DenseMLP, FlattenWrapper, MeanPoolWrapper
+
+    # 1. Full-mode Split Class-IL factories instantiate and forward cleanly (catches XdG num_tasks vs max_tasks bug)
+    x = torch.randn(4, 32)
+    for name, fn in runner._build_split_class_il_factories(32, 6, num_tasks=3, mode="full", d_model=32).items():
+        m = fn()
+        out = m(x)
+        assert out.shape == (4, 6), f"{name} returned wrong shape {tuple(out.shape)}"
+
+    # 2. Sequence & Flatten adapters preserve shape and delegate cleanly
+    mp = MeanPoolWrapper(DenseMLP(16, 24, 4, num_layers=2))
+    assert mp(torch.randn(3, 8, 16)).shape == (3, 4)
+    fw = FlattenWrapper(DenseMLP(36, 24, 4, num_layers=2))
+    assert fw(torch.randn(3, 3, 12)).shape == (3, 4)
+
+    # 3. _merge_and_save_results preserves prior suites instead of overwriting
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        base_meta = {"architecture": "SDAS", "mode": "quick", "commit": "abc", "device": "CPU", "seeds": [0]}
+        runner._merge_and_save_results(tmp_p, "quick", {**base_meta, "suites": {"static_iid": {"a": 1}}})
+        merged_p = runner._merge_and_save_results(tmp_p, "quick", {**base_meta, "suites": {"split_fmnist": {"b": 2}}})
+        merged = json.loads(merged_p.read_text(encoding="utf-8"))
+        assert set(merged["suites"].keys()) == {"static_iid", "split_fmnist"}
+        assert (tmp_p / "sdas_quick_static_iid.json").is_file()
+        assert (tmp_p / "sdas_quick_split_fmnist.json").is_file()
+
+        # 4. download_rupprecht2024_recordings skips already-present non-empty files offline
+        bio_tmp = tmp_p / "rupprecht"
+        bio_tmp.mkdir()
+        for idx in range(1, 3):
+            (bio_tmp / f"FOV_excerpt_recording_{idx:02d}.tif").write_bytes(b"II*\x00")
+        got_dir = datasets.download_rupprecht2024_recordings(str(bio_tmp), num_recordings=2)
+        assert got_dir == str(bio_tmp)

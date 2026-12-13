@@ -25,13 +25,19 @@ from .diagnostics import (
 from .models_baselines import ContinualModelBase
 
 
+def _is_analytic(model: ContinualModelBase) -> bool:
+    return isinstance(model, (CosineNCM, RanPAC, ACIL)) or isinstance(
+        getattr(model, "base", None), (CosineNCM, RanPAC, ACIL)
+    )
+
+
 def _train_step(
     model: ContinualModelBase,
     optimizer: torch.optim.Optimizer,
     xb: torch.Tensor,
     yb: torch.Tensor,
 ) -> torch.Tensor:
-    if isinstance(model, (CosineNCM, RanPAC, ACIL)):
+    if _is_analytic(model):
         return xb.new_zeros(())
     optimizer.zero_grad(set_to_none=True)
     # Pure forward pass: ZERO target leakage into routing (Lean F1) & ZERO per-step `.item()` GPU sync!
@@ -84,7 +90,7 @@ def eval_static_iid(
     optimizer = model.build_optimizer(lr=lr, weight_decay=1e-4, optimizer_type="adamw")
     n_tr = int(X_tr.shape[0])
     steps_per_epoch = max(1, (n_tr + batch_size - 1) // batch_size)
-    use_external_sched = (not isinstance(model, (CosineNCM, RanPAC, ACIL))) and (
+    use_external_sched = (not _is_analytic(model)) and (
         not getattr(model, "uses_endogenous_clock", False)
     )
     scheduler = (
@@ -195,7 +201,7 @@ def eval_split_class_il(
         n_t = int(Xt.shape[0])
         total_train_in_tasks += n_t
         steps_t = max(1, epochs_per_task * ((n_t + batch_size - 1) // batch_size))
-        use_external_sched = (not isinstance(model, (CosineNCM, RanPAC, ACIL))) and (
+        use_external_sched = (not _is_analytic(model)) and (
             not getattr(model, "uses_endogenous_clock", False)
         )
         for pg in optimizer.param_groups:
