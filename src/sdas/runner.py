@@ -1,7 +1,7 @@
 """Unified Benchmark Runner for SDAS (Superposed Dendrite-Astrocyte Syncytium).
 
 Runs full 4-axis Pareto benchmarks (ZERO `x_hat` shortcut, ZERO dataset truncation, frozen AuditStamp)
-across 9 multi-domain suites:
+across 9 multi-domain suites with Rich progress tracking and GPU acceleration:
   1. `static_iid`: Static IID across 3 domains (CIFAR-100 Vision, 20 Newsgroups NLP, UCI HAR Bio-Signal)
   2. `split_fmnist`: Replay-Free Split Fashion-MNIST (5 tasks x 2 classes, param-matched SOTA CL)
   3. `split_cifar100`: Replay-Free Split CIFAR-100 (10 tasks x 10 classes, param-matched SOTA CL)
@@ -19,9 +19,10 @@ import argparse
 import json
 import math
 import subprocess
+import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -51,6 +52,27 @@ from .models_baselines import (
 )
 from .syncytium import SDASNet
 
+try:
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.progress import (
+        BarColumn,
+        MofNCompleteColumn,
+        Progress,
+        SpinnerColumn,
+        TaskProgressColumn,
+        TextColumn,
+        TimeElapsedColumn,
+        TimeRemainingColumn,
+    )
+    from rich.table import Table
+
+    _HAS_RICH = True
+    _CONSOLE: Optional[Console] = Console(force_terminal=True)
+except ImportError:
+    _HAS_RICH = False
+    _CONSOLE = None
+
 ALL_SUITES = [
     "static_iid",
     "split_fmnist",
@@ -62,6 +84,129 @@ ALL_SUITES = [
     "ablation_suite",
     "bio_rupprecht2024",
 ]
+
+
+class _RunProgressLogger:
+    """Colab-safe & TTY-aware Rich progress tracker (live bar on TTY, throttled Rich lines on non-TTY)."""
+
+    def __init__(self, label: str, total: int, unit: str, metric_name: str, is_percent: bool = True) -> None:
+        self.label = label
+        self.total = max(1, int(total))
+        self.unit = unit
+        self.metric_name = metric_name
+        self.is_percent = is_percent
+        self._progress: Any = None
+        self._task_id: Any = None
+        self._use_live = bool(_HAS_RICH and _CONSOLE is not None and sys.stdout.isatty())
+        if self.total <= 10:
+            self._stride = 1
+        elif self.total <= 30:
+            self._stride = 5
+        else:
+            self._stride = max(1, self.total // 20)
+
+    def _fmt_metric(self, val: float) -> str:
+        if self.is_percent:
+            return f"{self.metric_name}={val * 100.0:5.1f}%"
+        return f"{self.metric_name}={val:.4f}"
+
+    def __enter__(self) -> "_RunProgressLogger":
+        if self._use_live:
+            self._progress = Progress(
+                SpinnerColumn(),
+                TextColumn("[bold cyan]{task.description}"),
+                BarColumn(bar_width=24),
+                MofNCompleteColumn(),
+                TaskProgressColumn(),
+                TextColumn("[yellow]{task.fields[metric]}"),
+                TimeElapsedColumn(),
+                TextColumn("ETA"),
+                TimeRemainingColumn(),
+                console=_CONSOLE,
+                transient=False,
+                refresh_per_second=4,
+            )
+            self._progress.__enter__()
+            self._task_id = self._progress.add_task(self.label, total=self.total, metric=f"{self.metric_name}=...")
+        return self
+
+    def update(self, step: int, total: int, metric_val: float, elapsed_s: float) -> None:
+        metric_str = self._fmt_metric(metric_val)
+        if self._use_live and self._progress is not None:
+            self._progress.update(self._task_id, completed=step, total=total, metric=metric_str)
+            return
+        if step == 1 or step == total or (step % self._stride == 0):
+            pct = 100.0 * step / max(1, total)
+            filled = int(round(16 * step / max(1, total)))
+            bar = "#" * filled + "-" * (16 - filled)
+            eta = (elapsed_s / max(1, step)) * max(0, total - step)
+            line = (
+                f"  [cyan]{self.label}[/cyan] [{bar}] {step}/{total} {self.unit} ({pct:5.1f}%) | "
+                f"[yellow]{metric_str}[/yellow] | {elapsed_s:5.1f}s (ETA {eta:4.1f}s)"
+            )
+            if _CONSOLE is not None:
+                _CONSOLE.print(line)
+            else:
+                print(
+                    f"  {self.label} [{bar}] {step}/{total} {self.unit} ({pct:5.1f}%) | "
+                    f"{metric_str} | {elapsed_s:5.1f}s (ETA {eta:4.1f}s)",
+                    flush=True,
+                )
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._use_live and self._progress is not None:
+            self._progress.__exit__(exc_type, exc, tb)
+
+
+def _log_suite_header(title: str) -> None:
+    if _CONSOLE is not None:
+        _CONSOLE.rule(f"[bold magenta]{title}[/bold magenta]")
+    else:
+        print(f"\n=== {title} ===", flush=True)
+
+
+def _print_suite_table(title: str, summary: Dict[str, Dict[str, Any]], metric_keys: List[str]) -> None:
+    primary = metric_keys[0]
+    secondary = metric_keys[1] if len(metric_keys) > 1 and metric_keys[1] in ("old_tasks_ret", "early_plasticity") else None
+    if _CONSOLE is None:
+        for name, agg in summary.items():
+            print(
+                f"  {name:26s} | {primary}={agg[f'{primary}_mean']*100:5.2f}±{agg[f'{primary}_std']*100:4.2f}% | "
+                f"ms={agg['ms_per_step_mean']:5.2f} | mem={agg['total_mem_kb_mean']:7.0f}KB | "
+                f"rank={agg['effective_rank_mean']:5.1f}",
+                flush=True,
+            )
+        return
+
+    tbl = Table(title=title, show_lines=False)
+    tbl.add_column("Model", style="bold")
+    tbl.add_column(primary, justify="right", style="green")
+    if secondary:
+        tbl.add_column(secondary, justify="right", style="cyan")
+    tbl.add_column("ms/step", justify="right")
+    tbl.add_column("Mem (KB)", justify="right")
+    tbl.add_column("EffRank", justify="right")
+    tbl.add_column("Params", justify="right")
+    tbl.add_column("OK", justify="center")
+
+    for name, agg in summary.items():
+        row = [
+            name,
+            f"{agg[f'{primary}_mean']*100:5.2f}±{agg[f'{primary}_std']*100:4.2f}%",
+        ]
+        if secondary:
+            row.append(f"{agg[f'{secondary}_mean']*100:5.2f}±{agg[f'{secondary}_std']*100:4.2f}%")
+        row.extend(
+            [
+                f"{agg['ms_per_step_mean']:5.2f}",
+                f"{agg['total_mem_kb_mean']:7.0f}",
+                f"{agg['effective_rank_mean']:5.1f}",
+                f"{agg['trainable_params']:,}",
+                "[green]OK[/green]" if (agg.get("coverage_ok") and agg.get("finite_ok")) else "[red]FAIL[/red]",
+            ]
+        )
+        tbl.add_row(*row)
+    _CONSOLE.print(tbl)
 
 
 def _git_short_sha() -> str:
@@ -100,36 +245,44 @@ def _agg(rows: List[Dict[str, Any]], keys: List[str]) -> Dict[str, Any]:
 def _run_models(
     suite_name: str,
     factories: Dict[str, Callable[[], torch.nn.Module]],
-    eval_fn: Callable[[torch.nn.Module, int, str], Dict[str, Any]],
+    eval_fn: Callable[[torch.nn.Module, int, str, Callable[[int, int, float, float], None]], Dict[str, Any]],
     metric_keys: List[str],
     seeds: List[int],
     device: torch.device,
+    total_steps: int,
+    unit: str,
+    metric_name: str,
+    is_percent: bool = True,
 ) -> Dict[str, Any]:
-    print(f"\n=== [{suite_name}] seeds={seeds} device={device} ===", flush=True)
+    _log_suite_header(f"{suite_name} | seeds={seeds} | device={device}")
     suite_out: Dict[str, Any] = {}
+    n_seeds = len(seeds)
     for name, fn in factories.items():
         t0 = time.perf_counter()
         rows: List[Dict[str, Any]] = []
-        for s in seeds:
+        for idx_s, s in enumerate(seeds):
             torch.manual_seed(s)
             if device.type == "cuda":
                 torch.cuda.manual_seed_all(s)
             model = fn().to(device)
-            res = eval_fn(model, s, name)
+            label = f"{name} (S{idx_s + 1}/{n_seeds})"
+            with _RunProgressLogger(label, total_steps, unit, metric_name, is_percent=is_percent) as prog:
+                res = eval_fn(model, s, name, prog.update)
             st = res["audit_stamp"]
             assert st.data_coverage_ok, f"{suite_name}/{name} seed={s} failed data_coverage_ok"
             assert st.finite_ok, f"{suite_name}/{name} seed={s} produced NaN/Inf"
             rows.append(res)
         agg = _agg(rows, metric_keys)
         suite_out[name] = agg
-        primary = metric_keys[0]
         dt = time.perf_counter() - t0
-        print(
-            f"  {name:26s} | {primary}={agg[f'{primary}_mean']*100:5.2f}±{agg[f'{primary}_std']*100:4.2f}% | "
-            f"ms={agg['ms_per_step_mean']:5.2f} | mem={agg['total_mem_kb_mean']:7.0f}KB | "
-            f"rank={agg['effective_rank_mean']:5.1f} | ({dt:.1f}s)",
-            flush=True,
-        )
+        primary = metric_keys[0]
+        if _CONSOLE is not None:
+            _CONSOLE.print(
+                f"  [green]DONE[/green] [bold]{name:26s}[/bold] | "
+                f"{primary}={agg[f'{primary}_mean']*100:5.2f}±{agg[f'{primary}_std']*100:4.2f}% | "
+                f"ms={agg['ms_per_step_mean']:5.2f} | mem={agg['total_mem_kb_mean']:7.0f}KB | ({dt:.1f}s)"
+            )
+    _print_suite_table(f"Summary — {suite_name}", suite_out, metric_keys)
     return suite_out
 
 
@@ -196,28 +349,56 @@ def _build_split_class_il_factories(
     return factories
 
 
+def _resolve_device(req: str) -> Tuple[torch.device, str]:
+    if req == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested (--device cuda) but no GPU is available.")
+        dev = torch.device("cuda")
+    elif req == "cpu":
+        dev = torch.device("cpu")
+    else:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if dev.type == "cuda":
+        props = torch.cuda.get_device_properties(0)
+        vram_gb = props.total_memory / (1024.0 ** 3)
+        return dev, f"CUDA: {props.name} ({vram_gb:.1f} GB VRAM)"
+    return dev, "CPU (no CUDA GPU detected)"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SDAS Unified 9-Suite Benchmark Runner.")
     parser.add_argument("--mode", choices=["smoke", "quick", "full"], default="quick")
     parser.add_argument("--seeds", type=int, default=None)
     parser.add_argument("--suites", nargs="+", default=ALL_SUITES)
+    parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--data_dir", type=str, default="data")
     parser.add_argument("--out_dir", type=str, default="research/sdas")
     args = parser.parse_args()
 
     n_seeds = args.seeds if args.seeds is not None else (1 if args.mode == "smoke" else 3)
     seeds = list(range(n_seeds))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dev_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+    device, dev_label = _resolve_device(args.device)
     results: Dict[str, Any] = {
         "architecture": "SDAS",
         "mode": args.mode,
         "commit": _git_short_sha(),
-        "device": dev_name,
+        "device": dev_label,
         "seeds": seeds,
         "suites": {},
     }
-    print(f"SDAS Runner | mode={args.mode} | commit={results['commit']} | device={dev_name} | seeds={seeds}", flush=True)
+    if _CONSOLE is not None:
+        dev_style = "bold green" if device.type == "cuda" else "bold yellow"
+        _CONSOLE.print(
+            Panel.fit(
+                f"[bold]Architecture:[/bold] SDAS (Superposed Dendrite-Astrocyte Syncytium)\n"
+                f"[bold]Device:[/bold] [{dev_style}]{dev_label}[/{dev_style}]\n"
+                f"[bold]Mode:[/bold] {args.mode} | [bold]Seeds:[/bold] {seeds} | [bold]Commit:[/bold] {results['commit']}\n"
+                f"[bold]Suites:[/bold] {', '.join(args.suites)}",
+                title="[bold magenta]SDAS Benchmark Runner[/bold magenta]",
+            )
+        )
+    else:
+        print(f"SDAS Runner | mode={args.mode} | commit={results['commit']} | device={dev_label} | seeds={seeds}", flush=True)
 
     # 1. Static IID (3 domains: Vision CIFAR-100, NLP 20NG, Bio-Signal UCI HAR)
     if "static_iid" in args.suites:
@@ -239,10 +420,16 @@ def main() -> int:
                 ),
                 "SDAS_wo_Cons(M=16)": lambda: SDASNet(512, 256, 100, num_layers=2, num_astrocytes=16, tau=50.0, alpha=0.0),
             },
-            lambda m, _s, _n: protocols.eval_static_iid(m, Z_tr, y_tr, Z_te, y_te, epochs=ep, batch_size=128, lr=2e-3, device=device),
+            lambda m, _s, _n, cb: protocols.eval_static_iid(
+                m, Z_tr, y_tr, Z_te, y_te, epochs=ep, batch_size=128, lr=2e-3, device=device, progress_cb=cb
+            ),
             iid_keys,
             seeds,
             device,
+            total_steps=ep,
+            unit="ep",
+            metric_name="loss",
+            is_percent=False,
         )
 
         # 1b. NLP 20 Newsgroups
@@ -257,10 +444,16 @@ def main() -> int:
                 "DenseMLP(Pool)": lambda: MeanPoolWrapper(DenseMLP(128, h_nlp, 20, num_layers=2)),
                 "SDAS_Full(Pool,M=16)": lambda: MeanPoolWrapper(sdas_nlp()),
             },
-            lambda m, _s, _n: protocols.eval_static_iid(m, Xn_tr, yn_tr, Xn_te, yn_te, epochs=ep, batch_size=128, lr=2e-3, device=device),
+            lambda m, _s, _n, cb: protocols.eval_static_iid(
+                m, Xn_tr, yn_tr, Xn_te, yn_te, epochs=ep, batch_size=128, lr=2e-3, device=device, progress_cb=cb
+            ),
             iid_keys,
             seeds,
             device,
+            total_steps=ep,
+            unit="ep",
+            metric_name="loss",
+            is_percent=False,
         )
 
         # 1c. Bio-Signal UCI HAR
@@ -274,10 +467,16 @@ def main() -> int:
                 "DenseMLP(Flat)": lambda: FlattenWrapper(DenseMLP(9 * 128, h_har, 6, num_layers=2)),
                 "SDAS_Full(M=16)": sdas_har,
             },
-            lambda m, _s, _n: protocols.eval_static_iid(m, Xh_tr, yh_tr, Xh_te, yh_te, epochs=ep, batch_size=128, lr=2e-3, device=device),
+            lambda m, _s, _n, cb: protocols.eval_static_iid(
+                m, Xh_tr, yh_tr, Xh_te, yh_te, epochs=ep, batch_size=128, lr=2e-3, device=device, progress_cb=cb
+            ),
             iid_keys,
             seeds,
             device,
+            total_steps=ep,
+            unit="ep",
+            metric_name="loss",
+            is_percent=False,
         )
         results["suites"]["static_iid"] = iid_out
 
@@ -292,10 +491,10 @@ def main() -> int:
             results["suites"]["split_fmnist"] = _run_models(
                 "split_fmnist",
                 factories,
-                lambda m, _s, n: protocols.eval_split_class_il(
+                lambda m, _s, n, cb: protocols.eval_split_class_il(
                     m, Xf_tr, yf_tr, Xf_te, yf_te, num_tasks=5, classes_per_task=2,
                     epochs_per_task=ep, batch_size=128, lr=2e-3, device=device,
-                    allow_task_id_eval=("XdG" in n),
+                    progress_cb=cb, allow_task_id_eval=("XdG" in n),
                 ),
                 [
                     "class_il_avg", "old_tasks_ret", "last_task_acc", "aia",
@@ -303,6 +502,10 @@ def main() -> int:
                 ],
                 seeds,
                 device,
+                total_steps=5,
+                unit="task",
+                metric_name="task_acc",
+                is_percent=True,
             )
 
         if "streaming_fmnist" in args.suites:
@@ -321,9 +524,9 @@ def main() -> int:
             results["suites"]["streaming_fmnist"] = _run_models(
                 "streaming_fmnist",
                 factories,
-                lambda m, _s, _n: protocols.eval_boundary_free_stream(
+                lambda m, _s, _n, cb: protocols.eval_boundary_free_stream(
                     m, Xf_tr, yf_tr, Xf_te, yf_te, num_segments=5, classes_per_segment=2,
-                    blurry_frac=0.25, epochs_per_segment=ep, batch_size=128, lr=2e-3, device=device,
+                    blurry_frac=0.25, epochs_per_segment=ep, batch_size=128, lr=2e-3, device=device, progress_cb=cb,
                 ),
                 [
                     "class_il_avg", "old_tasks_ret", "last_task_acc",
@@ -331,6 +534,10 @@ def main() -> int:
                 ],
                 seeds,
                 device,
+                total_steps=5,
+                unit="seg",
+                metric_name="acc",
+                is_percent=True,
             )
 
         if "ablation_suite" in args.suites:
@@ -351,13 +558,17 @@ def main() -> int:
             results["suites"]["ablation_suite"] = _run_models(
                 "ablation_suite",
                 factories,
-                lambda m, _s, _n: protocols.eval_split_class_il(
+                lambda m, _s, _n, cb: protocols.eval_split_class_il(
                     m, Xf_tr, yf_tr, Xf_te, yf_te, num_tasks=5, classes_per_task=2,
-                    epochs_per_task=ep, batch_size=128, lr=2e-3, device=device,
+                    epochs_per_task=ep, batch_size=128, lr=2e-3, device=device, progress_cb=cb,
                 ),
                 ["class_il_avg", "old_tasks_ret", "ms_per_step", "total_mem_kb", "effective_rank"],
                 seeds,
                 device,
+                total_steps=5,
+                unit="task",
+                metric_name="task_acc",
+                is_percent=True,
             )
 
     # 3. Split CIFAR-100 (10 x 10)
@@ -368,14 +579,18 @@ def main() -> int:
         results["suites"]["split_cifar100"] = _run_models(
             "split_cifar100",
             factories,
-            lambda m, _s, n: protocols.eval_split_class_il(
+            lambda m, _s, n, cb: protocols.eval_split_class_il(
                 m, Z_tr, y_tr, Z_te, y_te, num_tasks=10, classes_per_task=10,
                 epochs_per_task=ep, batch_size=128, lr=2e-3, device=device,
-                allow_task_id_eval=("XdG" in n),
+                progress_cb=cb, allow_task_id_eval=("XdG" in n),
             ),
             ["class_il_avg", "old_tasks_ret", "aia", "ms_per_step", "total_mem_kb", "effective_rank"],
             seeds,
             device,
+            total_steps=10,
+            unit="task",
+            metric_name="task_acc",
+            is_percent=True,
         )
 
     # 4. Split 20 Newsgroups (5 x 4, 3D sequences)
@@ -396,13 +611,17 @@ def main() -> int:
         results["suites"]["nlp_20ng"] = _run_models(
             "nlp_20ng",
             factories,
-            lambda m, _s, _n: protocols.eval_split_class_il(
+            lambda m, _s, _n, cb: protocols.eval_split_class_il(
                 m, Xn_tr, yn_tr, Xn_te, yn_te, num_tasks=5, classes_per_task=4,
-                epochs_per_task=ep, batch_size=128, lr=2e-3, device=device,
+                epochs_per_task=ep, batch_size=128, lr=2e-3, device=device, progress_cb=cb,
             ),
             ["class_il_avg", "old_tasks_ret", "aia", "ms_per_step", "total_mem_kb", "effective_rank"],
             seeds,
             device,
+            total_steps=5,
+            unit="task",
+            metric_name="task_acc",
+            is_percent=True,
         )
 
     # 5. Split UCI HAR (3 x 2, 9x128 inertial bio-signals)
@@ -422,13 +641,17 @@ def main() -> int:
         results["suites"]["biosignal_har"] = _run_models(
             "biosignal_har",
             factories,
-            lambda m, _s, _n: protocols.eval_split_class_il(
+            lambda m, _s, _n, cb: protocols.eval_split_class_il(
                 m, Xh_tr, yh_tr, Xh_te, yh_te, num_tasks=3, classes_per_task=2,
-                epochs_per_task=ep, batch_size=128, lr=2e-3, device=device,
+                epochs_per_task=ep, batch_size=128, lr=2e-3, device=device, progress_cb=cb,
             ),
             ["class_il_avg", "old_tasks_ret", "aia", "ms_per_step", "total_mem_kb", "effective_rank"],
             seeds,
             device,
+            total_steps=3,
+            unit="task",
+            metric_name="task_acc",
+            is_percent=True,
         )
 
     # 7. Permuted MNIST (Loss of Plasticity — Dohare Nature 2024: 200 tasks in full)
@@ -449,32 +672,44 @@ def main() -> int:
         results["suites"]["permuted_mnist"] = _run_models(
             "permuted_mnist",
             factories,
-            lambda m, s, _n: protocols.eval_plasticity_stress(
+            lambda m, s, _n, cb: protocols.eval_plasticity_stress(
                 m, Xm_tr, ym_tr, Xm_te, ym_te, perms=perms_by_seed[s], epochs_per_task=1,
-                batch_size=128, lr=1e-2, device=device, optimizer_type="adam",
+                batch_size=128, lr=1e-2, device=device, optimizer_type="adam", progress_cb=cb,
             ),
             ["late_plasticity", "early_plasticity", "plasticity_drop", "ms_per_step", "total_mem_kb", "effective_rank"],
             seeds,
             device,
+            total_steps=n_tasks,
+            unit="task",
+            metric_name="task_acc",
+            is_percent=True,
         )
 
     # 9. Stage 5 Bio Validation (Rupprecht 2024 — auto-downloads 14 TIFFs if missing)
     if "bio_rupprecht2024" in args.suites:
+        _log_suite_header("bio_rupprecht2024 | Stage 5 Real 2-Photon Bio Validation")
         bio_dir = Path(args.data_dir) / "rupprecht2024"
         if not bio_dir.is_dir() or not list(bio_dir.glob("*.tif")):
-            print(f"\n[bio_rupprecht2024] Downloading 14 Rupprecht 2024 TIFF recordings to {bio_dir} ...", flush=True)
+            print(f"[bio_rupprecht2024] Downloading 14 Rupprecht 2024 TIFF recordings to {bio_dir} ...", flush=True)
             datasets.download_rupprecht2024_recordings(str(bio_dir))
         bio_res = run_rupprecht2024_validation(data_dir=str(bio_dir), max_files=(2 if args.mode == "smoke" else None))
         results["suites"]["bio_rupprecht2024"] = {k: v for k, v in bio_res.items() if k != "recordings"}
-        print(
-            f"\n=== [bio_rupprecht2024] n={bio_res['num_recordings']} | "
-            f"Intact={bio_res['locked_frac_intact_mean']*100:.1f}% vs KO4(0.1x alpha)="
-            f"{bio_res['locked_frac_ko4_mean']*100:.1f}% (p={bio_res['p_ko4_vs_intact']:.2e}) ===",
-            flush=True,
+        summary_msg = (
+            f"Recordings: {bio_res['num_recordings']} | "
+            f"Intact (a=25): {bio_res['locked_frac_intact_mean']*100:.1f}% vs "
+            f"IP3R2-KO (a=2.5): {bio_res['locked_frac_ko4_mean']*100:.1f}% "
+            f"(p = {bio_res['p_ko4_vs_intact']:.2e})"
         )
+        if _CONSOLE is not None:
+            _CONSOLE.print(Panel.fit(summary_msg, title="[bold green]Stage 5 Bio Validation[/bold green]"))
+        else:
+            print(f"\n=== [bio_rupprecht2024] {summary_msg} ===", flush=True)
 
     out_json = _merge_and_save_results(Path(args.out_dir), args.mode, results)
-    print(f"\nSaved & merged SDAS results to {out_json}", flush=True)
+    if _CONSOLE is not None:
+        _CONSOLE.print(f"\n[bold green]Saved & merged SDAS results -> {out_json}[/bold green]")
+    else:
+        print(f"\nSaved & merged SDAS results to {out_json}", flush=True)
     return 0
 
 
