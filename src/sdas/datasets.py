@@ -10,16 +10,31 @@ from __future__ import annotations
 
 import os
 import re
+import time
 import urllib.request
 import zipfile
 from collections import Counter
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 from torchvision import datasets, models as tv_models, transforms
+
+try:
+    from rich.console import Console
+
+    _DATA_CONSOLE: Optional[Console] = Console(force_terminal=True)
+except ImportError:
+    _DATA_CONSOLE = None
+
+
+def _log_data(msg: str) -> None:
+    if _DATA_CONSOLE is not None:
+        _DATA_CONSOLE.print(f"[bold blue][dataset][/bold blue] {msg}")
+    else:
+        print(f"[dataset] {msg}", flush=True)
 
 UCI_HAR_URL = "https://archive.ics.uci.edu/ml/machine-learning-databases/00240/UCI%20HAR%20Dataset.zip"
 RUPPRECHT2024_BASE_URL = (
@@ -38,18 +53,27 @@ def load_flat_dataset(
     name: str, data_dir: str, device: torch.device
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Load 100% of MNIST or Fashion-MNIST as standardized flat [N, 784] float32 tensors."""
+    t0 = time.perf_counter()
     cls = datasets.MNIST if name == "mnist" else datasets.FashionMNIST
+    label = "MNIST" if name == "mnist" else "Fashion-MNIST"
+    raw_dir = os.path.join(data_dir, cls.__name__, "raw")
+    if os.path.isdir(raw_dir):
+        _log_data(f"Loading cached {label} from {data_dir} ...")
+    else:
+        _log_data(f"Downloading {label} into {data_dir} (one-time download) ...")
     tr = cls(root=data_dir, train=True, download=True)
     te = cls(root=data_dir, train=False, download=True)
     X_tr = tr.data.float().view(-1, 784) / 255.0
     X_te = te.data.float().view(-1, 784) / 255.0
     mean, std = X_tr.mean(), X_tr.std().clamp(min=1e-6)
-    return (
+    out = (
         ((X_tr - mean) / std).to(device),
         tr.targets.long().to(device),
         ((X_te - mean) / std).to(device),
         te.targets.long().to(device),
     )
+    _log_data(f"Ready {label} (train={len(X_tr)}, test={len(X_te)}) in {time.perf_counter() - t0:.1f}s")
+    return out
 
 
 def load_cifar100_raw_datasets(data_dir: str, image_size: int = 224):
@@ -70,12 +94,15 @@ def load_cifar100_features(
     data_dir: str, backbone_name: str = "resnet18", device: torch.device = torch.device("cpu")
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Extract and cache 100% CIFAR-100 (50k/10k) features from frozen pretrained ResNet-18 or ViT-B/16."""
+    t0 = time.perf_counter()
     os.makedirs(data_dir, exist_ok=True)
     cache_path = os.path.join(data_dir, f"cifar100_{backbone_name}_features.pt")
     if os.path.exists(cache_path):
         blob = torch.load(cache_path, map_location="cpu", weights_only=True)
+        _log_data(f"Loaded cached CIFAR-100 ({backbone_name}) from {cache_path} in {time.perf_counter() - t0:.1f}s")
         return blob["Z_tr"].to(device), blob["y_tr"].to(device), blob["Z_te"].to(device), blob["y_te"].to(device)
 
+    _log_data(f"Downloading CIFAR-100 & {backbone_name} weights (one-time feature extraction) ...")
     ds_tr, ds_te = load_cifar100_raw_datasets(data_dir, image_size=224)
     if backbone_name == "vit_b_16":
         backbone = tv_models.vit_b_16(weights=tv_models.ViT_B_16_Weights.DEFAULT)
@@ -86,17 +113,22 @@ def load_cifar100_features(
     backbone = backbone.to(device).eval()
 
     @torch.no_grad()
-    def _extract(ds) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _extract(ds, split_name: str) -> Tuple[torch.Tensor, torch.Tensor]:
         loader = DataLoader(ds, batch_size=256, shuffle=False, num_workers=2, pin_memory=(device.type == "cuda"))
+        n_batches = len(loader)
+        stride = max(1, n_batches // 5)
         zs, ys = [], []
-        for xb, yb in loader:
+        for b_idx, (xb, yb) in enumerate(loader, start=1):
             zs.append(backbone(xb.to(device, non_blocking=True)).cpu())
             ys.append(yb)
+            if b_idx == 1 or b_idx == n_batches or (b_idx % stride == 0):
+                _log_data(f"Extracting CIFAR-100 {split_name} ({backbone_name}): batch {b_idx}/{n_batches} ({100.0 * b_idx / n_batches:.0f}%)")
         return torch.cat(zs, dim=0), torch.cat(ys, dim=0)
 
-    Z_tr, y_tr = _extract(ds_tr)
-    Z_te, y_te = _extract(ds_te)
+    Z_tr, y_tr = _extract(ds_tr, "train")
+    Z_te, y_te = _extract(ds_te, "test")
     torch.save({"Z_tr": Z_tr, "y_tr": y_tr, "Z_te": Z_te, "y_te": y_te}, cache_path)
+    _log_data(f"Saved CIFAR-100 ({backbone_name}) cache -> {cache_path} in {time.perf_counter() - t0:.1f}s")
     return Z_tr.to(device), y_tr.to(device), Z_te.to(device), y_te.to(device)
 
 
@@ -112,18 +144,22 @@ def load_20newsgroups_sequences(
     Vocabulary and PPMI-SVD word embeddings are fit strictly on training text (zero label/test leakage),
     plus deterministic sinusoidal positional encoding on non-PAD tokens.
     """
+    t0 = time.perf_counter()
     os.makedirs(data_dir, exist_ok=True)
     cache_path = os.path.join(data_dir, f"20ng_ppmi_v{vocab_size}_L{seq_len}_d{d_model}.pt")
     if os.path.exists(cache_path):
         blob = torch.load(cache_path, map_location="cpu", weights_only=True)
+        _log_data(f"Loaded cached 20 Newsgroups from {cache_path} in {time.perf_counter() - t0:.1f}s")
         return blob["X_tr"].to(device), blob["y_tr"].to(device), blob["X_te"].to(device), blob["y_te"].to(device)
 
+    _log_data("Fetching 20 Newsgroups corpus & fitting PPMI-SVD embeddings (one-time cache) ...")
     from scipy import sparse
     from sklearn.datasets import fetch_20newsgroups
     from sklearn.utils.extmath import randomized_svd
 
     tr = fetch_20newsgroups(subset="train", remove=("headers", "footers", "quotes"))
     te = fetch_20newsgroups(subset="test", remove=("headers", "footers", "quotes"))
+    _log_data(f"Tokenizing & building PPMI matrix (train={len(tr.data)}, test={len(te.data)}) ...")
     tok_re = re.compile(r"[a-zA-Z]{2,}")
 
     counts: Counter[str] = Counter()
@@ -169,6 +205,7 @@ def load_20newsgroups_sequences(
             cols.append(wj)
             vals.append(pmi)
     ppmi = sparse.csr_matrix((vals, (rows, cols)), shape=(vocab_size, vocab_size), dtype=np.float32)
+    _log_data(f"Running randomized SVD (d_model={d_model}) for 20 Newsgroups ...")
     u, s, _ = randomized_svd(ppmi, n_components=d_model, n_iter=3, random_state=2026)
     emb_np = (u * np.sqrt(np.maximum(s, 0.0))).astype(np.float32)
     norms = np.linalg.norm(emb_np, axis=1, keepdims=True)
@@ -191,6 +228,7 @@ def load_20newsgroups_sequences(
     y_tr = torch.tensor(tr.target, dtype=torch.long)
     y_te = torch.tensor(te.target, dtype=torch.long)
     torch.save({"X_tr": X_tr, "y_tr": y_tr, "X_te": X_te, "y_te": y_te}, cache_path)
+    _log_data(f"Saved 20 Newsgroups cache -> {cache_path} in {time.perf_counter() - t0:.1f}s")
     return X_tr.to(device), y_tr.to(device), X_te.to(device), y_te.to(device)
 
 
@@ -206,17 +244,30 @@ def load_uci_har_raw(
     data_dir: str, device: torch.device = torch.device("cpu")
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Load 100% UCI HAR raw wearable inertial signals [N, 9, 128] (7,352 train / 2,947 test)."""
+    t0 = time.perf_counter()
     os.makedirs(data_dir, exist_ok=True)
     cache_path = os.path.join(data_dir, "uci_har_raw_9x128.pt")
     if os.path.exists(cache_path):
         blob = torch.load(cache_path, map_location="cpu", weights_only=True)
+        _log_data(f"Loaded cached UCI HAR from {cache_path} in {time.perf_counter() - t0:.1f}s")
         return blob["X_tr"].to(device), blob["y_tr"].to(device), blob["X_te"].to(device), blob["y_te"].to(device)
 
     zip_path = os.path.join(data_dir, "UCI_HAR_Dataset.zip")
     extract_root = os.path.join(data_dir, "uci_har_raw")
     if not os.path.exists(os.path.join(extract_root, "UCI HAR Dataset")):
         if not os.path.exists(zip_path):
-            urllib.request.urlretrieve(UCI_HAR_URL, zip_path)
+            _log_data(f"Downloading UCI HAR Dataset (~61 MB) -> {zip_path} ...")
+            last_pct = [-1]
+
+            def _reporthook(blocks: int, block_size: int, total_size: int) -> None:
+                if total_size > 0:
+                    pct = min(100, int(100 * blocks * block_size / total_size))
+                    if pct >= last_pct[0] + 20 or pct == 100:
+                        last_pct[0] = pct
+                        _log_data(f"UCI HAR download: {pct}%")
+
+            urllib.request.urlretrieve(UCI_HAR_URL, zip_path, reporthook=_reporthook)
+        _log_data("Extracting & parsing UCI HAR 9x128 inertial signals ...")
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(extract_root)
 
@@ -227,6 +278,7 @@ def load_uci_har_raw(
     X_tr = (X_tr - mean) / std
     X_te = (X_te - mean) / std
     torch.save({"X_tr": X_tr, "y_tr": y_tr, "X_te": X_te, "y_te": y_te}, cache_path)
+    _log_data(f"Saved UCI HAR cache -> {cache_path} in {time.perf_counter() - t0:.1f}s")
     return X_tr.to(device), y_tr.to(device), X_te.to(device), y_te.to(device)
 
 
@@ -235,10 +287,22 @@ def download_rupprecht2024_recordings(
     num_recordings: int = RUPPRECHT2024_NUM_RECORDINGS,
 ) -> str:
     """Download the 14 real 2-photon astrocyte Ca2+ TIFF recordings from Rupprecht et al. (2024)."""
+    t0 = time.perf_counter()
     os.makedirs(data_dir, exist_ok=True)
-    for idx in range(1, num_recordings + 1):
+    missing = [
+        idx
+        for idx in range(1, num_recordings + 1)
+        if not os.path.exists(os.path.join(data_dir, f"FOV_excerpt_recording_{idx:02d}.tif"))
+        or os.path.getsize(os.path.join(data_dir, f"FOV_excerpt_recording_{idx:02d}.tif")) == 0
+    ]
+    if not missing:
+        _log_data(f"Rupprecht 2024 cache ready ({num_recordings}/{num_recordings} TIFFs in {data_dir})")
+        return data_dir
+    _log_data(f"Downloading {len(missing)}/{num_recordings} Rupprecht 2024 2-photon TIFFs -> {data_dir} ...")
+    for idx in missing:
         fname = f"FOV_excerpt_recording_{idx:02d}.tif"
         dst = os.path.join(data_dir, fname)
-        if not os.path.exists(dst) or os.path.getsize(dst) == 0:
-            urllib.request.urlretrieve(f"{RUPPRECHT2024_BASE_URL}/{fname}", dst)
+        _log_data(f"Downloading Rupprecht 2024 TIFF {idx}/{num_recordings}: {fname}")
+        urllib.request.urlretrieve(f"{RUPPRECHT2024_BASE_URL}/{fname}", dst)
+    _log_data(f"Finished Rupprecht 2024 download ({num_recordings} TIFFs) in {time.perf_counter() - t0:.1f}s")
     return data_dir
