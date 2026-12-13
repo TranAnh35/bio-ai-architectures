@@ -6,8 +6,8 @@
 
 ## 1. Trạng thái Hiện tại
 
-- **Mốc hiện tại:** Hoàn tất **Mốc 3 (Zero-Shortcut Survival Benchmarks, 3 seeds trên RTX 3050)** — đang dừng tại **Go/No-Go Gate Mốc 3** chờ người dùng đánh giá bảng kết quả trung thực (bên dưới) trước khi quyết định bước tiếp theo.
-- **Kết quả thô JSON:** `research/candidate1_dendritic_astrocyte/p3_milestone3_results.json` (commit `afb3820`, 100% `coverage_ok` & `finite_ok`).
+- **Mốc hiện tại:** Hoàn tất **Mốc 4A (ADR #4 — Online `1/tau` WP+TP Fusion & Vectorized Batch-Active CE, 3 seeds trên RTX 3050 + Stage 5 `rupprecht2024`)**.
+- **Kết quả thô JSON:** `research/candidate1_dendritic_astrocyte/p3_milestone4_results.json` (100% `coverage_ok` & `finite_ok`, 0 `x_hat` shortcut, 0 `on_task_end`).
 
 ---
 
@@ -127,3 +127,17 @@
   - `C1_Dense_CosHead` vs `C1_P3_CosHead`: CIL `19.94%` vs `20.82%` | TIL `68.02%` vs **`98.39%`**.
   - `C2_Dense_ProtoTP` vs `C2_P3_ProtoTP` (`+10 KB` EMA prototype trên ẩn `h`): CIL **`19.95%` vs `63.91%` (`+43.96%`)** | TIL `69.99%` vs `96.24%`.
   - `C3_Dense_BatchCE+Proto` vs `C3_P3_BatchCE+Proto`: CIL **`21.16%` vs `68.59%` (`+47.43%`)** | TIL `95.19%` vs **`97.28%`** | VRAM **`3,449 KB`** (nhỏ hơn `DenseMLP 4,234 KB` và nhỏ hơn `11.4×` so với `ACIL 39,280 KB`).
+
+### Mốc 4A — ADR #4 Online WP+TP Fusion (3 seeds `[0, 1, 2]`, RTX 3050, ZERO `x_hat`, ZERO `on_task_end`)
+
+#### A. Điểm yếu & Thất bại (Báo cáo trước)
+1. **Permuted MNIST (20 tasks × 1 ep):** `P3_Full(M=16)` tụt `-2.34%` so với Mốc 3 (`96.70% → 94.36 ± 0.19%`) do `proto` mang dư âm hoán vị cũ trên cùng 10 nhãn `0..9`.
+2. **Static CIFAR-100 (10 ep):** `P3_Full(M=16) = 66.64 ± 0.43%` (`-2.55%` so với `DenseMLP 69.19%`), trong khi `P3_wo_Mod = 37.18 ± 0.60%` (`-29.46%`).
+3. **Stage 5 `bio_rupprecht2024` (14 phim 2-photon thật):** `Intact lock = 52.7%` vs `KO4 (0.1x input scale) = 51.8%` (`p = 0.916`) — không phân biệt được nhân thang đo đầu vào `0.1x` do `_rms_norm(x)` + `e/sum(e)` bất biến thang đo tuyệt đối (cần mô phỏng KO4 bằng suy giảm độ nhạy astrocyte `alpha`/`1/tau`).
+
+#### B. Điểm thắng Rõ ràng (3 seeds, VRAM thấp hơn DenseMLP)
+1. **Split Fashion-MNIST (5 tasks × 2 classes, zero `x_hat`, zero `on_task_end`):**
+   - **`P3_Full(M=32, a=50) = 62.95 ± 3.53%`** (`3,449 KB`, `EffRank = 104.0`) — thắng `DenseMLP (19.94%)` **`+43.01%`**, thắng `OnlineEWC (19.95%)` **`+43.00%`**, và **thắng đối chứng công bằng `DenseMLP_TP (31.86 ± 2.46%)` tới `+31.09%`**!
+   - Mọi ablation đều dương rõ rệt: `P3_wo_TP = 28.97% (-33.98%)`, `P3_wo_Cons = 40.50% (-22.45%)`, `P3_wo_Mod = 61.20% (-1.75%)`.
+2. **Boundary-Free Streaming FMNIST (5 segs × 3 ep):**
+   - **`P3_Full(M=32, a=50) = 85.94 ± 0.20%`** (`3,449 KB`) — thắng `DenseMLP (84.07%)` (`+1.87%`), `DenseMLP_TP (84.63%)` (`+1.31%`), `P3_wo_TP (85.62%)`, bám sát `ACIL(2048) (86.19%)` (`-0.25%`) với **ít hơn 11.4× VRAM** và nhanh hơn `1.5×`.

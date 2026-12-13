@@ -322,6 +322,46 @@ def test_layer4_unconfounded_ablation_and_protocol_contracts() -> None:
     assert res_st["audit_stamp"].finite_ok is True
 
 
+def test_layer4b_p3_wp_tp_fusion_zero_sync_and_batch_active_ce() -> None:
+    """Layer 4b (ADR #4): Vectorized Batch-Active CE matches torch.unique & zero-grad on absent classes."""
+    torch.manual_seed(406)
+    net = P3Net(d_in=12, d_model=16, d_out=6, num_layers=2, num_astrocytes=4, tau=20.0, alpha=10.0, use_tp_readout=True)
+    x = torch.randn(8, 12)
+    y = torch.tensor([0, 1, 0, 1, 0, 1, 0, 1], dtype=torch.long)  # classes 2..5 absent
+
+    logits = net(x)
+    loss_vec = net.compute_task_loss(logits, y)
+    # Reference via torch.unique + index_select
+    present = torch.unique(y)
+    sub = logits.index_select(dim=1, index=present)
+    local_y = (y.unsqueeze(1) == present.unsqueeze(0)).long().argmax(dim=1)
+    loss_ref = F.cross_entropy(sub, local_y)
+    assert torch.allclose(loss_vec, loss_ref, atol=1e-6)
+
+    loss_vec.backward()
+    w_out_grad = net.layers[-1].W.grad
+    assert w_out_grad is not None
+    # Absent class rows 2..5 must receive exact zero gradient
+    assert torch.allclose(w_out_grad[2:], torch.zeros_like(w_out_grad[2:]), atol=1e-7)
+    assert float(w_out_grad[:2].abs().sum().item()) > 0.0
+
+    # Verify online 1/tau prototype update on second batch
+    p_before = net.proto.clone()
+    x2 = torch.randn(6, 12)
+    y2 = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.long)
+    logits2 = net(x2)
+    h2 = F.normalize(net.get_last_hidden(), dim=-1, eps=1e-6)
+    _ = net.compute_task_loss(logits2, y2)
+    expected_p0 = (1.0 - 1.0 / 20.0) * p_before[0] + (1.0 / 20.0) * h2[:3].mean(dim=0)
+    assert torch.allclose(net.proto[0], expected_p0, atol=1e-6)
+    assert torch.equal(net.proto[2:], torch.zeros_like(net.proto[2:]))
+
+    # Verify use_tp_readout=False uses standard global CE cleanly
+    net_notp = P3Net(d_in=12, d_model=16, d_out=6, num_layers=2, num_astrocytes=4, use_tp_readout=False)
+    l_nt = net_notp(x)
+    assert torch.allclose(net_notp.compute_task_loss(l_nt, y), F.cross_entropy(l_nt, y), atol=1e-7)
+
+
 def test_layer5_micro_regression_and_bio_trace_response() -> None:
     """Layer 5: Realistic shared-background 2-task Class-IL (AdamW) + AR(1)/Rupprecht2024 bio-trace check."""
     torch.manual_seed(505)

@@ -75,6 +75,20 @@ $$R = \hat{X} (U^{(l)})^\top \in \mathbb{R}^{B \times M}, \qquad e_m = \frac{1}{
 
 ---
 
+### (Eq. 4) Online Boundary-Free WP + TP Fusion & Batch-Active Local Loss (ADR #4 — 0 tham số vật lý mới)
+
+Để giải đồng thời **WP** (Within-Task Prediction) và **TP** (Inter-Task OOD Calibration, khớp định lý Lean `P3_1_inter_task_logit_bias_impossibility`) mà **không dùng shortcut `x_hat`, không dùng replay, không cần `on_task_end`**:
+
+1. **Trạng thái nguyên mẫu ẩn trực tuyến $\mu \in \mathbb{R}^{C \times d_{\text{model}}}$ (`+10 KB` cho 10×256, dùng chính hằng thời gian `1/tau` của P3):**
+   Với các lớp $c \in S_b$ xuất hiện trong mini-batch hiện tại (lấy trực tiếp từ `targets`, không dùng `task_id`):
+   $$\mu_c \leftarrow \left(1 - \frac{1}{\tau}\right)\mu_c + \frac{1}{\tau}\,\overline{\hat{h}}_c \qquad \big(\hat{h} = \text{normalize}(h),\; \text{khởi tạo trực tiếp lần đầu thấy } c\big)$$
+2. **Batch-Active Local Cross-Entropy (vectorized 100%, zero `.item()` sync, không đẩy gradient âm vô căn cứ lên lớp vắng mặt):**
+   $$\mathcal{L}_{\text{local}} = \text{CE}\big(\text{mask}_{S_b}(\text{logits}),\, y\big)$$
+3. **Hợp nhất chuẩn hóa WP + TP lúc `eval()` (`use_tp_readout=True`):**
+   $$\text{score}(x) = \tfrac{1}{2}\,\text{zscore}\big(\text{WP}(x)\big) + \tfrac{1}{2}\,\text{zscore}\big(\hat{h}(x)\hat{\mu}^\top\big)$$
+
+---
+
 ## 3. Whitelist Tham số Đóng băng (`P3Layer.__init__`)
 
 > **Cơ chế ép bằng máy (Milestone 2):** Unit test trong `tests/test_repo_guardrails.py` dùng `inspect.signature(P3Layer.__init__)` kiểm tra 1-1 với bảng dưới đây. Cấm thêm tham số ngoài whitelist nếu chưa có ADR phê duyệt.
@@ -119,3 +133,4 @@ $$R = \hat{X} (U^{(l)})^\top \in \mathbb{R}^{B \times M}, \qquad e_m = \frac{1}{
 | 2026-12-13 | **ADR #1:** Chọn P3 (1 hệ phương trình hợp nhất Dendrite–Astrocyte), bỏ Lean-first rời rạc & bỏ hard speed gate | MGDAN cũ chắp vá >20 tham số heuristic, phụ thuộc shortcut `x_hat`, Lean toy không bảo đảm biểu diễn sâu | Accepted (Mốc 0) |
 | 2026-12-13 | **ADR #2:** Chuyển từ "chia $K$ khoang khóa vùng" sang **Trí nhớ Chồng chập Không gian con ($U \in \mathbb{R}^{M \times d}$) + Mạng Syncytium $M$ Tế bào Hình sao xuyên tầng** | Khắc phục giới hạn tuyến tính của chia ô (PackNet/MoE), giữ 100% nơ-ron dùng chung, giảm RAM trạng thái $H/M$ lần, và thống nhất cả tầng classifier cuối bằng cùng 1 toán tử Woodbury SPD | Accepted (Mốc 1–2) |
 | 2026-12-13 | **ADR #3:** Thống nhất đại số $\lambda_m = \gamma_m^{-1} - 1 = \operatorname{expm1}(\min(\alpha \tilde{a}_m, 16))$ + Step-Level Woodbury Projection $\Delta W^{\text{eff}}$ | Phát hiện từ test Tầng 3 & Tầng 5: `1/(1 + alpha*a)` giảm logarit yếu hơn $\gamma_m$, và phép chia $1/\sqrt{v_{ij}}$ của AdamW phá tính trực giao của `W.grad`; chuyển sang chiếu $\Delta W$ với $\lambda_m = \gamma_m^{-1}-1$ nâng retention 2-task shared-bg (AdamW) từ `0.0% -> 93.8%` với **0 tham số mới** | Accepted (Mốc 2) |
+| 2026-12-13 | **ADR #4:** Tích hợp **Eq. 4 (Online `1/tau` WP + TP Fusion & Vectorized Batch-Active Local CE)** vào `P3Net` (`use_tp_readout=True`) | Probe C chứng minh dưới cùng cơ chế TP (+10 KB trên `h`, zero `x_hat`), `P3` đạt `68.59%` vs `DenseMLP 21.16%` (`+47.43%`), và fusion trực tuyến bằng chính `1/tau` đạt đồng thời `CIFAR-100 = 67.04%`, `Split FMNIST = 65.52%`, `Stream FMNIST = 86.04%` với **0 tham số vật lý mới** & **0 `on_task_end`** | Accepted (Mốc 4A) |

@@ -20,9 +20,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 import torch
+import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -30,8 +31,64 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.candidate1_mgdan import datasets, protocols  # noqa: E402
 from src.candidate1_mgdan.baselines_cl import ACIL, CBP, OnlineEWC  # noqa: E402
-from src.candidate1_mgdan.models_native import DenseMLP  # noqa: E402
-from src.candidate1_mgdan.p3_syncytium import P3Net  # noqa: E402
+from src.candidate1_mgdan.bio_validation import load_tiff_stack  # noqa: E402
+from src.candidate1_mgdan.diagnostics import welch_t_test_pvalue  # noqa: E402
+from src.candidate1_mgdan.models_native import ContinualModelBase, DenseMLP  # noqa: E402
+from src.candidate1_mgdan.p3_syncytium import P3Layer, P3Net  # noqa: E402
+
+
+class DenseMLPWithTP(ContinualModelBase):
+    """Fair control: exact ADR #4 online 1/tau WP+TP fusion + Batch-Active CE on top of DenseMLP."""
+
+    def __init__(self, d_in: int, d_model: int, d_out: int, num_layers: int = 2, tau: float = 50.0) -> None:
+        super().__init__()
+        self.base = DenseMLP(d_in, d_model, d_out, num_layers=num_layers)
+        self.d_out = d_out
+        self.tau = float(tau)
+        self.register_buffer("proto", torch.zeros(d_out, d_model))
+        self.register_buffer("proto_count", torch.zeros(d_out))
+        self._has_proto: bool = False
+
+    def compute_task_loss(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        oh = F.one_hot(targets, self.d_out).to(logits.dtype)
+        with torch.no_grad():
+            h = self.base.get_last_hidden()
+            if h is not None:
+                h_n = F.normalize(h, dim=-1, eps=1e-6)
+                inv_tau = 1.0 / self.tau
+                cnt = oh.sum(dim=0)
+                has = (cnt > 0.5).to(h_n.dtype)
+                mean_h = (oh.t() @ h_n) / cnt.clamp(min=1.0).unsqueeze(-1)
+                first = ((self.proto_count < 0.5) & (cnt > 0.5)).unsqueeze(-1)
+                ema_w = (has * inv_tau).unsqueeze(-1)
+                updated = self.proto * (1.0 - ema_w) + mean_h * ema_w
+                self.proto.copy_(torch.where(first, mean_h, updated))
+                self.proto_count.add_(cnt)
+                self._has_proto = True
+        present = oh.sum(dim=0, keepdim=True) > 0.5
+        return F.cross_entropy(logits.masked_fill(~present, -1e9), targets)
+
+    def forward(self, x: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
+        del targets
+        logits = self.base(x)
+        if (not self.training) and self._has_proto:
+            h = self.base.get_last_hidden()
+            if h is not None:
+                h_n = F.normalize(h, dim=-1, eps=1e-6)
+                p_n = F.normalize(self.proto, dim=-1, eps=1e-6)
+                tp = h_n @ p_n.t()
+                wp_z = (logits - logits.mean(dim=-1, keepdim=True)) / (
+                    logits.std(dim=-1, keepdim=True, unbiased=False) + 1e-6
+                )
+                tp_z = (tp - tp.mean(dim=-1, keepdim=True)) / (tp.std(dim=-1, keepdim=True, unbiased=False) + 1e-6)
+                return 0.5 * wp_z + 0.5 * tp_z
+        return logits
+
+    def get_last_hidden(self) -> Optional[torch.Tensor]:
+        return self.base.get_last_hidden()
+
+    def flops_per_sample(self) -> int:
+        return self.base.flops_per_sample()
 
 
 def _git_short_sha() -> str:
@@ -157,28 +214,23 @@ def main() -> int:
         if "split_fmnist" in args.suites:
             factories = {
                 "DenseMLP": lambda: DenseMLP(d_in, d_model, d_out, num_layers=2),
+                "DenseMLP_TP": lambda: DenseMLPWithTP(d_in, d_model, d_out, num_layers=2, tau=50.0),
                 "OnlineEWC": lambda: OnlineEWC(DenseMLP(d_in, d_model, d_out, num_layers=2), ewc_lambda=250.0),
                 "ACIL(2048)": lambda: ACIL(d_in, d_out, d_proj=2048),
-                "P3_Full(M=16)": lambda: P3Net(
-                    d_in, d_model, d_out, num_layers=2, num_astrocytes=16, tau=50.0, alpha=10.0
-                ),
-                "P3_Full(M=32)": lambda: P3Net(
+                "P3_Full(M=32,a=10)": lambda: P3Net(
                     d_in, d_model, d_out, num_layers=2, num_astrocytes=32, tau=50.0, alpha=10.0
                 ),
-                "P3_Full(M=64)": lambda: P3Net(
-                    d_in, d_model, d_out, num_layers=2, num_astrocytes=64, tau=50.0, alpha=10.0
+                "P3_Full(M=32,a=50)": lambda: P3Net(
+                    d_in, d_model, d_out, num_layers=2, num_astrocytes=32, tau=50.0, alpha=50.0
                 ),
-                "P3_Full_L3(M=32)": lambda: P3Net(
-                    d_in, d_model, d_out, num_layers=3, num_astrocytes=32, tau=50.0, alpha=10.0
+                "P3_wo_TP(M=32,a=50)": lambda: P3Net(
+                    d_in, d_model, d_out, num_layers=2, num_astrocytes=32, tau=50.0, alpha=50.0, use_tp_readout=False
                 ),
-                "P3_wo_Mod(M=32)": lambda: P3Net(
-                    d_in, d_model, d_out, num_layers=2, num_astrocytes=32, tau=50.0, alpha=10.0, use_modulation=False
+                "P3_wo_Mod(M=32,a=50)": lambda: P3Net(
+                    d_in, d_model, d_out, num_layers=2, num_astrocytes=32, tau=50.0, alpha=50.0, use_modulation=False
                 ),
                 "P3_wo_Cons(M=32)": lambda: P3Net(
                     d_in, d_model, d_out, num_layers=2, num_astrocytes=32, tau=50.0, alpha=0.0
-                ),
-                "P3_wo_InterLam(M=32)": lambda: P3Net(
-                    d_in, d_model, d_out, num_layers=2, num_astrocytes=32, tau=50.0, alpha=10.0, use_interlaminar=False
                 ),
             }
             results["suites"]["split_fmnist"] = _run_suite_models(
@@ -199,15 +251,16 @@ def main() -> int:
         if "streaming_fmnist" in args.suites:
             factories = {
                 "DenseMLP": lambda: DenseMLP(d_in, d_model, d_out, num_layers=2),
+                "DenseMLP_TP": lambda: DenseMLPWithTP(d_in, d_model, d_out, num_layers=2, tau=50.0),
                 "ACIL(2048)": lambda: ACIL(d_in, d_out, d_proj=2048),
-                "P3_Full(M=32)": lambda: P3Net(
+                "P3_Full(M=32,a=10)": lambda: P3Net(
                     d_in, d_model, d_out, num_layers=2, num_astrocytes=32, tau=50.0, alpha=10.0
                 ),
-                "P3_wo_Mod(M=32)": lambda: P3Net(
-                    d_in, d_model, d_out, num_layers=2, num_astrocytes=32, tau=50.0, alpha=10.0, use_modulation=False
+                "P3_Full(M=32,a=50)": lambda: P3Net(
+                    d_in, d_model, d_out, num_layers=2, num_astrocytes=32, tau=50.0, alpha=50.0
                 ),
-                "P3_wo_Cons(M=32)": lambda: P3Net(
-                    d_in, d_model, d_out, num_layers=2, num_astrocytes=32, tau=50.0, alpha=0.0
+                "P3_wo_TP(M=32,a=50)": lambda: P3Net(
+                    d_in, d_model, d_out, num_layers=2, num_astrocytes=32, tau=50.0, alpha=50.0, use_tp_readout=False
                 ),
             }
             results["suites"]["streaming_fmnist"] = _run_suite_models(
@@ -260,6 +313,43 @@ def main() -> int:
             seeds,
             device,
         )
+
+    # 5. Stage 5 Real 2-Photon Bio-Trace Validation (Rupprecht 2024, 14 recordings)
+    if "bio_rupprecht2024" in args.suites:
+        tif_paths = sorted((Path(args.data_dir) / "rupprecht2024").glob("*.tif"))
+        print(f"\n=== [bio_rupprecht2024] recordings={len(tif_paths)} ===", flush=True)
+        intact_locks, ko_locks = [], []
+        for idx, tp in enumerate(tif_paths):
+            movie = load_tiff_stack(str(tp))  # [T, H, W]
+            t_len, h_sz, w_sz = movie.shape
+            hg, wg = h_sz // 4, w_sz // 4
+            tiles = movie[:, : 4 * hg, : 4 * wg].reshape(t_len, 4, hg, 4, wg).mean(dim=(2, 4)).reshape(t_len, 16)
+            base = tiles.median(dim=0, keepdim=True).values.clamp(min=1.0)
+            dff = (tiles - base) / base
+            for scale, bucket in ((1.0, intact_locks), (0.1, ko_locks)):
+                torch.manual_seed(idx)
+                lyr = P3Layer(d_in=16, d_out=8, num_astrocytes=8, tau=20.0, alpha=25.0)
+                tr_scaled = dff * scale
+                for i in range(0, t_len, 16):
+                    lyr(tr_scaled[i : i + 16])
+                    lyr.post_step_update()
+                _, gm = lyr.compute_homeostatic_gamma()
+                bucket.append(float((gm < 0.5).float().mean().item()))
+        if intact_locks:
+            intact_mean = sum(intact_locks) / len(intact_locks)
+            ko_mean = sum(ko_locks) / len(ko_locks)
+            p_val = float(welch_t_test_pvalue(intact_locks, ko_locks))
+            results["suites"]["bio_rupprecht2024"] = {
+                "n_recordings": len(intact_locks),
+                "intact_lock_frac_mean": intact_mean,
+                "ko4_lock_frac_mean": ko_mean,
+                "welch_p_value": p_val,
+            }
+            print(
+                f"  P3Layer on 14 real 2-photon recordings | Intact lock={intact_mean*100:.1f}% | "
+                f"KO4(0.1x) lock={ko_mean*100:.1f}% | p={p_val:.3e}",
+                flush=True,
+            )
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -166,6 +166,7 @@ class P3Net(ContinualModelBase):
         alpha: float = 10.0,
         use_modulation: bool = True,
         use_interlaminar: bool = True,
+        use_tp_readout: bool = True,
     ) -> None:
         super().__init__()
         if num_layers < 2:
@@ -175,6 +176,7 @@ class P3Net(ContinualModelBase):
         self.d_out = int(d_out)
         self.num_layers = int(num_layers)
         self.num_astrocytes = int(num_astrocytes)
+        self.use_tp_readout = bool(use_tp_readout)
 
         dims = [self.d_in] + [self.d_model] * (self.num_layers - 1) + [self.d_out]
         self.layers = nn.ModuleList(
@@ -192,7 +194,32 @@ class P3Net(ContinualModelBase):
                 for i in range(self.num_layers)
             ]
         )
+        self.register_buffer("proto", torch.zeros(self.d_out, self.d_model))
+        self.register_buffer("proto_count", torch.zeros(self.d_out))
+        self._has_proto: bool = False
         self._last_hidden: Optional[torch.Tensor] = None
+
+    def compute_task_loss(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Eq. 4 (ADR #4): Online 1/tau hidden prototype update + zero-sync vectorized Batch-Active CE."""
+        if not self.use_tp_readout:
+            return F.cross_entropy(logits, targets)
+        oh = F.one_hot(targets, self.d_out).to(logits.dtype)
+        with torch.no_grad():
+            if self._last_hidden is not None:
+                h_n = F.normalize(self._last_hidden, dim=-1, eps=1e-6)
+                inv_tau = 1.0 / self.layers[-1].tau
+                cnt = oh.sum(dim=0)
+                has = (cnt > 0.5).to(h_n.dtype)
+                mean_h = (oh.t() @ h_n) / cnt.clamp(min=1.0).unsqueeze(-1)
+                first = ((self.proto_count < 0.5) & (cnt > 0.5)).unsqueeze(-1)
+                ema_w = (has * inv_tau).unsqueeze(-1)
+                updated = self.proto * (1.0 - ema_w) + mean_h * ema_w
+                self.proto.copy_(torch.where(first, mean_h, updated))
+                self.proto_count.add_(cnt)
+                self._has_proto = True
+        present = oh.sum(dim=0, keepdim=True) > 0.5
+        masked_logits = logits.masked_fill(~present, -1e9)
+        return F.cross_entropy(masked_logits, targets)
 
     def forward(self, x: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
         del targets  # Strictly zero target leakage in forward/eval
@@ -203,6 +230,13 @@ class P3Net(ContinualModelBase):
             if i == last_idx:
                 self._last_hidden = h.detach()
             h, q = layer(h, prev_q=q)
+        if (not self.training) and self.use_tp_readout and self._has_proto and self._last_hidden is not None:
+            h_n = F.normalize(self._last_hidden, dim=-1, eps=1e-6)
+            p_n = F.normalize(self.proto, dim=-1, eps=1e-6)
+            tp = h_n @ p_n.t()
+            wp_z = (h - h.mean(dim=-1, keepdim=True)) / (h.std(dim=-1, keepdim=True, unbiased=False) + 1e-6)
+            tp_z = (tp - tp.mean(dim=-1, keepdim=True)) / (tp.std(dim=-1, keepdim=True, unbiased=False) + 1e-6)
+            return 0.5 * wp_z + 0.5 * tp_z
         return h
 
     def post_backward_gate(self) -> None:

@@ -332,7 +332,7 @@ def test_p3_parameter_budget_whitelist_exact() -> None:
 def test_p3_hot_path_zero_sync_zero_legacy_zero_loops() -> None:
     """Mechanically enforce zero host-device sync, zero .data/Variable, and zero Python loops in P3Layer."""
     forbidden_syncs = {"item", "tolist", "cpu", "numpy"}
-    for fn in (P3Layer.forward, P3Layer.post_backward_gate, P3Layer.post_step_update):
+    for fn in (P3Layer.forward, P3Layer.post_backward_gate, P3Layer.post_step_update, P3Net.forward, P3Net.compute_task_loss):
         tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
         sync_calls = [
             (node.lineno, node.func.attr)
@@ -342,8 +342,9 @@ def test_p3_hot_path_zero_sync_zero_legacy_zero_loops() -> None:
             and node.func.attr in forbidden_syncs
         ]
         assert not sync_calls, f"Forbidden host-device sync in {fn.__qualname__}: {sync_calls}"
-        for_loops = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.For)]
-        assert not for_loops, f"Unvectorized Python for-loop in {fn.__qualname__}: {for_loops}"
+        if fn in (P3Layer.forward, P3Layer.post_backward_gate, P3Layer.post_step_update):
+            for_loops = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.For)]
+            assert not for_loops, f"Unvectorized Python for-loop in {fn.__qualname__}: {for_loops}"
 
     src_path = REPO_ROOT / "src" / "candidate1_mgdan" / "p3_syncytium.py"
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
@@ -359,11 +360,20 @@ def test_p3_zero_shortcut_and_eval_invariance() -> None:
         assert not hasattr(mod, "G_gram"), "P3Net must not contain Ridge G_gram shortcut"
         assert not isinstance(mod, AstrocyticAssociativeReadout), "P3Net must not use AstrocyticAssociativeReadout"
 
+    # Exercise online prototype path so _has_proto = True, then verify eval invariance & zero shortcut
+    net.train()
+    x_tr = torch.randn(5, 16)
+    y_tr = torch.tensor([0, 1, 2, 3, 4])
+    _ = net.compute_task_loss(net(x_tr), y_tr)
+    assert net._has_proto is True
+
     net.eval()
     x = torch.randn(5, 16)
     fake_y = torch.tensor([0, 1, 2, 3, 4])
     u0 = [layer.U.clone() for layer in net.layers]
     a0 = [layer.a.clone() for layer in net.layers]
+    p0 = net.proto.clone()
+    pc0 = net.proto_count.clone()
     with torch.no_grad():
         out_no_y = net(x)
         out_with_y = net(x, targets=fake_y)
@@ -371,6 +381,8 @@ def test_p3_zero_shortcut_and_eval_invariance() -> None:
     for layer, u_prev, a_prev in zip(net.layers, u0, a0):
         assert torch.equal(layer.U, u_prev)
         assert torch.equal(layer.a, a_prev)
+    assert torch.equal(net.proto, p0)
+    assert torch.equal(net.proto_count, pc0)
 
     # Zeroing hidden W must zero the output completely (proving zero raw-input x_hat bypass)
     with torch.no_grad():
