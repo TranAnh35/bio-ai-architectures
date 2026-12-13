@@ -12,7 +12,7 @@
 | Stage | Candidate 1 (MGDAN / dendritic-astrocyte) | Ghi chú |
 |---|---|---|
 | Stage 0 — Literature & Novelty Triage | ✅ Đã qua (7 gaps, 3 candidates trong HTML strategy) | Cần deep-check bổ sung system-level (WS-F2) |
-| Stage 1 — Dynamical Invariant Extraction | ✅ Đã qua | Lean proofs tồn tại; contract map đang xây (WS-A1) |
+| Stage 1 — Dynamical Invariant Extraction | ✅ Đã qua | Lean proofs (13 modules) + `formal/mgdan/contract_map.json` (WS-A1 xong) |
 | Stage 2 — Hardware-Compatible Operator | ✅ Đã qua | CascadeConfig + CFL validation đã có |
 | Stage 3 — Micro-Prototype & Anti-Metaphor | 🟡 Đang | Toy benchmarks có; ablation system-level cần nhấn (WS-E4) |
 | Stage 4 — Survival Benchmarks & Pareto | 🔴 Chưa đạt chuẩn | Spec 06 draft xong; baseline SOTA còn thiếu (WS-E) |
@@ -25,7 +25,7 @@
 | ID | Hạng mục | Trạng thái | Deliverable |
 |---|---|---|---|
 | A1 | Lean Contract Map | ✅ Xong (draft) | `docs/specs/07_lean_contract_map.md` — 13 modules, ~55 theorems, hypothesis discharge backlog |
-| A2 | Spec Provenance + Fidelity Grade | ✅ Xong (draft) | Template §4 + `docs/operator_provenance_mgdan.md` — 0×L1, ~12×L2, ~5×L3 |
+| A2 | Spec Provenance + Fidelity Grade | ✅ Xong (gộp vào Spec 08) | Template §4 + `docs/specs/08_operator_novelty_audit.md` — 0×L1, L2/L3 thống nhất 1 bảng |
 | A3 | Operator Novelty Audit (nearest ML analog) | ✅ Xong (draft v1) | `docs/specs/08_operator_novelty_audit.md` — 15 operators audited; neighbors AGMP/Maya-Prana found; contribution = system-level lifecycle |
 | A4 | Lean scope-limit statement | ✅ Xong | `formal/mgdan/README.md` |
 | A5 | SKILL.md boundary + triage questions | ✅ Xong | Gate 1 scope sentence; Stage 1 thêm 2 câu triage |
@@ -50,7 +50,7 @@
 
 | ID | Hạng mục | Trạng thái | Phụ thuộc |
 |---|---|---|---|
-| D1 | L-layer soft-overlap compounding bound | ⬜ | Gap khoa học duy nhất còn lại — deep composition |
+| D1 | L-layer soft-overlap compounding bound | ✅ Xong | `DeepComposition.lean` (`DC1a/b`, `DC2`) + `ScaleFreeControl.lean` (`SF1–SF4b`) |
 | D2 | Fidelity-upgrade 1–2 components | ⬜ | Sau A3: chỉ chỗ thêm bio detail làm đổi toán (vd: Ca²⁺ saturation) |
 
 ## WS-E: Benchmark fidelity (dài hạn, độc lập — chạy song song)
@@ -76,7 +76,7 @@
 - Lean chứng minh **spec toán**, không chứng minh sinh học; bio evidence ở Gate 0, falsifiable ở Stage 5.
 - Mọi theorem mới phải khai báo hypothesis tường minh + điền 1 dòng vào contract map (A1).
 - Bio-inspired component phải có fidelity grade L1/L2/L3 — paper claim đúng mức.
-- Gate decisions ghi tại thời điểm quyết (`research/<candidate>/gate_decisions.md`), không retrospective.
+- Gate decisions ghi tại thời điểm quyết (`docs/gate_decisions.md`), không ghi `.md` vào `research/<candidate>/` (bị CI guardrail cấm).
 - Không sửa test để ép pass; đổi notebook cell count / contract phải cập nhật có chủ đích.
 
 ## Nhật ký tiến độ
@@ -90,4 +90,5 @@
 - **2026-12-12:** E2 xong (machinery) — `scripts/baseline_fidelity.py`: registry 7 baselines (paper DOI + math-check + sanity suite), verdict thresholds ≤20/30%, `--record` ghi `research/candidate1_dendritic_astrocyte/baseline_fidelity.json` + auto `review_reason`; 2 contract tests mới (64 tests pass, ruff clean). Reproduction runs thật cần GPU — machinery sẵn sàng. Tiếp theo: E3 (LwF/DER/AGEM/iCaRL) hoặc chạy reproduction trên Colab.
 - **2026-12-12:** E3 đợt 1 xong — `LwF` (Li & Hoiem TPAMI 2017: teacher deepcopy tại `on_task_end`, loss = (1-α)CE + αT²·KL(teacher‖student), teacher nhận `set_task_id`/`set_active_classes` đồng bộ) + `AGEM` (Chaudhry ICLR 2019: episodic memory quota + reservoir cap, full-flat-gradient projection `g ← g − (⟨g,g_mem⟩/‖g_mem‖²)g_mem` trong `post_backward_gate`) vào `baselines_cl.py`. Fidelity tests: `test_lwf_distillation_matches_manual_kl` (teacher = exact snapshot, KL formula khớp tay) + `test_agem_gradient_projection_exact` (adversarial grad → ~0, aligned grad → untouched, empty memory → no-op). Registry +2 entries (LwF, AGEM); spec 06 §3.1 sửa taxonomy: DER/PODNet cần buffer → rehearsal tier, iCaRL/DER++ upper bound cite-paper-able. **66 tests pass, ruff clean.** Còn lại E3: DER/PODNet/iCaRL (replay tiers) hoặc reproduction runs trên Colab.
 - **2026-12-12:** E4 machinery xong — flags mới: `use_structural_updates` (DynamicSpineSyncytiumLayer, gate grow/prune/rebirth section 4 → A_owner đóng băng tại init, invariant B1 vẫn giữ) + `use_structural_plasticity`/`use_cascade_optimizer` (TripartiteMGDANNet; cascade OFF → plain AdamW qua `super().build_optimizer`). Suite mới `track3_lifecycle_ablation` (runner.py): 7 variants trên frozen FMNIST protocol — Full, −StructuralPlasticity, −MetabolicBudget (lưu ý coupling: cũng tắt assoc eval qua AND ở model level), −AssociativeReadout, −CascadeOptimizer, −AstrocyteCore, −ForwardGain + DenseMLP floor; summary JSON thêm `worst/mean_ablation_drop` + `ablation_drops_vs_full` (interaction metric cho anti-metaphor claim). Contract test mới verify flag propagation + A_owner frozen + optimizer class swap. Spec 06 §2.1 +1 row (9 suites). **12 contract tests + ruff pass.** Chờ GPU/Colab chạy suite.
-- **2026-12-12:** E3 đợt 2 + Colab notebook — `DER` (Buzzega NeurIPS 2020): buffer (x,y,logits-at-storage), extra loss = CE_buf + αT²·KL(stored‖current), fidelity test `test_der_dark_knowledge_distillation_exact` (stored logits = exact model outputs, loss khớp manual trên full buffer). **LwF/AGEM/DER deployed vào `track1b_split_fmnist` + `track1b_vision_cifar100`** → các suite giờ đủ 3 tầng baseline. Registry → 10 entries. Notebook `mgdan_colab_benchmarks.ipynb`: +Track 3 cell (full lifecycle ablation), +Cell 8 baseline fidelity math-checks (loop 10 baselines), smoke cell thêm track3 + split_fmnist, renumber cells. **68 tests pass, ruff clean.** Còn optional: PODNet/iCaRL/DER++ (replay tiers — cite-paper-able). Bước tiếp: chạy full mode trên Colab T4 → `--record` fidelity entries → F1 venue checkpoint.
+- **2026-12-13 (Phase 1 Audit & Foundational Fixes):** Phân tích kết quả Colab `d4a51a3` phát hiện 4 Gate 1 FAILs + Track 3 `w/o ForwardGain (76.8%) > Full (75.8%)` + confound `use_associative_eval` + lỗi `LwF`/`Online-EWC`/`SI`/`ActiveDendrites`/`DER`/4 DOI sai/lỗi `MC1/MC2` một chiều & `budgetGamma 1.05≤E`. Đã hoàn tất toàn bộ 4 hành động Phase 1: gỡ confound Track 3 & KO4, sửa `MC1/MC2` hai chiều + `budgetGamma 0.55≤E`, sửa toàn bộ baseline + thêm `ACIL` + `eval_boundary_free_stream` (`track1b_streaming_fmnist`) + sửa 20NG PPMI-SVD, xóa Spec 01–05 chết, thống nhất tên `Tripartite-MGDAN`, tạo `formal/mgdan/contract_map.json`, và sửa notebook. Sẵn sàng chạy Colab sạch trước khi vào Phase 2 tái thiết kế lõi toán tử.
+- **2026-12-13 (Phase 2 Lean-First Redesign, Speedup & Stage 5 Bio Validation):** Chứng minh mới 2 module Lean 4 (`ScaleFreeControl.lean` `SF1–SF4b` loại bỏ hằng số phụ thuộc $M$/stride/scale loss + Hill-2 critical-period local clock; `DeepComposition.lean` `DC1–DC3` đóng Gap `G4` và hình thức hóa `TerritoryLocalAssociativeReadout` giảm RAM Gram $M\times$), triển khai 1-1 vào `syncytium.py`/`models_native.py`/`models_dropin.py`, gỡ confound `w/o CascadeOptimizer` (`MetaplasticAdamW`), và hoàn thiện Stage 5 falsifiable bio validation trên 14 bản ghi 2-photon `data/rupprecht2024/*.tif` (`bio_validation.py`, `scripts/validate_rupprecht2024.py`).

@@ -17,8 +17,6 @@ static weight decay toward 0, and dataset-specific hard `mastery_thresh` constan
    `η_local(age, surprise) = η_0 * surprise / (1 + k * age)` — strictly positive, monotone
    decreasing in local spine age, independent of any static global `T_max`, and giving newly
    synaptogenized spines (`age = 0`) full plasticity regardless of global training step!
-5. `VD2_scale_free_pnn_closure_invariance`: Proves positive scale-invariance of the normalized
-   OOD loss-ratio PNN trigger across arbitrary loss scales (2-class, 100-class, or regression!).
 -/
 
 import MGDAN.Basic

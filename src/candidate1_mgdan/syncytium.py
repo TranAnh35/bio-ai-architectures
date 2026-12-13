@@ -142,13 +142,14 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         lambda_sync: float = 0.65,
         alpha_res: float = 0.75,
         tau_a: float = 3.0,
-        theta_a: float = 0.04,
-        alpha_spend: float = 5.0,
+        theta_a: Optional[float] = None,
+        alpha_spend: Optional[float] = None,
         loss_thresh: float = 0.85,
         sat_thresh: float = 0.20,
         e_min_replenish: float = 0.85,
         key_lr: float = 0.20,
         astro_stride: int = 8,
+        min_maturity_steps: Optional[float] = None,
         eps_homeo: float = 0.1,
         use_astrocyte: bool = True,
         use_forward_gain: bool = True,
@@ -171,13 +172,17 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         self.top_k = min(top_k, num_territories)
         if act_type not in ("zero", "homeo"):
             raise ValueError(f"Illegal act_type={act_type!r}; expected 'zero' or 'homeo'")
-        # Sufficient conditions backed by Lean hypotheses (P4-P8, CT1, P2, VD1d, CL1/LC-NE):
-        if tau_a < 1.0:
-            raise ValueError(f"tau_a must be >= 1.0 so inv_tau=1/tau_a in (0,1] (Lean CT1/P4-P8), got {tau_a}")
-        if alpha_spend < 0.0:
-            raise ValueError(f"alpha_spend must be >= 0 (Lean astroSpend), got {alpha_spend}")
-        if not (0.0 <= theta_a <= 1.0):
-            raise ValueError(f"theta_a spend threshold must lie in [0,1] (ca/pi_bar ranges), got {theta_a}")
+        if num_territories < 1 or top_k < 1:
+            raise ValueError(f"num_territories and top_k must be >= 1, got {num_territories}/{top_k}")
+        eff_theta = (0.5 / float(num_territories)) if theta_a is None else float(theta_a)
+        eff_alpha = (1.5 * float(num_territories)) if alpha_spend is None else float(alpha_spend)
+        # Sufficient conditions backed by Lean hypotheses (P4-P8, CT1, P2, VD1d, CL1, SF1-SF2):
+        if tau_a <= 1.0:
+            raise ValueError(f"tau_a must be > 1.0 so inv_tau=1/tau_a in (0,1) (Lean CT1b), got {tau_a}")
+        if eff_alpha < 0.0:
+            raise ValueError(f"alpha_spend must be >= 0 (Lean astroSpend/SF2), got {eff_alpha}")
+        if not (0.0 <= eff_theta <= 1.0):
+            raise ValueError(f"theta_a spend threshold must lie in [0,1] (Lean SF1), got {eff_theta}")
         if not (0.0 <= eps_homeo < 1.0):
             raise ValueError(f"eps_homeo must lie in [0,1) (Lean P2 non-dead derivative), got {eps_homeo}")
         if route_temp <= 0.0:
@@ -212,13 +217,14 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         self.lambda_sync = lambda_sync
         self.alpha_res = alpha_res
         self.tau_a = tau_a
-        self.theta_a = theta_a
-        self.alpha_spend = alpha_spend
+        self.theta_a = eff_theta
+        self.alpha_spend = eff_alpha
         self.loss_thresh = loss_thresh
         self.sat_thresh = sat_thresh
         self.e_min_replenish = e_min_replenish
         self.key_lr = key_lr
         self.astro_stride = max(1, astro_stride)
+        self.min_maturity_steps = float(12.0 * self.astro_stride) if min_maturity_steps is None else float(min_maturity_steps)
         self.use_astrocyte = use_astrocyte
         self.use_forward_gain = use_forward_gain
         self.use_metabolic_gate = use_metabolic_gate
@@ -250,10 +256,10 @@ class DynamicSpineSyncytiumLayer(nn.Module):
                 hi = self.S if m == num_territories - 1 else (m + 1) * per_m
                 A_init[m, lo:hi] = 1.0
         else:
-            r_seed = max(4, self.S // (2 * num_territories))
-            r_seed = min(r_seed, max(1, self.S // num_territories))
-            self.r_min = r_seed
-            self.r_max = min(max(r_seed, self.S // 4), max(r_seed * 3, 2 * (self.S // num_territories)))
+            max_per_m = max(1, self.S // num_territories)
+            r_seed = min(max_per_m, max(4, (3 * self.S) // (4 * num_territories)))
+            self.r_min = min(r_seed, max(4, self.S // (2 * num_territories)))
+            self.r_max = min(self.S, max(r_seed, min(max(r_seed, self.S // 3), max(r_seed * 2, 2 * max_per_m))))
             for m in range(num_territories):
                 A_init[m, m * r_seed : (m + 1) * r_seed] = 1.0
         self.register_buffer("A_owner", A_init)
@@ -294,6 +300,7 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         self.register_buffer("loss_min", torch.tensor(2.0))
         self.register_buffer("loss_initialized", torch.tensor(0.0))
         self.register_buffer("shift_trace", torch.tensor(0.0))
+        self.register_buffer("_one_scalar", torch.tensor(1.0))
 
         self._step_int: int = 0
         self._has_reset: bool = False
@@ -467,7 +474,7 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         z_glia = u * spine_gate  # [N, S] sparse astrocyte-gated dendritic code (Lean F8)
         comp_out = torch.matmul(z_glia, self.W_up)  # [N, d_out]
 
-        if self.training:
+        if self.training and (self._step_int == 0 or (self._step_int + 1) % self.astro_stride == 0):
             self._last_pi = pi_full.detach()
             self._last_prev_pi = prev_2d.detach() if prev_2d is not None else None
             self._last_h_hat = h_hat
@@ -488,7 +495,9 @@ class DynamicSpineSyncytiumLayer(nn.Module):
     @torch.no_grad()
     def set_last_loss(self, loss_val: float | torch.Tensor) -> None:
         if isinstance(loss_val, torch.Tensor):
-            l_t = loss_val.detach().to(device=self.loss_fast.device, dtype=self.loss_fast.dtype)
+            l_t = loss_val.detach()
+            if l_t.device != self.loss_fast.device or l_t.dtype != self.loss_fast.dtype:
+                l_t = l_t.to(device=self.loss_fast.device, dtype=self.loss_fast.dtype)
         else:
             l_t = self.loss_fast.new_tensor(float(loss_val))
 
@@ -498,8 +507,7 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         slow_next = torch.where(is_init, 0.9 * self.loss_slow + 0.1 * l_t, l_t)
         min_next = torch.where(is_init, torch.minimum(self.loss_min, slow_next), l_t.clamp(min=1e-6))
 
-        # Scale-free endogenous regime-shift trigger (Lean CL1a/CL1b):
-        # Never fires on stationary IID (immune to low-loss SGD noise via `0.35 * loss_init` floor).
+        # Scale-free endogenous regime-shift trigger (Lean CL1a/CL1b/SF3):
         base_min = min_next.clamp(min=1e-6)
         base_init = init_next.clamp(min=1e-6)
         mastered = (base_min / base_init) < 0.55
@@ -511,14 +519,15 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         self.loss_slow.copy_(torch.where(is_shift, l_t, slow_next))
         self.loss_min.copy_(torch.where(is_shift, l_t.clamp(min=1e-6), min_next))
         self.loss_initialized.fill_(1.0)
-        self.shift_trace.copy_(torch.where(is_shift, torch.ones_like(self.shift_trace), self.shift_trace))
+        self.shift_trace.copy_(torch.where(is_shift, self._one_scalar, self.shift_trace))
 
     @torch.no_grad()
     def post_step_update(self) -> None:
-        """Slow-Timescale Zero-Sync Biological Astrocyte Transition (Lean L1 + H1 + D1a/D1b, ZERO host sync!)."""
+        """Slow-Timescale Zero-Sync Biological Astrocyte Transition (Lean L1 + H1 + D1a/D1b + SF1-SF3)."""
         self._step_int += 1
-        self._spine_reset.zero_()
-        self._has_reset = False
+        if self._has_reset:
+            self._spine_reset.zero_()
+            self._has_reset = False
 
         if self._step_int > 1 and (self._step_int % self.astro_stride != 0):
             return
@@ -532,10 +541,10 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         self._last_prev_pi = None
         self._last_h_hat = None
 
-        # 1. Per-spine utility tracking for MEGF10 structural pruning
+        # 1. Per-spine utility tracking for MEGF10 structural pruning (stride-invariant age in steps)
         if self._last_u_abs is not None:
             self.spine_util.mul_(0.85).add_(0.15 * self._last_u_abs * self.W_up.detach().norm(dim=-1))
-            self.spine_age.add_(1.0)
+            self.spine_age.add_(float(self.astro_stride))
             self._last_u_abs = None
 
         # 2. Unsupervised BCM key recruitment & WTA refinement
@@ -551,19 +560,19 @@ class DynamicSpineSyncytiumLayer(nn.Module):
 
         pi_bar = pi_full.mean(dim=0)
 
-        # 4. Dynamic Structural Plasticity (Lean D1a/D1b & F6: zero-init synaptogenesis + MEGF10 pruning)
+        # 4. Scale-Free Dynamic Structural Plasticity (Lean D1a/D1b + F6 + SF1/SF3)
         if self.dynamic_rank and self.use_structural_updates:
             owned_sum = self.A_owner.sum(dim=0)
             free_mask = owned_sum < 0.5
             r_per_m = self.A_owner.sum(dim=1)
-            need_cap = self.loss_fast > 0.35
+            need_cap = (self.loss_fast > (1.15 * self.loss_min.clamp(min=1e-6))) | (self.loss_initialized < 0.5)
             demand = (
                 pi_bar
                 * self._cached_gamma
                 * (self.key_committed > 0.5).to(h_hat.dtype)
                 * (r_per_m < float(self.r_max)).to(h_hat.dtype)
             )
-            do_grow = (need_cap & (demand.max() > 0.04) & free_mask.any()).to(h_hat.dtype)
+            do_grow = (need_cap & ((float(self.M) * demand.max()) > 0.5) & free_mask.any()).to(h_hat.dtype)
             m_oh = F.one_hot(demand.argmax(), num_classes=self.M).to(h_hat.dtype)
             s_oh = F.one_hot(free_mask.to(torch.long).argmax(), num_classes=self.S).to(h_hat.dtype)
             self.A_owner.add_(do_grow * torch.outer(m_oh, s_oh)).clamp_(0.0, 1.0)
@@ -574,8 +583,8 @@ class DynamicSpineSyncytiumLayer(nn.Module):
             # MEGF10 pruning with full orthogonal W_down rebirth (Lean D1b + CL2b -> discharges LoP3!)
             free_frac = (1.0 - self.A_owner.sum(dim=0)).clamp(min=0.0).mean()
             elig_m = ((self._cached_gamma > 0.5) & (self.A_owner.sum(dim=1) > float(self.r_min + 2))).to(h_hat.dtype)
-            elig_s = ((elig_m @ self.A_owner) > 0.5) & (self.spine_age > 12.0)
-            do_prune = ((free_frac < 0.10) & elig_s.any()).to(h_hat.dtype)
+            elig_s = ((elig_m @ self.A_owner) > 0.5) & (self.spine_age > self.min_maturity_steps)
+            do_prune = ((free_frac < 0.25) & elig_s.any()).to(h_hat.dtype)
             p_s = torch.where(elig_s, -self.spine_util, self._neg_inf_util).argmax()
             p_oh = F.one_hot(p_s, num_classes=self.S).to(h_hat.dtype)
             prune_mask = do_prune * p_oh
@@ -627,10 +636,16 @@ class DynamicSpineSyncytiumLayer(nn.Module):
         self._refresh_gamma()
 
     def active_flops_per_sample(self) -> int:
-        """Exact active FLOPs per sample: route + active top_k proportion of owned spines (Lean F4b)."""
+        """Theoretical sparse active FLOPs per sample if block-sparse gather is used (Lean F4b)."""
         route = 2 * self.M * self.d_in
         active_spines = max(1, int(round(self.S * (float(self.top_k) / float(max(1, self.M))))))
         comp = 2 * active_spines * (self.d_in + self.d_out)
+        return route + comp
+
+    def dense_flops_per_sample(self) -> int:
+        """Honest executed dense FLOPs per sample matching actual dense GEMMs in `forward()`."""
+        route = 2 * self.M * self.d_in
+        comp = 2 * self.S * (self.d_in + self.d_out)
         return route + comp
 
     def rank_stats(self) -> Tuple[int, float, int, int]:
@@ -767,6 +782,102 @@ class AstrocyticAssociativeReadout(nn.Module):
         """Exact replay-free additive Hebbian capture (Lean P9a/P9b + OS1a + MG3a/MG3b)."""
         self.online_hebbian_capture(f_sens_all, y_all, f_glia_all)
         self._solve_assoc()
+
+
+class TerritoryLocalAssociativeReadout(nn.Module):
+    """Block-Diagonal Territory-Local Astrocytic Associative Memory (1-to-1 with Lean `DC3`).
+
+    Each non-overlapping astrocyte territory `m in 0..M-1` maintains its OWN independent local
+    Gram matrix `(G_local[m], M_local[m])` of shape `[r_feat, r_feat]` and `[r_feat, d_out]`:
+    - Strict `M`-fold Gram memory reduction (`M * r^2 < (M * r)^2`, Lean `DC3`).
+    - Zero cross-territory eigenvalue inversion (per-territory trace-scaled ridge `lam_m`).
+    - Exact task-order commutativity (`P9b`) and streaming == batch equivalence (`MG3b`/`DC3`).
+    """
+
+    def __init__(
+        self,
+        num_territories: int,
+        r_feat: int,
+        d_fast: int,
+        d_out: int,
+        ridge_frac: float = 0.05,
+        ridge_min: float = 1.0,
+        use_associative_eval: bool = True,
+        use_zero_mean_targets: bool = True,
+    ) -> None:
+        super().__init__()
+        self.M = num_territories
+        self.r_feat = r_feat
+        self.d_fast = d_fast
+        self.d_out = d_out
+        self.ridge_frac = ridge_frac
+        self.ridge_min = ridge_min
+        self.use_associative_eval = use_associative_eval
+        self.use_zero_mean_targets = use_zero_mean_targets
+
+        self.W_fast = nn.Parameter(torch.empty(d_out, d_fast))
+        self.b_fast = nn.Parameter(torch.zeros(d_out))
+        nn.init.kaiming_uniform_(self.W_fast, a=math.sqrt(5))
+
+        self.register_buffer("G_local", torch.zeros(num_territories, r_feat, r_feat))
+        self.register_buffer("M_local", torch.zeros(num_territories, r_feat, d_out))
+        self.register_buffer("W_local_cache", torch.zeros(num_territories, r_feat, d_out))
+        self.register_buffer("assoc_samples", torch.tensor(0.0))
+        self._has_assoc: bool = False
+        self._assoc_dirty: bool = False
+
+    @torch.no_grad()
+    def _build_targets(self, y_all: torch.Tensor, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        y_oh = F.one_hot(y_all.long(), num_classes=self.d_out).to(device=device, dtype=dtype)
+        if self.use_zero_mean_targets and self.d_out >= 2:
+            y_oh = y_oh - (1.0 / float(self.d_out))
+        return y_oh
+
+    @torch.no_grad()
+    def _solve_assoc(self) -> None:
+        eye = torch.eye(self.r_feat, device=self.G_local.device, dtype=self.G_local.dtype).unsqueeze(0)
+        mean_diag = self.G_local.diagonal(dim1=-2, dim2=-1).mean(dim=-1).clamp(min=0.0)
+        lam = (self.ridge_frac * mean_diag).clamp(min=self.ridge_min).view(self.M, 1, 1)
+        W = torch.linalg.solve(self.G_local + lam * eye, self.M_local)
+        self.W_local_cache.copy_(W)
+        self._assoc_dirty = False
+
+    @torch.no_grad()
+    def online_hebbian_capture(
+        self, pi_batch: torch.Tensor, u_local_batch: torch.Tensor, y_batch: torch.Tensor
+    ) -> None:
+        """Streaming per-territory Hebbian accumulation bit-identical to batch consolidation (Lean DC3)."""
+        u_n = F.normalize(u_local_batch.detach(), dim=-1, eps=1e-6)
+        y_t = self._build_targets(y_batch, u_n.device, u_n.dtype)
+        w = pi_batch.detach().unsqueeze(-1)
+        wu = w * u_n
+        self.G_local.add_(torch.einsum("bmr,bms->mrs", wu, wu))
+        self.M_local.add_(torch.einsum("bmr,bc->mrc", wu * w, y_t))
+        self.assoc_samples.add_(float(u_n.shape[0]))
+        self._has_assoc = True
+        self._assoc_dirty = True
+
+    @torch.no_grad()
+    def consolidate_episode(
+        self, pi_all: torch.Tensor, u_local_all: torch.Tensor, y_all: torch.Tensor
+    ) -> None:
+        """Exact replay-free per-territory commutative consolidation (Lean DC3)."""
+        self.online_hebbian_capture(pi_all, u_local_all, y_all)
+        self._solve_assoc()
+
+    def forward(
+        self,
+        h_fast: torch.Tensor,
+        pi: Optional[torch.Tensor] = None,
+        u_local: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self.training or (not self.use_associative_eval) or (pi is None) or (u_local is None) or (not self._has_assoc):
+            return F.linear(h_fast, self.W_fast, self.b_fast)
+        if self._assoc_dirty:
+            self._solve_assoc()
+        u_n = F.normalize(u_local, dim=-1, eps=1e-6)
+        loc_logits = torch.einsum("bmr,mrc->bmc", u_n, self.W_local_cache)
+        return torch.einsum("bm,bmc->bc", pi, loc_logits)
 
 
 class MetaplasticAdamW(torch.optim.Optimizer):
@@ -920,15 +1031,19 @@ class HomeostaticCascadeOptimizer(torch.optim.Optimizer):
         g23: float = 0.05,
         cascade_stride: int = 4,
         local_decay_k: float = 0.0,
+        local_clock_power: float = 1.0,
         cascade_cfg: Optional[CascadeConfig] = None,
         gamma_map: Optional[Dict[int, Callable[[], torch.Tensor]]] = None,
         reset_map: Optional[Dict[int, Callable[[], torch.Tensor]]] = None,
+        has_reset_fns: Optional[List[Callable[[], bool]]] = None,
     ) -> None:
         _validate_adam_hyperparams(lr, betas, eps)
         if omega_scale < 0.0:
             raise ValueError(f"omega_scale must be >= 0 (Lean VD1a/VD1b require omega >= 0), got {omega_scale}")
         if local_decay_k < 0.0:
             raise ValueError(f"local_decay_k must be >= 0 (Lean VD1d), got {local_decay_k}")
+        if local_clock_power < 1.0:
+            raise ValueError(f"local_clock_power must be >= 1.0 (Lean SF4/SF4b), got {local_clock_power}")
         cfg = cascade_cfg or CascadeConfig(
             omega_scale=omega_scale,
             c1=c1,
@@ -950,10 +1065,12 @@ class HomeostaticCascadeOptimizer(torch.optim.Optimizer):
             g23=cfg.g23,
             cascade_stride=cfg.cascade_stride,
             local_decay_k=local_decay_k,
+            local_clock_power=float(local_clock_power),
         )
         super().__init__(params, defaults)
         self._gamma_map: Dict[int, Callable[[], torch.Tensor]] = gamma_map or {}
         self._reset_map: Dict[int, Callable[[], torch.Tensor]] = reset_map or {}
+        self._has_reset_fns: Optional[List[Callable[[], bool]]] = has_reset_fns
         self._packed_state: Dict[Tuple[int, torch.device, torch.dtype], Dict[str, object]] = {}
         self._step_count: int = 0
 
@@ -980,10 +1097,11 @@ class HomeostaticCascadeOptimizer(torch.optim.Optimizer):
             beta1, beta2 = group["betas"]
             eps = group["eps"]
             omega_scale = group["omega_scale"]
-            c2, c3 = group["c2"], group["c3"]
+            c1, c2, c3 = group["c1"], group["c2"], group["c3"]
             g12, g23 = group["g12"], group["g23"]
             c_stride = group["cascade_stride"]
             decay_k = group["local_decay_k"]
+            clock_pow = group["local_clock_power"]
             do_diffuse = (omega_scale > 0.0) and (self._step_count % c_stride == 0)
             dt = float(c_stride)
 
@@ -1043,8 +1161,10 @@ class HomeostaticCascadeOptimizer(torch.optim.Optimizer):
             if not ps or ref_dev is None or ref_dtype is None:
                 continue
 
+            # Fast zero-sync check: if caller supplies `has_reset_fns` and none fired, skip reset kernels!
+            skip_reset = (self._has_reset_fns is not None) and (not any(fn() for fn in self._has_reset_fns))
+
             # Pack ALL unique groups' 1D vectors into ONE single contiguous [total_S] buffer!
-            # Cuts ~99 tiny per-group WDDM kernel launches down to ~14 total launches (exact same math!).
             g_vecs: List[torch.Tensor] = []
             r_vecs: List[torch.Tensor] = []
             slices: List[Tuple[int, int]] = []
@@ -1059,13 +1179,13 @@ class HomeostaticCascadeOptimizer(torch.optim.Optimizer):
                     gv = torch.ones(1, device=ref_dev, dtype=ref_dtype)
                 n_u = int(gv.shape[0])
                 g_vecs.append(gv)
-                if r_fn is not None:
+                if (not skip_reset) and (r_fn is not None):
                     rv = r_fn()
                     if rv.device != ref_dev or rv.dtype != ref_dtype:
                         rv = rv.to(device=ref_dev, dtype=ref_dtype)
                     r_vecs.append(rv)
                     any_reset = True
-                else:
+                elif not skip_reset:
                     r_vecs.append(torch.zeros(n_u, device=ref_dev, dtype=ref_dtype))
                 slices.append((offset, offset + n_u))
                 offset += n_u
@@ -1108,7 +1228,15 @@ class HomeostaticCascadeOptimizer(torch.optim.Optimizer):
             bc_all = (1.0 - b_pow).clamp(min=1e-6)
             inv_bc1_all = 1.0 / bc_all[0]
             inv_sbc2_all = torch.rsqrt(bc_all[1])
-            eta_all = (lr / (1.0 + decay_k * age_all)) if decay_k > 0.0 else lr
+            if decay_k > 0.0:
+                if clock_pow == 2.0:
+                    eta_all = lr / (1.0 + (decay_k * age_all).pow(2))
+                elif clock_pow == 1.0:
+                    eta_all = lr / (1.0 + decay_k * age_all)
+                else:
+                    eta_all = lr / (1.0 + (decay_k * age_all).pow(clock_pow))
+            else:
+                eta_all = lr
 
             if omega_scale > 0.0:
                 eo_all = eta_all * (omega_scale * meta_mask * (1.0 - g_all))
@@ -1134,6 +1262,7 @@ class HomeostaticCascadeOptimizer(torch.optim.Optimizer):
             cas_tas: List[torch.Tensor] = []
             cas_tps: List[torch.Tensor] = []
             cas_pulls: List[torch.Tensor] = []
+            cas_acts: List[torch.Tensor] = []
 
             for p, m, v, uidx, has_meta, has_rst in zip(ps, ms, vs, p_grp_idx, p_has_meta, p_has_reset):
                 lo, hi = slices[uidx]
@@ -1159,6 +1288,7 @@ class HomeostaticCascadeOptimizer(torch.optim.Optimizer):
                     cas_tas.append(st_p["theta_a"])
                     cas_tps.append(st_p["theta_p"])
                     cas_pulls.append(pull_all[lo:hi].view(*vshape))
+                    cas_acts.append(act_all[lo:hi].view(*vshape))
 
             # 1. LC-NE / MEGF10 state reset (Lean O4 + LoP3)
             if reset_ms:
@@ -1185,10 +1315,14 @@ class HomeostaticCascadeOptimizer(torch.optim.Optimizer):
             upd = torch._foreach_div(ms, denom)
             torch._foreach_addcmul_(ps, upd, step_scales)
 
-            # 4. CFL-safe strided Benna–Fusi 3-compartment diffusion (Lean MC1/MC2)
+            # 4. CFL-safe strided bidirectional Benna–Fusi 3-compartment diffusion (Lean MC1/MC2 + O1)
+            # Effective conductance g12_eff = act * g12: locked spines (gamma=0 -> act=0) have j12=0
+            # (bit-exact O1 zero drift) while active spines exchange exact conservative bidirectional flux!
             if cas_ps and do_diffuse:
                 j12s = torch._foreach_mul(torch._foreach_sub(cas_ps, cas_tas), dt * g12)
+                torch._foreach_mul_(j12s, cas_acts)
                 j23s = torch._foreach_mul(torch._foreach_sub(cas_tas, cas_tps), dt * g23)
+                torch._foreach_add_(cas_ps, j12s, alpha=-1.0 / c1)
                 torch._foreach_add_(cas_tas, torch._foreach_sub(j12s, j23s), alpha=1.0 / c2)
                 torch._foreach_add_(cas_tps, j23s, alpha=1.0 / c3)
 

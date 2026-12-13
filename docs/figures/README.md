@@ -1,10 +1,10 @@
-# Deep MGDAN — Methodology Figure Suite
+# Tripartite-MGDAN — Methodology Figure Suite
 
-Bộ **5 hình Deep MGDAN** được vẽ lại theo hướng *methodology diagram*: panel nền màu, module có icon,
+Bộ **5 hình Tripartite-MGDAN** được vẽ lại theo hướng *methodology diagram*: panel nền màu, module có icon,
 input/output trực quan, và **neuron/spine nhìn thấy được** thay vì chỉ các hộp “layer”.
 
-> **Phạm vi:** chỉ còn **Deep MGDAN** (`TripartiteMGDANNet` hiện tại). MGDAN v1 đã được bỏ khỏi bộ hình;
-> lý do: hai phiên bản không còn là một dây chuyền kế thừa trực tiếp, nên vẽ “MGDAN → Deep MGDAN” gây
+> **Phạm vi:** chỉ còn **Tripartite-MGDAN** (`TripartiteMGDANNet` hiện tại). MGDAN v1 đã được bỏ khỏi bộ hình;
+> lý do: hai phiên bản không còn là một dây chuyền kế thừa trực tiếp, nên vẽ “MGDAN → Tripartite-MGDAN” gây
 > hiểu nhầm. Nếu cần tư liệu lịch sử, xem commit `eefb941`.
 
 | Thuộc tính | Giá trị |
@@ -21,11 +21,11 @@ input/output trực quan, và **neuron/spine nhìn thấy được** thay vì ch
 
 | # | Hình | Nội dung chính | Tệp |
 |---|---|---|---|
-| 1 | **Deep MGDAN block** | M territory × S spine neuron; `w_s`, `g_s`, `W_up`, soma, astrocyte; zoom 1 spine | [PDF](fig1_block_structure.pdf) · [PNG](fig1_block_structure.png) |
-| 2 | **Deep MGDAN network** | `L` block, neuron grid theo territory, `C`, control plane, `f_glia`, dual readout | [PDF](fig2_deep_network.pdf) · [PNG](fig2_deep_network.png) |
+| 1 | **Tripartite-MGDAN block** | M territory × S spine neuron; `w_s`, `g_s`, `W_up`, soma, astrocyte; zoom 1 spine | [PDF](fig1_block_structure.pdf) · [PNG](fig1_block_structure.png) |
+| 2 | **Tripartite-MGDAN network** | `L` block, neuron grid theo territory, `C`, control plane, `f_glia`, dual readout | [PDF](fig2_deep_network.pdf) · [PNG](fig2_deep_network.png) |
 | 3 | **Forward pipeline** | Routing `K/C` → `π`; `πA_owner` → `g`; `W_down/u/⊙/W_up` → `c`; residual + readout | [PDF](fig3_forward_pipeline.pdf) · [PNG](fig3_forward_pipeline.png) |
 | 4 | **Learning system** | Metabolic `E_m/Ca/γ_m`; structural grow/prune; local-clock optimizer; closed loop | [PDF](fig4_learning_system.pdf) · [PNG](fig4_learning_system.png) |
-| 5 | **MLP vs Deep MGDAN** | MLP dense vs territory-routed spine neurons; drop-in strip | [PDF](fig5_mlp_vs_deep.pdf) · [PNG](fig5_mlp_vs_deep.png) |
+| 5 | **MLP vs Tripartite-MGDAN** | MLP dense vs territory-routed spine neurons; drop-in strip | [PDF](fig5_mlp_vs_deep.pdf) · [PNG](fig5_mlp_vs_deep.png) |
 
 `manifest.json` chứa kích thước, dung lượng và SHA-256 của từng PDF.
 
@@ -33,14 +33,14 @@ input/output trực quan, và **neuron/spine nhìn thấy được** thay vì ch
 
 ## 2. Caption tiếng Anh (dán vào bản thảo)
 
-**Fig. 1.** One Deep-MGDAN block at neuron level. The block contains `M` territories (illustrated with
+**Fig. 1.** One Tripartite-MGDAN block at neuron level. The block contains `M` territories (illustrated with
 `M = 3`) and `S` spine neurons (four per territory). Each spine computes
 `u_s = φ(w_s^T h + b_s)`, receives the gate `g_s = (π A_owner)_s`, and writes
 `z_s = u_s g_s` through its axon weight `W_up[s]` to the soma. The soma adds the residual `h` and
 applies RMS divisive normalisation. An astrocyte controller sets `E_m`, Ca²⁺ and `γ_m`; `γ_m` gates
 the gradients (dashed), not the forward activations. The right panel zooms into one spine neuron.
 
-**Fig. 2.** The Deep-MGDAN network. `L` blocks are shown with their spine neurons coloured by
+**Fig. 2.** The Tripartite-MGDAN network. `L` blocks are shown with their spine neurons coloured by
 territory; routing selects the top-k territories in each block, and `C` couples routing across blocks.
 A per-layer astrocyte control plane supplies `E_m`, Ca²⁺ and `γ_m`. The glial code `f_glia` and the
 PV+ anchored stream `x̂` feed a dual-stream readout that combines a fast head `W_fast` with a
@@ -59,7 +59,7 @@ age, `γ = 0` bit-exact freeze and reset. (d) Closed loop: fast step → shift d
 sleep phase, with no task ID and no replay.
 
 **Fig. 5.** Neuron-level comparison with the MLP baseline. The MLP uses dense edges and one hyperplane
-per neuron, with every weight updated. The Deep-MGDAN block routes each token to a sparse set of
+per neuron, with every weight updated. The Tripartite-MGDAN block routes each token to a sparse set of
 territories, activates a subset of spine neurons, and gates plasticity through the astrocyte. The
 bottom strip shows the same spine module `S` dropped into MLP, Transformer and 1D-ResNet backbones.
 
@@ -71,7 +71,7 @@ bottom strip shows the same spine module `S` dropped into MLP, Transformer and 1
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig2_deep_network.pdf}
-  \caption{The Deep-MGDAN network. ...}
+  \caption{The Tripartite-MGDAN network. ...}
   \label{fig:deep-network}
 \end{figure*}
 ```
@@ -137,7 +137,7 @@ Code:
    `W_up` → residual + norm. Đây là toàn bộ forward.”
 4. **Hình 4:** “Astrocyte không bật/tắt forward. Nó quyết định territory nào còn được học
    (`γ_m`), có mọc/cắt spine không, và optimizer chạy theo local clock.”
-5. **Hình 5:** “MLP là một hyperplane/neuron, cạnh dày đặc, mọi weight đều cập nhật. Deep MGDAN là
+5. **Hình 5:** “MLP là một hyperplane/neuron, cạnh dày đặc, mọi weight đều cập nhật. Tripartite-MGDAN là
    hỗn hợp spine thưa, có router và astrocyte điều khiển plasticity.”
 
 ---
@@ -151,4 +151,4 @@ Code:
 - `C` là buffer cập nhật Hebbian, không phải ma trận học bằng backprop.
 - `γ` nhân vào gradient, không nhân vào forward; hình dùng nét đứt để phân biệt.
 - Hình không chứa số liệu benchmark; không dùng để chứng minh vượt MLP.
-- Các hình trước (MGDAN v1, “MGDAN → Deep MGDAN”, 7 hình cũ) đã được xoá khỏi `docs/figures/`.
+- Các hình trước (MGDAN v1, “MGDAN → Tripartite-MGDAN”, 7 hình cũ) đã được xoá khỏi `docs/figures/`.

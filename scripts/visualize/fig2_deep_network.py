@@ -1,4 +1,4 @@
-"""Fig. 2 -- Deep MGDAN network: L blocks with visible spine neurons, C coupling, control plane, readout."""
+"""Fig. 2 -- Tripartite-MGDAN network: L blocks with visible spine neurons, C coupling, control plane, readout."""
 
 from __future__ import annotations
 

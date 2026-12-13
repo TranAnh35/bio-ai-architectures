@@ -14,7 +14,7 @@ Quy trình 6 giai đoạn giúp chuyển hóa một cơ chế y sinh thành ki�
 
 Mỗi giai đoạn kết thúc bằng một **Go/No-Go Gate**. Không chuyển sang giai đoạn sau nếu cổng hiện tại chưa đạt. Tiêu chí gate được chốt *trước* khi chạy — không được sửa ngược để ép pass.
 
-> **Phiếu mẫu đính kèm:** [01_gap_scorecard.md](./resources/01_gap_scorecard.md) (Stage 0), [02_operator_spec.md](./resources/02_operator_spec.md) (Stage 1–2), [03_ablation_matrix.md](./resources/03_ablation_matrix.md) (Stage 3–5). Điền phiếu vào `research/<candidate>/` cùng artifact của stage tương ứng.
+> **Phiếu mẫu đính kèm:** [01_gap_scorecard.md](./resources/01_gap_scorecard.md) (Stage 0), [02_operator_spec.md](./resources/02_operator_spec.md) (Stage 1–2), [03_ablation_matrix.md](./resources/03_ablation_matrix.md) (Stage 3–5). Điền phiếu vào `docs/` (không ghi `.md` vào `research/<candidate>/` vì CI guardrail chỉ cho phép JSON ở đó).
 
 ---
 
@@ -52,7 +52,7 @@ Mỗi giai đoạn kết thúc bằng một **Go/No-Go Gate**. Không chuyển s
 - [ ] Trả lời rõ ràng câu hỏi: *"Tại sao một MLP/Transformer lớn hơn + regularization không thể tái tạo đặc tính này?"*
 - [ ] Các bất biến toán học cốt lõi và định lý cận trên đã được **chứng minh kiểm máy bằng Lean 4** trong `formal/<candidate>/` (`lake build` pass, `0 sorry`, `0 custom axiom`) trước khi viết code PyTorch/JAX.
 
-> **Ran giới Gate 1:** Lean chứng minh bất biến của **spec toán** trích xuất từ sinh học — KHÔNG chứng minh cơ chế sinh học. Bằng chứng sinh học được kiểm tại Gate 0; độ trung thực của spec so với sinh học được grade L1/L2/L3 (xem Provenance Table trong `02_operator_spec.md`) và kiểm chứng falsifiable tại Stage 5.
+> **Ranh giới Gate 1:** Lean chứng minh bất biến của **spec toán** trích xuất từ sinh học — KHÔNG chứng minh cơ chế sinh học. Bằng chứng sinh học được kiểm tại Gate 0; độ trung thực của spec so với sinh học được grade L1/L2/L3 (xem Provenance Table trong `02_operator_spec.md`) và kiểm chứng falsifiable tại Stage 5.
 
 ---
 
@@ -113,5 +113,5 @@ Mỗi giai đoạn kết thúc bằng một **Go/No-Go Gate**. Không chuyển s
    - *Nhà thần kinh học/y sinh học thực nghiệm học được gì mới từ mô hình này?*
 
 **Go/No-Go Gate 5:**
-- [ ] Đạt 4/4 tiêu chuẩn kỷ luật trong `GEMINI.md`.
+- [ ] Đạt 7/7 nguyên tắc kỷ luật trong `GEMINI.md`.
 - [ ] Có ít nhất 1 dự đoán sinh học kiểm chứng/bác bỏ được rõ ràng.

@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import torch
 
-from .baselines_cl import CosineNCM, RanPAC
+from .baselines_cl import ACIL, CosineNCM, RanPAC
 from .diagnostics import (
     audit_benchmark_run,
     compute_dormant_ratio,
@@ -31,7 +31,7 @@ def _train_step(
     xb: torch.Tensor,
     yb: torch.Tensor,
 ) -> torch.Tensor:
-    if isinstance(model, (CosineNCM, RanPAC)):
+    if isinstance(model, (CosineNCM, RanPAC, ACIL)):
         return xb.new_zeros(())
     optimizer.zero_grad(set_to_none=True)
     # Pure forward pass: ZERO target leakage into routing (Lean F1) & ZERO per-step `.item()` GPU sync!
@@ -84,7 +84,7 @@ def eval_static_iid(
     optimizer = model.build_optimizer(lr=lr, weight_decay=1e-4, optimizer_type="adamw")
     n_tr = int(X_tr.shape[0])
     steps_per_epoch = max(1, (n_tr + batch_size - 1) // batch_size)
-    use_external_sched = (not isinstance(model, (CosineNCM, RanPAC))) and (
+    use_external_sched = (not isinstance(model, (CosineNCM, RanPAC, ACIL))) and (
         not getattr(model, "uses_endogenous_clock", False)
     )
     scheduler = (
@@ -161,10 +161,18 @@ def eval_split_class_il(
     lr: float = 2e-3,
     device: torch.device = torch.device("cpu"),
     progress_cb: Optional[Callable[[int, int, float, float], None]] = None,
+    allow_task_id_eval: bool = False,
+    class_order: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
-    """Track 1B & Track 2: Strict Replay-Free Class-IL (full epochs, 100% on_task_end, 100% test set)."""
+    """Track 1B & Track 2: Strict Class-IL (full epochs, 100% on_task_end, 100% test set, per-task AIA).
+
+    `allow_task_id_eval` defaults to False so Class-IL models NEVER receive task IDs at test time
+    (only set True for explicit Task-IL Oracles such as `XdG+SI (Oracle)`).
+    """
     optimizer = model.build_optimizer(lr=lr, weight_decay=0.0, optimizer_type="adamw")
-    task_splits = [(t * classes_per_task, (t + 1) * classes_per_task) for t in range(num_tasks)]
+    total_classes = num_tasks * classes_per_task
+    order = list(class_order) if class_order is not None else list(range(total_classes))
+    task_class_lists = [order[t * classes_per_task : (t + 1) * classes_per_task] for t in range(num_tasks)]
 
     t_wall0 = time.perf_counter()
     train_sec = 0.0
@@ -173,16 +181,21 @@ def eval_split_class_il(
     train_samples_seen = 0
     total_train_in_tasks = 0
     last_loss_t = torch.tensor(0.0, device=device)
+    per_task_aia: List[float] = []
+    seen_classes: List[int] = []
 
-    for t_idx, (c_lo, c_hi) in enumerate(task_splits):
+    for t_idx, t_classes in enumerate(task_class_lists):
+        model.train()
+        c_lo, c_hi = min(t_classes), max(t_classes) + 1
         model.set_active_classes(c_lo, c_hi)
         model.set_task_id(t_idx)
-        mask = (y_tr >= c_lo) & (y_tr < c_hi)
+        cls_tensor = torch.tensor(t_classes, device=y_tr.device, dtype=y_tr.dtype)
+        mask = torch.isin(y_tr, cls_tensor)
         Xt, yt = X_tr[mask], y_tr[mask]
         n_t = int(Xt.shape[0])
         total_train_in_tasks += n_t
         steps_t = max(1, epochs_per_task * ((n_t + batch_size - 1) // batch_size))
-        use_external_sched = (not isinstance(model, (CosineNCM, RanPAC))) and (
+        use_external_sched = (not isinstance(model, (CosineNCM, RanPAC, ACIL))) and (
             not getattr(model, "uses_endogenous_clock", False)
         )
         for pg in optimizer.param_groups:
@@ -216,10 +229,29 @@ def eval_split_class_il(
             torch.cuda.synchronize()
         consolidation_sec += time.perf_counter() - t_tr1
 
+        # Per-task Average Incremental Accuracy (AIA) on all seen classes so far
+        seen_classes.extend(t_classes)
+        if not allow_task_id_eval:
+            seen_t = torch.tensor(seen_classes, device=y_te.device, dtype=y_te.dtype)
+            m_seen = torch.isin(y_te, seen_t)
+            aia_t, _, _ = _eval_full_tensor(model, X_te[m_seen], y_te[m_seen])
+            per_task_aia.append(aia_t)
+        else:
+            seen_accs = []
+            for prev_idx in range(t_idx + 1):
+                model.set_task_id(prev_idx)
+                p_t = torch.tensor(task_class_lists[prev_idx], device=y_te.device, dtype=y_te.dtype)
+                m_p = torch.isin(y_te, p_t)
+                acc_p, _, _ = _eval_full_tensor(model, X_te[m_p], y_te[m_p])
+                seen_accs.append(acc_p)
+            per_task_aia.append(sum(seen_accs) / max(1, len(seen_accs)))
+
         if progress_cb is not None:
-            m_te = (y_te >= c_lo) & (y_te < c_hi)
+            m_te = torch.isin(y_te, cls_tensor)
+            if allow_task_id_eval:
+                model.set_task_id(t_idx)
             t_acc, _, _ = _eval_full_tensor(model, X_te[m_te], y_te[m_te])
-            progress_cb(t_idx + 1, len(task_splits), t_acc, time.perf_counter() - t_wall0)
+            progress_cb(t_idx + 1, len(task_class_lists), t_acc, time.perf_counter() - t_wall0)
 
     ms_per_step = (train_sec * 1000.0) / max(1, total_steps)
     consolidation_ms = consolidation_sec * 1000.0
@@ -228,9 +260,11 @@ def eval_split_class_il(
     per_task_acc: List[float] = []
     eval_hiddens: List[torch.Tensor] = []
     test_eval_total = 0
-    for t_idx, (c_lo, c_hi) in enumerate(task_splits):
-        model.set_task_id(t_idx)
-        mask = (y_te >= c_lo) & (y_te < c_hi)
+    for t_idx, t_classes in enumerate(task_class_lists):
+        if allow_task_id_eval:
+            model.set_task_id(t_idx)
+        cls_tensor = torch.tensor(t_classes, device=y_te.device, dtype=y_te.dtype)
+        mask = torch.isin(y_te, cls_tensor)
         acc_t, n_ev, h_t = _eval_full_tensor(model, X_te[mask], y_te[mask])
         per_task_acc.append(acc_t)
         test_eval_total += n_ev
@@ -240,6 +274,7 @@ def eval_split_class_il(
     h_cat = torch.cat(eval_hiddens, dim=0) if eval_hiddens else None
     avg_class_il = sum(per_task_acc) / max(1, len(per_task_acc))
     old_ret = sum(per_task_acc[:-1]) / max(1, len(per_task_acc) - 1)
+    aia = sum(per_task_aia) / max(1, len(per_task_aia))
     mem = compute_total_memory_kb(model, optimizer)
     act_spars = float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0
 
@@ -251,10 +286,128 @@ def eval_split_class_il(
     )
     return {
         "class_il_avg": avg_class_il,
+        "aia": aia,
         "old_tasks_ret": old_ret,
         "last_task_acc": per_task_acc[-1],
         "ms_per_step": ms_per_step,
         "consolidation_ms": consolidation_ms,
+        "total_mem_kb": mem["total_kb"],
+        "flops_per_sample": float(model.flops_per_sample()),
+        "eff_synops": float(model.effective_synops_per_sample(act_spars)),
+        "act_sparsity": act_spars,
+        "dormant_ratio": compute_dormant_ratio(h_cat),
+        "effective_rank": compute_effective_rank(h_cat),
+        "audit_stamp": stamp,
+    }
+
+
+def eval_boundary_free_stream(
+    model: ContinualModelBase,
+    X_tr: torch.Tensor,
+    y_tr: torch.Tensor,
+    X_te: torch.Tensor,
+    y_te: torch.Tensor,
+    num_segments: int = 5,
+    classes_per_segment: int = 2,
+    blurry_frac: float = 0.25,
+    epochs_per_segment: int = 5,
+    batch_size: int = 128,
+    lr: float = 2e-3,
+    device: torch.device = torch.device("cpu"),
+    progress_cb: Optional[Callable[[int, int, float, float], None]] = None,
+) -> Dict[str, Any]:
+    """Task-Boundary-Free Blurry Streaming Class-IL (ZERO `on_task_end`, ZERO `set_task_id`, ZERO `set_active_classes`).
+
+    Partition `(X_tr, y_tr)` into `num_segments` overlapping blurry phases (75% primary classes +
+    25% blurry overlap from other classes), visiting 100% of samples exactly `epochs_per_segment`
+    times. Models adapt strictly online via `_train_step` + `model.online_capture_step(xb, yb)`.
+    """
+    optimizer = model.build_optimizer(lr=lr, weight_decay=0.0, optimizer_type="adamw")
+    total_classes = num_segments * classes_per_segment
+    seg_indices: List[List[torch.Tensor]] = [[] for _ in range(num_segments)]
+
+    for seg_idx in range(num_segments):
+        c_lo = seg_idx * classes_per_segment
+        c_hi = (seg_idx + 1) * classes_per_segment
+        idx_c = torch.nonzero((y_tr >= c_lo) & (y_tr < c_hi), as_tuple=False).squeeze(-1)
+        perm_c = idx_c[torch.randperm(int(idx_c.shape[0]), device=device)]
+        n_c = int(perm_c.shape[0])
+        n_blur = int(round(n_c * blurry_frac))
+        n_main = n_c - n_blur
+        seg_indices[seg_idx].append(perm_c[:n_main])
+        if n_blur > 0 and num_segments > 1:
+            other_segs = [s for s in range(num_segments) if s != seg_idx]
+            chunks = torch.chunk(perm_c[n_main:], len(other_segs))
+            for s_dst, ch in zip(other_segs, chunks):
+                if ch.numel() > 0:
+                    seg_indices[s_dst].append(ch)
+
+    segments = [torch.cat(parts, dim=0) for parts in seg_indices]
+    total_train_in_stream = sum(int(s.shape[0]) for s in segments)
+
+    t_wall0 = time.perf_counter()
+    train_sec = 0.0
+    total_steps = 0
+    train_samples_seen = 0
+    last_loss_t = torch.tensor(0.0, device=device)
+
+    model.train()
+    for seg_idx, seg_idx_t in enumerate(segments):
+        n_s = int(seg_idx_t.shape[0])
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t_s0 = time.perf_counter()
+        for _ in range(epochs_per_segment):
+            order = seg_idx_t[torch.randperm(n_s, device=device)]
+            for i in range(0, n_s, batch_size):
+                idx = order[i : i + batch_size]
+                xb, yb = X_tr[idx], y_tr[idx]
+                last_loss_t = _train_step(model, optimizer, xb, yb)
+                model.online_capture_step(xb, yb)
+                train_samples_seen += int(idx.shape[0])
+                total_steps += 1
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        train_sec += time.perf_counter() - t_s0
+        if progress_cb is not None:
+            acc_so_far, _, _ = _eval_full_tensor(model, X_te, y_te)
+            progress_cb(seg_idx + 1, num_segments, acc_so_far, time.perf_counter() - t_wall0)
+
+    ms_per_step = (train_sec * 1000.0) / max(1, total_steps)
+    last_loss = float(last_loss_t.item())
+
+    per_seg_acc: List[float] = []
+    eval_hiddens: List[torch.Tensor] = []
+    test_eval_total = 0
+    for seg_idx in range(num_segments):
+        c_lo = seg_idx * classes_per_segment
+        c_hi = (seg_idx + 1) * classes_per_segment
+        mask = (y_te >= c_lo) & (y_te < c_hi)
+        acc_s, n_ev, h_s = _eval_full_tensor(model, X_te[mask], y_te[mask])
+        per_seg_acc.append(acc_s)
+        test_eval_total += n_ev
+        if h_s is not None:
+            eval_hiddens.append(h_s)
+
+    h_cat = torch.cat(eval_hiddens, dim=0) if eval_hiddens else None
+    avg_class_il = sum(per_seg_acc) / max(1, len(per_seg_acc))
+    old_ret = sum(per_seg_acc[:-1]) / max(1, len(per_seg_acc) - 1)
+    mem = compute_total_memory_kb(model, optimizer)
+    act_spars = float((h_cat.abs() < 1e-4).float().mean().item()) if h_cat is not None else 0.0
+
+    active_tr = torch.empty(total_train_in_stream)
+    active_te = torch.empty(test_eval_total)
+    stamp = audit_benchmark_run(
+        model, active_tr, active_tr, active_te, active_te,
+        epochs_per_segment, train_samples_seen, test_eval_total, last_loss,
+    )
+    del total_classes
+    return {
+        "class_il_avg": avg_class_il,
+        "old_tasks_ret": old_ret,
+        "last_task_acc": per_seg_acc[-1],
+        "ms_per_step": ms_per_step,
+        "consolidation_ms": 0.0,
         "total_mem_kb": mem["total_kb"],
         "flops_per_sample": float(model.flops_per_sample()),
         "eff_synops": float(model.effective_synops_per_sample(act_spars)),

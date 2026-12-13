@@ -71,8 +71,9 @@ def runTrajectory {M : ℕ} (cfg : DynamicsConfig) :
 
 /--
 Theorem R1 (`error_guided_recruitment_monotone`):
-Once a territory `m` is recruited (`committed = true`), it remains committed across any
-arbitrary trajectory (and firing `recruit_m = true` immediately commits an uncommitted territory).
+On quiet/non-replenish intervals (`replenish = 0`, no LC-NE saturation recycling), once a territory `m`
+is recruited (`committed = true`), it remains committed across any trajectory. (Note: PyTorch's
+LC-NE burst recovery intentionally resets `key_committed` on recycled LRU slots when saturated.)
 -/
 theorem R1_error_guided_recruitment_monotone {M : ℕ} (cfg : DynamicsConfig) (m : Fin M) :
     ∀ (batches : List (StepInput M)) (s : SystemState M),
@@ -369,8 +370,8 @@ theorem budgetGamma_eq_zero_iff (E : ℝ) : budgetGamma E = 0 ↔ E ≤ 0.05 := 
     rw [div_le_iff₀ h05, zero_mul]
     exact sub_nonpos.mpr h
 
-/-- Saturation region: γ(E) = 1 once E ≥ 1.05 (budget headroom fully open). -/
-theorem budgetGamma_eq_one_of_ge (E : ℝ) (hE : 1.05 ≤ E) : budgetGamma E = 1 := by
+/-- Saturation region: γ(E) = 1 once E ≥ 0.55 (non-vacuous on E ∈ [0, 1], since (0.55 - 0.05)/0.5 = 1). -/
+theorem budgetGamma_eq_one_of_ge (E : ℝ) (hE : 0.55 ≤ E) : budgetGamma E = 1 := by
   unfold budgetGamma
   rw [clipUnit_eq_one_iff]
   have : (1 : ℝ) ≤ (E - 0.05) / 0.5 := by

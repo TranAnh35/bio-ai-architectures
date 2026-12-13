@@ -1,4 +1,4 @@
-"""IEEE-style vector drawing toolkit for the MGDAN / Deep-MGDAN figure suite.
+"""IEEE-style vector drawing toolkit for the MGDAN / Tripartite-MGDAN figure suite.
 
 Design rules enforced here
 --------------------------
@@ -30,11 +30,9 @@ from matplotlib.patches import (
     Circle,
     FancyArrowPatch,
     FancyBboxPatch,
-    PathPatch,
     Polygon,
     Rectangle,
 )
-from matplotlib.path import Path as MplPath
 import numpy as np
 
 # ----------------------------------------------------------------------------- palette

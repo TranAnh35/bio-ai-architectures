@@ -1,4 +1,4 @@
-% IEEEtran figure block -- Deep-MGDAN methodology figures (double-column)
+% IEEEtran figure block -- Tripartite-MGDAN methodology figures (double-column)
 % Requires \usepackage{graphicx}. Paths assume this file sits in docs/figures
 % and the manuscript compiles with docs/figures copied to figures/.
 % All PDFs are 7.16 in wide (IEEE \textwidth); fonts embedded (TrueType).
@@ -6,7 +6,7 @@
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig1_block_structure.pdf}
-  \caption{One Deep-MGDAN block at neuron level. The block contains $M$ territories (illustrated with
+  \caption{One Tripartite-MGDAN block at neuron level. The block contains $M$ territories (illustrated with
   $M=3$) and $S$ spine neurons (four per territory). Each spine computes
   $u_s=\phi(w_s^{\top}h+b_s)$, receives the gate $g_s=(\pi A_{\mathrm{owner}})_s$, and writes
   $z_s=u_s g_s$ through its axon weight $W^{\uparrow}_{s}$ to the soma. The soma adds the residual $h$
@@ -19,7 +19,7 @@
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig2_deep_network.pdf}
-  \caption{The Deep-MGDAN network. $L$ blocks are shown with their spine neurons coloured by territory;
+  \caption{The Tripartite-MGDAN network. $L$ blocks are shown with their spine neurons coloured by territory;
   routing selects the top-$k$ territories in each block, and $C$ couples routing across blocks. A
   per-layer astrocyte control plane supplies $E_m$, Ca$^{2+}$ and $\gamma_m$. The glial code
   $f_{\mathrm{glia}}$ and the PV$+$ anchored stream $\hat{x}$ feed a dual-stream readout that combines a
@@ -55,7 +55,7 @@
   \centering
   \includegraphics[width=\textwidth]{figures/fig5_mlp_vs_deep.pdf}
   \caption{Neuron-level comparison with the MLP baseline. The MLP uses dense edges and one hyperplane
-  per neuron, with every weight updated. The Deep-MGDAN block routes each token to a sparse set of
+  per neuron, with every weight updated. The Tripartite-MGDAN block routes each token to a sparse set of
   territories, activates a subset of spine neurons, and gates plasticity through the astrocyte. The
   bottom strip shows the same spine module $S$ dropped into MLP, Transformer and 1D-ResNet backbones.}
   \label{fig:mlp-vs-deep}

@@ -6,7 +6,7 @@ Upgraded from abstract scalar rings to genuine Mathlib `ℝ` and `Fin d → ℝ`
    exact zero-sum orthogonality to the DC cone axis, and the Euclidean Cone-Energy Decomposition
    explaining positive-orthant ReLU feature cone collapse!
 2. Localized Dendritic Affinity & BCM Sliding Receptive Radius (`P1`, `P1b`, `P1c`)
-3. Homeostatic Non-Dead Dendritic Sensitivity (`P2`) & Bounded Energy Readout (`P3a`, `P3b`)
+3. Homeostatic Non-Dead Dendritic Sensitivity (`P2`)
 4. Two-Timescale Continuous-Mass Astrocytic State (`P4`–`P8`)
 5. Commutative Astrocytic Hebbian Associative Memory (`P9a`, `P9b`, `P10`)
 -/
@@ -118,7 +118,7 @@ theorem P1c_bcm_sliding_radius_dominates_mean_and_monotone
   constructor <;> nlinarith
 
 -- ============================================================================
--- Primitive 2: Homeostatic Dendritic Slope & Bounded Energy Readout
+-- Primitive 2: Homeostatic Dendritic Slope
 -- ============================================================================
 
 def homeoSlope (s_main eps_homeo : ℝ) : ℝ :=
@@ -128,27 +128,6 @@ theorem P2_homeo_non_dead_slope (s_main eps_homeo : ℝ) (hMain : 0 ≤ s_main) 
     eps_homeo ≤ homeoSlope s_main eps_homeo := by
   unfold homeoSlope
   linarith
-
-def boundedEnergyReadout (s_max u inv_denom : ℝ) : ℝ :=
-  s_max * (relu u * inv_denom)
-
-theorem P3a_bounded_readout_zero_on_nonpos
-    (s_max u inv_denom : ℝ) (hu : u ≤ 0) :
-    boundedEnergyReadout s_max u inv_denom = 0 := by
-  unfold boundedEnergyReadout
-  rw [relu_eq_zero_of_le_zero hu]
-  ring
-
-theorem P3b_bounded_readout_in_box
-    (s_max u inv_denom : ℝ)
-    (hs : 0 ≤ s_max) (hInv : 0 ≤ inv_denom) (hUnit : relu u * inv_denom ≤ 1) :
-    0 ≤ boundedEnergyReadout s_max u inv_denom ∧
-    boundedEnergyReadout s_max u inv_denom ≤ s_max := by
-  unfold boundedEnergyReadout
-  have hRelu := relu_nonneg u
-  constructor
-  · exact mul_nonneg hs (mul_nonneg hRelu hInv)
-  · nlinarith
 
 -- ============================================================================
 -- Primitive 3: Two-Timescale Continuous-Mass Astrocytic State

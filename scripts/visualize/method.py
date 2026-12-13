@@ -1,4 +1,4 @@
-"""Methodology-diagram toolkit for the Deep-MGDAN figure suite.
+"""Methodology-diagram toolkit for the Tripartite-MGDAN figure suite.
 
 Visual language (inspired by component-style methodology figures):
 * pastel panel lanes with a short title, white module cards, vector icons;
@@ -9,16 +9,14 @@ Visual language (inspired by component-style methodology figures):
 
 from __future__ import annotations
 
-import math
-from pathlib import Path
 
 import numpy as np
-from matplotlib.patches import Circle, Ellipse, FancyArrowPatch, Polygon, Rectangle, Wedge
+from matplotlib.patches import Circle, Ellipse, Polygon, Rectangle, Wedge
 
 try:  # package or direct import
-    from .ieee import Canvas, C as BASE
+    from .ieee import Canvas
 except ImportError:  # pragma: no cover
-    from ieee import Canvas, C as BASE
+    from ieee import Canvas
 
 
 # --------------------------------------------------------------------------- palette

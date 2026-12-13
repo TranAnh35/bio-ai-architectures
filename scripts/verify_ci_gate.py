@@ -34,12 +34,12 @@ def run_local_gate(include_lean: bool = False) -> int:
 
     ruff = shutil.which("ruff")
     if ruff is not None:
-        if _run([ruff, "check", "src/candidate1_mgdan", "tests", "scripts/verify_ci_gate.py"]) != 0:
+        if _run([ruff, "check", "src/candidate1_mgdan", "tests", "scripts"]) != 0:
             return 1
     else:
         chk = subprocess.run([sys.executable, "-m", "ruff", "--version"], capture_output=True)
         if chk.returncode == 0:
-            if _run([sys.executable, "-m", "ruff", "check", "src/candidate1_mgdan", "tests", "scripts/verify_ci_gate.py"]) != 0:
+            if _run([sys.executable, "-m", "ruff", "check", "src/candidate1_mgdan", "tests", "scripts"]) != 0:
                 return 1
         else:
             print("[warn] ruff not installed locally; install via `pip install ruff` for exact local lint parity.")

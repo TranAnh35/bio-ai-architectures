@@ -40,15 +40,21 @@ BASELINE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "sanity_config": {"suite": "track1b_split_fmnist", "note": "smoke-mode slice trước khi full reproduction"},
     },
     "SI": {
-        "paper": {"doi": "10.1073/pnas.1703295114", "venue": "PNAS 2017"},
+        "paper": {"doi": "10.48550/arXiv.1703.04200", "venue": "ICML 2017 (Zenke et al., PMLR 70)"},
         "kind": "regularization",
         "math_check": "test_si_path_integral_exact",
         "sanity_config": {"suite": "track1b_split_fmnist"},
     },
     "RanPAC": {
-        "paper": {"doi": "10.48550/arXiv.2210.15252", "venue": "NeurIPS 2023"},
+        "paper": {"doi": "10.48550/arXiv.2307.02251", "venue": "NeurIPS 2023 (McDonnell et al.)"},
         "kind": "analytic",
         "math_check": "test_ranpac_matches_sklearn_ridge_exact",
+        "sanity_config": {"suite": "track1b_vision_cifar100"},
+    },
+    "ACIL": {
+        "paper": {"doi": "10.48550/arXiv.2205.14922", "venue": "NeurIPS 2022 (Zhuang et al.)"},
+        "kind": "analytic",
+        "math_check": "test_acil_matches_sklearn_ridge_and_streaming_exact",
         "sanity_config": {"suite": "track1b_vision_cifar100"},
     },
     "CBP": {
@@ -58,19 +64,22 @@ BASELINE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "sanity_config": {"suite": "track1b_permuted_mnist"},
     },
     "XdG+SI": {
-        "paper": {"doi": "10.1073/pnas.1711189115", "venue": "PNAS 2018 (XdG) + SI 2017"},
+        "paper": {"doi": "10.1073/pnas.1803839115", "venue": "PNAS 2018 (Masse et al.) + ICML 2017 (SI)"},
         "kind": "expansion",
         "math_check": "test_xdg_param_match_and_mask_orthogonality",
         "sanity_config": {"suite": "track1b_vision_cifar100"},
     },
     "NeuronAstrocyte (PNAS 2023)": {
-        "paper": {"doi": "10.1073/pnas.2417788122", "venue": "PNAS 2025"},
+        "paper": {
+            "doi": "10.1073/pnas.2219150120",
+            "venue": "PNAS 2023 (Kozachkov et al.; 2025 follow-up 10.1073/pnas.2417788122)",
+        },
         "kind": "bio_neighbor",
         "math_check": "test_neuron_astrocyte_pnas2023_sequence_state_recurrence",
         "sanity_config": {"suite": "track1b_nlp_20ng"},
     },
     "ActiveDendrites": {
-        "paper": {"doi": "10.48550/arXiv.2201.00042", "venue": "ICLR 2024 (Iyer et al.)"},
+        "paper": {"doi": "10.48550/arXiv.2201.00042", "venue": "Frontiers in Neurorobotics 2022 (Iyer et al.)"},
         "kind": "bio_neighbor",
         "math_check": "test_active_dendrites_kwta_and_boosting",
         "sanity_config": {"suite": "track1b_vision_cifar100"},
@@ -88,7 +97,7 @@ BASELINE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "sanity_config": {"suite": "track1b_split_fmnist"},
     },
     "DER": {
-        "paper": {"doi": "10.48550/arXiv.2004.07203", "venue": "NeurIPS 2020 (Buzzega et al.)"},
+        "paper": {"doi": "10.48550/arXiv.2004.07211", "venue": "NeurIPS 2020 (Buzzega et al., DER++)"},
         "kind": "replay_tiny_buffer",
         "math_check": "test_der_dark_knowledge_distillation_exact",
         "sanity_config": {"suite": "track1b_split_fmnist"},
@@ -142,24 +151,62 @@ def list_registry() -> None:
 
 
 def math_check(name: str) -> int:
-    """Chạy pytest math-fidelity check tương ứng của baseline."""
+    """Chạy pytest math-fidelity check tương ứng của baseline (hoặc 'all' cho toàn bộ registry)."""
+    import subprocess
+
+    if name.lower() == "all":
+        rc = 0
+        for bname, meta in BASELINE_REGISTRY.items():
+            code = subprocess.call(
+                [sys.executable, "-m", "pytest", "tests/test_baselines_fidelity.py", "-k", meta["math_check"], "-q"],
+                cwd=REPO_ROOT,
+            )
+            if code != 0:
+                print(f"[FAIL] {bname} ({meta['math_check']})", file=sys.stderr)
+                rc = code
+        return rc
+
     meta = BASELINE_REGISTRY.get(name)
     if meta is None:
         print(f"Unknown baseline: {name}", file=sys.stderr)
         return 2
-    import subprocess
-
     return subprocess.call(
         [sys.executable, "-m", "pytest", "tests/test_baselines_fidelity.py", "-k", meta["math_check"], "-q"],
         cwd=REPO_ROOT,
     )
 
 
+def gate4_check() -> int:
+    """Verify baseline_fidelity.json exists and every registered baseline has verdict == 'PASS'."""
+    if not FIDELITY_JSON.exists():
+        print(f"[Gate 4 FAIL] Missing {FIDELITY_JSON} (0/{len(BASELINE_REGISTRY)} baselines recorded).", file=sys.stderr)
+        return 1
+    data = load_fidelity_file()
+    by_name = {e.get("baseline"): e for e in data.get("entries", [])}
+    missing = [b for b in BASELINE_REGISTRY if b not in by_name]
+    failing = [b for b in BASELINE_REGISTRY if b in by_name and by_name[b].get("verdict") != "PASS"]
+    if missing or failing:
+        if missing:
+            print(f"[Gate 4 FAIL] Missing fidelity entries: {missing}", file=sys.stderr)
+        if failing:
+            print(f"[Gate 4 FAIL] Non-PASS fidelity entries: {failing}", file=sys.stderr)
+        return 1
+    print(f"[Gate 4 PASS] All {len(BASELINE_REGISTRY)} baselines verified PASS in {FIDELITY_JSON}.")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--list", action="store_true", help="liệt kê baseline registry")
     ap.add_argument("--record", metavar="ENTRY_JSON", help="ghi 1 entry fidelity (schema spec 06 §4)")
-    ap.add_argument("--math-check", metavar="BASELINE", help="chạy math-fidelity test của baseline")
+    ap.add_argument(
+        "--math-check",
+        nargs="?",
+        const="all",
+        metavar="BASELINE",
+        help="chạy math-fidelity test của baseline (mặc định 'all')",
+    )
+    ap.add_argument("--gate4-check", action="store_true", help="kiểm tra mọi baseline đã PASS trong baseline_fidelity.json")
     args = ap.parse_args()
 
     if args.list:
@@ -170,8 +217,10 @@ def main() -> int:
         out = record_entry(entry)
         print(f"recorded {out['baseline']}: verdict={out['verdict']} deviation={out['deviation_pct']:.3f}")
         return 0
-    if args.math_check:
+    if args.math_check is not None:
         return math_check(args.math_check)
+    if args.gate4_check:
+        return gate4_check()
     ap.print_help()
     return 1
 

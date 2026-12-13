@@ -21,6 +21,7 @@ from pathlib import Path
 import torch
 
 from src.candidate1_mgdan import diagnostics, protocols
+from src.candidate1_mgdan.baselines_cl import AGEM
 from src.candidate1_mgdan.models_native import TripartiteMGDANNet
 from src.candidate1_mgdan.syncytium import (
     AstrocyticAssociativeReadout,
@@ -142,6 +143,7 @@ def test_tripartite_zero_item_in_route() -> None:
         MetaplasticAdamW.step,
         HomeostaticCascadeOptimizer.step,
         protocols._train_step,
+        AGEM.post_backward_gate,
     ):
         tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
         sync_calls = [
@@ -238,3 +240,58 @@ def test_architecture_import_boundaries_and_no_dead_legacy_apis() -> None:
     sync_src = (pkg / "syncytium.py").read_text(encoding="utf-8")
     assert "class BoundedEnergyReadout" not in sync_src, "Dead legacy BoundedEnergyReadout must stay deleted"
     assert "def michaelis_menten_readout" not in sync_src, "Dead legacy michaelis_menten_readout must stay deleted"
+
+
+def test_lean_contract_map_symbols_resolve() -> None:
+    """Every Lean theorem, Python symbol, and test in formal/mgdan/contract_map.json must resolve."""
+    import importlib
+    import json
+
+    cmap_path = REPO_ROOT / "formal" / "mgdan" / "contract_map.json"
+    assert cmap_path.is_file(), f"Missing {cmap_path}"
+    data = json.loads(cmap_path.read_text(encoding="utf-8"))
+    contracts = data.get("contracts", [])
+    assert len(contracts) >= 8
+
+    for row in contracts:
+        lean_file = REPO_ROOT / "formal" / "mgdan" / row["lean_module"]
+        assert lean_file.is_file(), f"Missing Lean module: {lean_file}"
+        lean_text = lean_file.read_text(encoding="utf-8")
+        assert row["lean_theorem"] in lean_text, (
+            f"Lean theorem {row['lean_theorem']} not found in {row['lean_module']}"
+        )
+
+        mod_name, attr_path = row["python_symbol"].split(":", 1)
+        obj = importlib.import_module(mod_name)
+        for part in attr_path.split("."):
+            assert hasattr(obj, part), f"Python symbol {row['python_symbol']} missing attribute {part}"
+            obj = getattr(obj, part)
+
+        test_rel, test_fn = row["test"].split(":", 1)
+        test_file = REPO_ROOT / test_rel
+        assert test_file.is_file(), f"Missing test file: {test_file}"
+        assert f"def {test_fn}" in test_file.read_text(encoding="utf-8"), (
+            f"Test function {test_fn} not found in {test_rel}"
+        )
+
+
+def test_docs_hygiene_no_file_urls_or_ci_traps() -> None:
+    """Forbid local file:/// URLs and CI-breaking research/*.md instructions in live docs."""
+    md_paths = (
+        [REPO_ROOT / "README.md", REPO_ROOT / "formal" / "mgdan" / "README.md"]
+        + sorted((REPO_ROOT / "docs").rglob("*.md"))
+        + sorted((REPO_ROOT / ".agents" / "skills").rglob("*.md"))
+    )
+    file_url_hits = []
+    ci_trap_hits = []
+    for p in md_paths:
+        if not p.is_file():
+            continue
+        txt = p.read_text(encoding="utf-8")
+        rel = str(p.relative_to(REPO_ROOT))
+        if "file:///" in txt:
+            file_url_hits.append(rel)
+        if "research/<candidate>/gate_decisions.md" in txt:
+            ci_trap_hits.append(rel)
+    assert not file_url_hits, f"Local file:/// URLs found in docs: {file_url_hits}"
+    assert not ci_trap_hits, f"CI-violating research/<candidate>/gate_decisions.md path found in: {ci_trap_hits}"

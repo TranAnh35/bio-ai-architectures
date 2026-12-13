@@ -5,7 +5,7 @@
 2. Differential Test 2: Vectorized `DynamicSpineSyncytiumLayer.forward()` vs naive explicit
    per-territory / per-spine sum directly implementing Lean 4 `F5/F7/F8`.
 3. Property-Based Fuzzing: Randomized edge-case matrix across `(M, S, d_in, d_out, top_k, batch_size=1,
-   C, alpha_scale)` verifying `F5`, `F7`, `O1`, `P9b`, `OS1a`, `VD2`, and `CascadeConfig` CFL rejection.
+   C, alpha_scale)` verifying `F5`, `F7`, `O1`, `P9b`, `OS1a`, and `CascadeConfig` CFL rejection.
 4. Runtime Assertions: `AuditStamp` detects NaN/Inf (`finite_ok=False`) and broken spine conservation
    (`spine_conservation_ok=False`).
 """
@@ -115,8 +115,9 @@ def test_differential_homeostatic_cascade_packed_vs_naive_lean_reference() -> No
                 p.copy_(p + (p_prop - p) * act.view(*vshape))
                 if step_idx % cfg.cascade_stride == 0:
                     dt = float(cfg.cascade_stride)
-                    j12 = dt * cfg.g12 * (p - st["ta"])
+                    j12 = dt * cfg.g12 * (p - st["ta"]) * act.view(*vshape)
                     j23 = dt * cfg.g23 * (st["ta"] - st["tp"])
+                    p.sub_(j12 / cfg.c1)
                     st["ta"].add_((j12 - j23) / cfg.c2)
                     st["tp"].add_(j23 / cfg.c3)
             else:
@@ -312,9 +313,9 @@ def test_sufficient_conditions_rejected_at_construction() -> None:
     with pytest.raises(ValueError, match="local_decay_k"):
         HomeostaticCascadeOptimizer([p], local_decay_k=-1.0)
 
-    # Layer level: inv_tau = 1/tau_a must stay in (0,1] (Lean CT1/P4-P8)
+    # Layer level: inv_tau = 1/tau_a must stay in (0,1) (Lean CT1b)
     with pytest.raises(ValueError, match="tau_a"):
-        DynamicSpineSyncytiumLayer(d_in=8, d_out=8, num_territories=2, tau_a=0.5)
+        DynamicSpineSyncytiumLayer(d_in=8, d_out=8, num_territories=2, tau_a=1.0)
     with pytest.raises(ValueError, match="theta_a"):
         DynamicSpineSyncytiumLayer(d_in=8, d_out=8, num_territories=2, theta_a=1.5)
     with pytest.raises(ValueError, match="eps_homeo"):
@@ -342,7 +343,7 @@ def test_sufficient_conditions_rejected_at_construction() -> None:
 def test_property_fuzz_edge_shapes_invariants(
     M: int, S: int, d_in: int, d_out: int, top_k: int, batch_size: int, C: int
 ) -> None:
-    """Property-Based Edge-Case Fuzzing: F5, F7, OS1a, P9b, and VD2 hold across all boundary shapes."""
+    """Property-Based Edge-Case Fuzzing: F5, F7, OS1a, and P9b hold across all boundary shapes."""
     torch.manual_seed(M * 1000 + S + batch_size + C)
     net = TripartiteMGDANNet(d_in=d_in, d_model=d_out, d_out=C, num_layers=2, num_territories=M, num_spines=S, top_k=top_k)
     opt = net.build_optimizer(lr=1e-2, weight_decay=1e-4)
@@ -395,3 +396,152 @@ def test_runtime_audit_stamp_catches_nan_and_broken_conservation() -> None:
         net.blocks[0].A_owner[1, 0] = 1.0
     bad_cons_stamp = audit_benchmark_run(net, x, y, x, y, 1, 8, 8, 0.5)
     assert not bad_cons_stamp.spine_conservation_ok
+
+
+def test_mc1_mc2_cascade_conservation_and_lyapunov_energy() -> None:
+    """Verify Lean MC1 weighted-memory conservation & MC2 Lyapunov energy dissipation on HomeostaticCascadeOptimizer."""
+    torch.manual_seed(202)
+    cfg = CascadeConfig(omega_scale=0.05, c1=1.0, c2=8.0, c3=64.0, g12=0.20, g23=0.05, cascade_stride=1)
+    p = nn.Parameter(torch.randn(6, 4))
+    gamma = torch.tensor([0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+    opt = HomeostaticCascadeOptimizer(
+        [p], lr=1e-3, cascade_cfg=cfg, local_decay_k=0.0, gamma_map={id(p): lambda: gamma}
+    )
+    # Initialize state via one zero-grad step, then displace theta_a / theta_p to create nonzero elastic energy
+    p.grad = torch.zeros_like(p)
+    opt.step()
+    with torch.no_grad():
+        opt.state[p]["theta_a"].add_(torch.randn_like(p) * 0.5)
+        opt.state[p]["theta_p"].add_(torch.randn_like(p) * 0.5)
+
+    p_locked_before = p.detach()[:2].clone()
+
+    def _mass() -> torch.Tensor:
+        return cfg.c1 * p.detach() + cfg.c2 * opt.state[p]["theta_a"] + cfg.c3 * opt.state[p]["theta_p"]
+
+    def _energy_active() -> float:
+        th = p.detach()[2:]
+        ta = opt.state[p]["theta_a"][2:]
+        tp = opt.state[p]["theta_p"][2:]
+        e = 0.5 * cfg.g12 * (th - ta).pow(2) + 0.5 * cfg.g23 * (ta - tp).pow(2)
+        return float(e.sum().item())
+
+    mass0 = _mass().clone()
+    e_prev = _energy_active()
+    assert e_prev > 1e-4
+
+    # Pure diffusion ticks (zero grad; gamma=1 -> omega=0 so no anchor pull, pure MC1/MC2!)
+    for _ in range(8):
+        p.grad = torch.zeros_like(p)
+        opt.step()
+        assert torch.allclose(_mass(), mass0, atol=1e-5, rtol=1e-5), "MC1 weighted memory mass not conserved"
+        e_now = _energy_active()
+        assert e_now <= e_prev + 1e-6, f"MC2 Lyapunov energy increased: {e_now} > {e_prev}"
+        e_prev = e_now
+    assert torch.equal(p.detach()[:2], p_locked_before), "O1 bit-exact zero drift violated on gamma=0 rows"
+
+
+def test_sf1_sf2_m_invariant_consolidation_across_M() -> None:
+    """Verify Lean SF1/SF2: M-invariant theta_a=0.5/M & alpha_spend=1.5*M lock active territories in 1 shift across M."""
+    for M in (4, 16, 20, 64):
+        lay = DynamicSpineSyncytiumLayer(d_in=16, d_out=16, num_territories=M, num_spines=M * 8, top_k=min(4, M))
+        assert abs(lay.theta_a - 0.5 / M) < 1e-9
+        assert abs(lay.alpha_spend - 1.5 * M) < 1e-9
+        # Active territory above (c_theta + 1/alpha_norm)/M = 1.17/M locks in ONE shift; quiet <= 0.5/M untouched
+        ca = torch.zeros(M)
+        ca[0] = 1.25 / float(M)
+        ca[1] = 0.40 / float(M)
+        spend = lay.alpha_spend * F.relu(ca - lay.theta_a)
+        budget = (1.0 - spend).clamp(0.0, 1.0)
+        gamma = ((budget - 0.05) / 0.50).clamp(0.0, 1.0)
+        assert float(budget[0].item()) == 0.0 and float(gamma[0].item()) == 0.0, f"Active territory failed to lock at M={M}"
+        assert float(budget[1].item()) == 1.0 and float(gamma[1].item()) == 1.0, f"Quiet territory starved at M={M}"
+
+
+def test_sf3_scale_free_structural_trigger_invariance() -> None:
+    """Verify Lean SF3: loss rescaling (0.01x, 1x, 100x) leaves grow trigger invariant; spine_age is stride-invariant."""
+    for scale in (0.01, 1.0, 100.0):
+        l_min = 0.5 * scale
+        l_fast_high = 0.70 * scale
+        l_fast_low = 0.55 * scale
+        assert (l_fast_high > 1.15 * l_min) is True
+        assert (l_fast_low > 1.15 * l_min) is False
+
+    # Stride-invariant spine_age: 16 steps with stride=4 vs stride=16 accumulate the exact same step-age
+    torch.manual_seed(303)
+    x = torch.randn(8, 16)
+    ages = []
+    for stride in (4, 16):
+        lay = DynamicSpineSyncytiumLayer(d_in=16, d_out=16, num_territories=4, num_spines=32, top_k=2, astro_stride=stride)
+        lay.train()
+        for _ in range(16):
+            _ = lay(x)
+            lay.set_last_loss(1.0)
+            lay.post_step_update()
+        ages.append(float(lay.spine_age.mean().item()))
+    assert abs(ages[0] - ages[1]) <= 16.0, f"spine_age drifted with astro_stride: {ages}"
+
+
+def test_sf4b_hill_critical_period_clock_annealing_and_rebirth() -> None:
+    """Verify Lean SF4b: Hill-2 local clock stays high early, anneals cleanly late, and resets to full lr on rebirth."""
+    torch.manual_seed(304)
+    p = nn.Parameter(torch.zeros(4, 2))
+    gamma = torch.ones(4)
+    reset = torch.zeros(4)
+    opt = HomeostaticCascadeOptimizer(
+        [p],
+        lr=0.1,
+        omega_scale=0.0,
+        local_decay_k=0.1,
+        local_clock_power=2.0,
+        gamma_map={id(p): lambda: gamma},
+        reset_map={id(p): lambda: reset},
+    )
+    for _ in range(30):
+        p.grad = torch.ones_like(p)
+        opt.step()
+    # Trigger rebirth on row 0 only
+    reset[0] = 1.0
+    p_before = p.detach().clone()
+    p.grad = torch.ones_like(p)
+    opt.step()
+    step_reborn = float((p_before[0] - p.detach()[0]).abs().mean().item())
+    step_mature = float((p_before[1] - p.detach()[1]).abs().mean().item())
+    assert step_reborn > 5.0 * step_mature, f"Reborn spine did not recover full plasticity: {step_reborn} vs {step_mature}"
+
+
+def test_dc3_territory_local_associative_commutativity_streaming_and_memory() -> None:
+    """Verify Lean DC3: TerritoryLocalAssociativeReadout commutativity, streaming==batch, and M-fold Gram reduction."""
+    from src.candidate1_mgdan.syncytium import TerritoryLocalAssociativeReadout
+
+    torch.manual_seed(305)
+    M, r, d_fast, d_out = 8, 12, 32, 6
+    pi_a = F.softmax(torch.randn(24, M), dim=-1)
+    u_a = torch.randn(24, M, r)
+    y_a = torch.randint(0, d_out, (24,))
+    pi_b = F.softmax(torch.randn(20, M), dim=-1)
+    u_b = torch.randn(20, M, r)
+    y_b = torch.randint(0, d_out, (20,))
+
+    # 1. Task-order commutativity (AB == BA)
+    r_ab = TerritoryLocalAssociativeReadout(M, r, d_fast, d_out)
+    r_ba = TerritoryLocalAssociativeReadout(M, r, d_fast, d_out)
+    r_ab.consolidate_episode(pi_a, u_a, y_a)
+    r_ab.consolidate_episode(pi_b, u_b, y_b)
+    r_ba.consolidate_episode(pi_b, u_b, y_b)
+    r_ba.consolidate_episode(pi_a, u_a, y_a)
+    assert torch.allclose(r_ab.W_local_cache, r_ba.W_local_cache, atol=1e-5, rtol=1e-5)
+
+    # 2. Online streaming == batch consolidation bit-identically
+    r_stream = TerritoryLocalAssociativeReadout(M, r, d_fast, d_out)
+    for i in range(0, 24, 8):
+        r_stream.online_hebbian_capture(pi_a[i : i + 8], u_a[i : i + 8], y_a[i : i + 8])
+    for i in range(0, 20, 5):
+        r_stream.online_hebbian_capture(pi_b[i : i + 5], u_b[i : i + 5], y_b[i : i + 5])
+    r_stream._solve_assoc()
+    assert torch.allclose(r_stream.W_local_cache, r_ab.W_local_cache, atol=1e-5, rtol=1e-5)
+
+    # 3. Strict M-fold Gram memory reduction: M * r^2 < (M * r)^2
+    assert r_ab.G_local.numel() == M * r * r
+    assert r_ab.G_local.numel() * M == (M * r) ** 2
+

@@ -104,20 +104,23 @@ class _ActiveDendriteLayer(nn.Module):
         c_norm = F.normalize(ctx, dim=-1, eps=1e-6)
         u_norm = F.normalize(self.U_dend, dim=-1, eps=1e-6)
         seg_sim = torch.einsum("nd,hsd->nhs", c_norm, u_norm)
+        # Canonical Iyer et al. (Frontiers in Neurorobotics 2022): sigmoid gating in (0, 1)
+        # applied to non-negative ReLU feedforward response so duty-cycle boosting NEVER
+        # amplifies negative pre-activations into deeper suppression.
         d_mod = torch.sigmoid(seg_sim.max(dim=-1).values * 4.0)
-        h = z * (1.0 + d_mod)
+        h = F.relu(z) * d_mod
 
         if self.k_wta < self.d_hidden:
             boost = self.compute_boost(self.duty_cycle).unsqueeze(0)
-            _, topk_idx = torch.topk(h * boost, k=self.k_wta, dim=-1)
+            _, topk_idx = torch.topk(h * boost + 1e-6 * boost, k=self.k_wta, dim=-1)
             mask = torch.zeros_like(h)
             mask.scatter_(1, topk_idx, 1.0)
-            out = F.relu(h) * mask
+            out = h * mask
             if self.training:
                 with torch.no_grad():
                     self.duty_cycle.mul_(self.duty_decay).add_((1.0 - self.duty_decay) * mask.mean(dim=0))
             return out
-        return F.relu(h)
+        return h
 
 
 class ActiveDendrites(ContinualModelBase):
@@ -242,7 +245,14 @@ class L2P(ContinualModelBase):
         return self._last_h
 
     def flops_per_sample(self) -> int:
-        return 2 * (self.pool_size * self.d_model + self.d_model * self.d_out)
+        # Include 2 frozen VisionTransformer encoder passes (query pass + prompted pass) + prompt matching + head
+        n_layers = len(self.backbone.encoder.layers)
+        seq_len = int(self.backbone.encoder.pos_embedding.shape[1])
+        d = self.d_model
+        mlp_dim = int(self.backbone.mlp_dim)
+        vit_pass = 2 * n_layers * (seq_len * (4 * d * d + 2 * d * mlp_dim) + 2 * seq_len * seq_len * d)
+        prompt_head = 2 * (self.pool_size * d + d * self.d_out)
+        return 2 * vit_pass + prompt_head
 
 
 class _TripartiteAstrocyteAttentionBlock(nn.Module):
@@ -333,5 +343,5 @@ class NeuronAstrocyteTransformer(ContinualModelBase):
     def get_last_hidden(self) -> Optional[torch.Tensor]:
         return self._last_h
 
-    def flops_per_sample(self, seq_len: int = 32) -> int:
+    def flops_per_sample(self, seq_len: int = 64) -> int:
         return 2 * self.num_layers * seq_len * (4 * self.d_model * self.d_model + 4 * self.d_model * self.d_model)

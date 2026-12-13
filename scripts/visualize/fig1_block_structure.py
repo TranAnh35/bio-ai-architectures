@@ -1,4 +1,4 @@
-"""Fig. 1 -- Deep MGDAN block at neuron level: territories, spine neurons, soma, astrocyte."""
+"""Fig. 1 -- Tripartite-MGDAN block at neuron level: territories, spine neurons, soma, astrocyte."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def build() -> MCanvas:
     c = MCanvas(W, H)
 
     # ------------------------------------------------------------------ panel (a)
-    c.lane(0.06, 0.06, 4.98, 4.52, "One Deep-MGDAN block", sub=r"$M$ territories $\times$ $S$ spine neurons", accent=M["blue"], fill=M["blue_l"], fs=8.0)
+    c.lane(0.06, 0.06, 4.98, 4.52, "One Tripartite-MGDAN block", sub=r"$M$ territories $\times$ $S$ spine neurons", accent=M["blue"], fill=M["blue_l"], fs=8.0)
 
     # input vector + bus
     c.vector(0.16, 1.92, 8, w=0.050, h=0.050, gap=0.012, color=M["blue"], label=None)

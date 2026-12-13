@@ -31,11 +31,10 @@ from .syncytium import (
 
 
 class _BioPNNMixin(ContinualModelBase):
-    """Scale-Free OOD-Gated Critical-Period Bio-PNN state machine (1-to-1 with Lean `PNN1` + `VD2`, ZERO `.item()`).
+    """Scale-Free OOD-Gated Critical-Period Bio-PNN state machine (Lean `PNN1`, ZERO `.item()`).
 
-    Eliminates dataset-specific hard loss thresholds (`0.45`, `0.85`, `0.35`): uses dimensionless
-    positive-scale-invariant ratios `pnn_loss_min / pnn_loss_init < mastery_ratio` and
-    `loss_cur / pnn_loss_min > shift_ratio` (Lean `VD2_scale_free_pnn_closure_invariance`).
+    Uses dimensionless positive-scale-invariant loss ratios `pnn_loss_min / pnn_loss_init < mastery_ratio`
+    and `loss_cur / pnn_loss_min > shift_ratio` (invariant to multiplying all losses by any alpha > 0).
     """
 
     uses_endogenous_clock: bool = True
@@ -78,7 +77,7 @@ class _BioPNNMixin(ContinualModelBase):
         self.pnn_initialized.fill_(1.0)
 
         if self._enable_pnn:
-            # Exact Lean VD2 scale-free ratios: invariant to multiplying ALL losses by any alpha > 0!
+            # Scale-free dimensionless ratios: invariant to multiplying ALL losses by any alpha > 0.
             base_min = self.pnn_loss_min.clamp(min=1e-6)
             base_init = self.pnn_loss_init.clamp(min=1e-6)
             mastered = (base_min / base_init) < self._pnn_mastery_ratio
@@ -106,6 +105,7 @@ class MLPWithAstrocyte(_BioPNNMixin):
         use_astrocyte: bool = True,
         use_forward_gain: bool = True,
         use_metabolic_gate: bool = True,
+        use_associative_eval: bool = True,
         zero_init_up: bool = True,
     ) -> None:
         super().__init__()
@@ -156,7 +156,7 @@ class MLPWithAstrocyte(_BioPNNMixin):
             d_out=d_out,
             ridge_frac=0.05,
             glia_weight=0.65,
-            use_associative_eval=use_astrocyte and use_metabolic_gate,
+            use_associative_eval=use_associative_eval,
         )
         self._init_pnn(enable_pnn=use_astrocyte and use_metabolic_gate, mastery_ratio=0.45, shift_ratio=2.5)
         self.syncytium = self.astro_blocks[0]
@@ -169,7 +169,9 @@ class MLPWithAstrocyte(_BioPNNMixin):
         del optimizer_type
         gamma_map: Dict[int, Callable[[], torch.Tensor]] = {}
         reset_map: Dict[int, Callable[[], torch.Tensor]] = {}
+        has_reset_fns: List[Callable[[], bool]] = []
         for blk in self.astro_blocks:
+            has_reset_fns.append(lambda b=blk: b._has_reset)
             for p, g_fn, r_fn in blk.metaplastic_param_specs():
                 gamma_map[id(p)] = g_fn
                 reset_map[id(p)] = r_fn
@@ -183,15 +185,18 @@ class MLPWithAstrocyte(_BioPNNMixin):
             for p in base_params:
                 gamma_map[id(p)] = self.get_pnn_gamma
                 reset_map[id(p)] = self.get_pnn_reset
-        local_decay_k = 3e-4 if weight_decay > 0.0 else 0.0
+        local_decay_k = 7e-4 if weight_decay > 0.0 else 0.0
+        local_clock_power = 2.0 if weight_decay > 0.0 else 1.0
         return HomeostaticCascadeOptimizer(
             self.parameters(),
             lr=lr,
             omega_scale=0.05,
             cascade_stride=4,
             local_decay_k=local_decay_k,
+            local_clock_power=local_clock_power,
             gamma_map=gamma_map,
             reset_map=reset_map,
+            has_reset_fns=has_reset_fns,
         )
 
     def encode_glia(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -210,9 +215,18 @@ class MLPWithAstrocyte(_BioPNNMixin):
 
     def forward(self, x: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
         del targets
+        if self.training or (not self.readout.use_associative_eval) or (not self.readout._has_assoc):
+            h_base = self.in_norm(self._act_fn(self.in_proj(x)))
+            a0, pi = self.astro_blocks[0](x, prev_pi=None, return_glia=False)
+            h = h_base + a0
+            for layer_idx, (fc, norm) in enumerate(zip(self.hidden_layers, self.hidden_norms), start=1):
+                h = norm(h + self.alpha_res * self._act_fn(fc(h)))
+                h, pi = self.astro_blocks[layer_idx](h, prev_pi=pi, return_glia=False)
+            if not self.training:
+                self._last_h = h.detach()
+            return self.readout(h)
         h, f_sens, f_glia = self.encode_glia(x)
-        if not self.training:
-            self._last_h = h.detach()
+        self._last_h = h.detach()
         return self.readout(h, f_sens, f_glia)
 
     @torch.no_grad()
@@ -246,7 +260,7 @@ class MLPWithAstrocyte(_BioPNNMixin):
 
     def flops_per_sample(self) -> int:
         base = 2 * (self.d_in * self.d_hidden + (self.num_layers - 1) * self.d_hidden * self.d_hidden)
-        astro = sum(blk.active_flops_per_sample() for blk in self.astro_blocks)
+        astro = sum(blk.dense_flops_per_sample() for blk in self.astro_blocks)
         return base + astro + 2 * self.d_hidden * self.d_out
 
 
@@ -269,6 +283,7 @@ class TransformerWithAstrocyte(_BioPNNMixin):
         use_astrocyte: bool = True,
         use_forward_gain: bool = True,
         use_metabolic_gate: bool = True,
+        use_associative_eval: bool = True,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -322,9 +337,9 @@ class TransformerWithAstrocyte(_BioPNNMixin):
             d_out=d_out,
             ridge_frac=0.08,
             glia_weight=0.65,
-            use_associative_eval=use_astrocyte and use_metabolic_gate,
+            use_associative_eval=use_associative_eval,
         )
-        # Scale-free Bio-PNN (Lean VD2): exact same dimensionless ratio across Vision, NLP 20NG & HAR!
+        # Scale-free Bio-PNN: exact same dimensionless ratio across Vision, NLP 20NG & HAR.
         self._init_pnn(enable_pnn=use_astrocyte and use_metabolic_gate, mastery_ratio=0.45, shift_ratio=2.5)
         self.syncytium = self.astro_blocks[0]
         self.layers = list(self.astro_blocks)
@@ -336,7 +351,9 @@ class TransformerWithAstrocyte(_BioPNNMixin):
         del optimizer_type
         gamma_map: Dict[int, Callable[[], torch.Tensor]] = {}
         reset_map: Dict[int, Callable[[], torch.Tensor]] = {}
+        has_reset_fns: List[Callable[[], bool]] = []
         for blk in self.astro_blocks:
+            has_reset_fns.append(lambda b=blk: b._has_reset)
             for p, g_fn, r_fn in blk.metaplastic_param_specs():
                 gamma_map[id(p)] = g_fn
                 reset_map[id(p)] = r_fn
@@ -347,15 +364,18 @@ class TransformerWithAstrocyte(_BioPNNMixin):
             for p in base_params:
                 gamma_map[id(p)] = self.get_pnn_gamma
                 reset_map[id(p)] = self.get_pnn_reset
-        local_decay_k = 3e-4 if weight_decay > 0.0 else 0.0
+        local_decay_k = 7e-4 if weight_decay > 0.0 else 0.0
+        local_clock_power = 2.0 if weight_decay > 0.0 else 1.0
         return HomeostaticCascadeOptimizer(
             self.parameters(),
             lr=lr,
             omega_scale=0.05,
             cascade_stride=4,
             local_decay_k=local_decay_k,
+            local_clock_power=local_clock_power,
             gamma_map=gamma_map,
             reset_map=reset_map,
+            has_reset_fns=has_reset_fns,
         )
 
     def encode_glia(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -378,9 +398,22 @@ class TransformerWithAstrocyte(_BioPNNMixin):
 
     def forward(self, x: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
         del targets
+        if self.training or (not self.readout.use_associative_eval) or (not self.readout._has_assoc):
+            h = x
+            prev_pi: Optional[torch.Tensor] = None
+            for attn, n1, ffn, n2, blk in zip(self.attns, self.norms1, self.ffns, self.norms2, self.astro_blocks):
+                attn_out, _ = attn(h, h, h, need_weights=False)
+                h = n1(h + attn_out)
+                h = n2(h + ffn(h))
+                seq_ctx = h.mean(dim=1)
+                delta_ctx, prev_pi = blk(seq_ctx, prev_pi=prev_pi, return_glia=False)
+                h = h + 0.5 * (delta_ctx - seq_ctx).unsqueeze(1)
+            pooled = h.mean(dim=1)
+            if not self.training:
+                self._last_h = pooled.detach()
+            return self.readout(pooled)
         pooled, f_sens, f_glia = self.encode_glia(x)
-        if not self.training:
-            self._last_h = pooled.detach()
+        self._last_h = pooled.detach()
         return self.readout(pooled, f_sens, f_glia)
 
     @torch.no_grad()
@@ -412,11 +445,11 @@ class TransformerWithAstrocyte(_BioPNNMixin):
     def get_last_hidden(self) -> Optional[torch.Tensor]:
         return self._last_h
 
-    def flops_per_sample(self, seq_len: int = 32) -> int:
+    def flops_per_sample(self, seq_len: int = 64) -> int:
         qkv = self.num_layers * seq_len * (4 * self.d_model * self.d_model)
         attn = self.num_layers * (2 * seq_len * seq_len * self.d_model)
         ffn = self.num_layers * seq_len * (2 * self.d_model * self.d_ffn)
-        astro = sum(blk.active_flops_per_sample() for blk in self.astro_blocks)
+        astro = sum(blk.dense_flops_per_sample() for blk in self.astro_blocks)
         return 2 * (qkv + attn + ffn + self.d_model * self.d_out) + astro
 
 
@@ -440,6 +473,7 @@ class ResNet1DWithAstrocyte(_BioPNNMixin):
         use_astrocyte: bool = True,
         use_forward_gain: bool = True,
         use_metabolic_gate: bool = True,
+        use_associative_eval: bool = True,
     ) -> None:
         super().__init__()
         self.in_ch = in_ch
@@ -489,7 +523,7 @@ class ResNet1DWithAstrocyte(_BioPNNMixin):
             d_out=d_out,
             ridge_frac=0.05,
             glia_weight=0.65,
-            use_associative_eval=use_astrocyte and use_metabolic_gate,
+            use_associative_eval=use_associative_eval,
         )
         self._init_pnn(enable_pnn=use_astrocyte and use_metabolic_gate, mastery_ratio=0.45, shift_ratio=2.5)
         self.syncytium = self.astro_blocks[0]
@@ -502,7 +536,9 @@ class ResNet1DWithAstrocyte(_BioPNNMixin):
         del optimizer_type
         gamma_map: Dict[int, Callable[[], torch.Tensor]] = {}
         reset_map: Dict[int, Callable[[], torch.Tensor]] = {}
+        has_reset_fns: List[Callable[[], bool]] = []
         for blk in self.astro_blocks:
+            has_reset_fns.append(lambda b=blk: b._has_reset)
             for p, g_fn, r_fn in blk.metaplastic_param_specs():
                 gamma_map[id(p)] = g_fn
                 reset_map[id(p)] = r_fn
@@ -511,15 +547,18 @@ class ResNet1DWithAstrocyte(_BioPNNMixin):
                 for p in m.parameters():
                     gamma_map[id(p)] = self.get_pnn_gamma
                     reset_map[id(p)] = self.get_pnn_reset
-        local_decay_k = 3e-4 if weight_decay > 0.0 else 0.0
+        local_decay_k = 7e-4 if weight_decay > 0.0 else 0.0
+        local_clock_power = 2.0 if weight_decay > 0.0 else 1.0
         return HomeostaticCascadeOptimizer(
             self.parameters(),
             lr=lr,
             omega_scale=0.05,
             cascade_stride=4,
             local_decay_k=local_decay_k,
+            local_clock_power=local_clock_power,
             gamma_map=gamma_map,
             reset_map=reset_map,
+            has_reset_fns=has_reset_fns,
         )
 
     def encode_glia(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -540,9 +579,19 @@ class ResNet1DWithAstrocyte(_BioPNNMixin):
 
     def forward(self, x: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
         del targets
+        if self.training or (not self.readout.use_associative_eval) or (not self.readout._has_assoc):
+            h = self.stage2(self.stage1(self.stem(x)))
+            ch_ctx = h.mean(dim=-1)
+            ch_mod, pi = self.astro_blocks[0](ch_ctx, prev_pi=None, return_glia=False)
+            h = h + 0.5 * (ch_mod - ch_ctx).unsqueeze(-1)
+            h = self.stage3(h)
+            pooled = self.pool(h).squeeze(-1)
+            pooled, _ = self.astro_blocks[1](pooled, prev_pi=pi, return_glia=False)
+            if not self.training:
+                self._last_h = pooled.detach()
+            return self.readout(pooled)
         pooled, f_sens, f_glia = self.encode_glia(x)
-        if not self.training:
-            self._last_h = pooled.detach()
+        self._last_h = pooled.detach()
         return self.readout(pooled, f_sens, f_glia)
 
     @torch.no_grad()
@@ -582,5 +631,5 @@ class ResNet1DWithAstrocyte(_BioPNNMixin):
             + self.d_model * self.d_model * 5 * 8
             + self.d_model * self.d_out
         )
-        astro = sum(blk.active_flops_per_sample() for blk in self.astro_blocks)
+        astro = sum(blk.dense_flops_per_sample() for blk in self.astro_blocks)
         return conv + astro

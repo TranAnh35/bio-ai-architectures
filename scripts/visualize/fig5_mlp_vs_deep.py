@@ -1,11 +1,11 @@
-"""Fig. 5 -- Neuron-level comparison: MLP baseline vs Deep-MGDAN block, plus drop-in strip."""
+"""Fig. 5 -- Neuron-level comparison: MLP baseline vs Tripartite-MGDAN block, plus drop-in strip."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 import numpy as np
-from matplotlib.patches import Circle, Rectangle
+from matplotlib.patches import Circle
 
 try:
     from .method import M, MCanvas
@@ -54,8 +54,8 @@ def build() -> MCanvas:
     c.text(0.20, 1.40, "dense edges: every weight updates", fs=4.6, color=M["muted"], ha="left")
     c.text(0.20, 1.24, "no router, no spine, no astrocyte", fs=4.6, color=M["muted"], ha="left")
 
-    # ================================================================ Deep MGDAN block
-    c.lane(3.52, 0.95, 3.58, 3.42, "Deep-MGDAN block", sub="sparse: territory router + spine neurons", accent=M["orange"], fill=M["orange_l"], fs=7.2)
+    # ================================================================ Tripartite-MGDAN block
+    c.lane(3.52, 0.95, 3.58, 3.42, "Tripartite-MGDAN block", sub="sparse: territory router + spine neurons", accent=M["orange"], fill=M["orange_l"], fs=7.2)
 
     c.vector(3.64, 2.42, 8, w=0.036, h=0.036, gap=0.008, color=M["blue"], label=None)
     c.text(3.64, 2.90, r"$h$", fs=5.6, weight="bold", color=M["blue_d"], ha="left")

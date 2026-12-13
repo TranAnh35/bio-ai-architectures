@@ -1,1 +1,1 @@
-"""IEEE-style architecture figures for MGDAN / Deep-MGDAN (docs/figures)."""
+"""IEEE-style architecture figures for MGDAN / Tripartite-MGDAN (docs/figures)."""

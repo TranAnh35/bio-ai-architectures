@@ -18,21 +18,26 @@ def run_insilico_knockouts(
     epochs_per_task: int = 5,
     device: torch.device | None = None,
 ) -> Dict[str, Dict[str, Dict[str, float]]]:
-    """Run falsifiable KO4_IP3R2 knockout suite directly on TripartiteMGDANNet (100% Fashion-MNIST).
+    """Run unconfounded KO4_IP3R2 knockout suite directly on TripartiteMGDANNet (100% Fashion-MNIST).
 
-    Conditions test the causal role of IP3R2-mediated astrocytic Ca2+ consolidation:
-    - `Intact`: Full Ca2+ consolidation + metaplastic spine locking + astrocytic associative readout.
-    - `KO4_IP3R2_Ca2Atten`: Severe IP3R2 Ca2+ attenuation (slow tau_a=60, alpha_spend=0.002 + weakened
-      associative memory capture) preventing normal spine consolidation within a 5-epoch task window.
-    - `KO_NoMeta`: Complete knockout of metaplastic gating & astrocytic associative consolidation.
+    Conditions isolate IP3R2-mediated astrocytic Ca2+ consolidation WITHOUT confounding it with
+    disabling `AstrocyticAssociativeReadout`:
+    - `Intact`: Full Ca2+ consolidation + metaplastic spine locking + associative readout.
+    - `KO4_IP3R2_Ca2Atten`: Severe IP3R2 Ca2+ attenuation (slow tau_a=60, alpha_spend=0.002)
+      with associative readout kept ON (tests whether Ca2+ attenuation affects full model).
+    - `KO_NoMeta`: Complete knockout of metaplastic gating with associative readout kept ON.
+    - `Intact_BackboneOnly`: Intact Ca2+ consolidation with associative readout OFF (tests neural core).
+    - `KO4_IP3R2_BackboneOnly`: IP3R2 Ca2+ attenuation with associative readout OFF (compare vs `Intact_BackboneOnly`).
     """
     dev = device if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     X_tr, y_tr, X_te, y_te = load_flat_dataset("fashion_mnist", data_dir, dev)
 
     conditions = {
-        "Intact": dict(use_metabolic_gate=True, use_associative_eval=True, alpha_spend=0.80, tau_a=3.0),
-        "KO4_IP3R2_Ca2Atten": dict(use_metabolic_gate=True, use_associative_eval=False, alpha_spend=0.002, tau_a=60.0),
-        "KO_NoMeta": dict(use_metabolic_gate=False, use_associative_eval=False, alpha_spend=0.0, tau_a=3.0),
+        "Intact": dict(use_metabolic_gate=True, use_associative_eval=True, alpha_spend=5.0, tau_a=3.0),
+        "KO4_IP3R2_Ca2Atten": dict(use_metabolic_gate=True, use_associative_eval=True, alpha_spend=0.002, tau_a=60.0),
+        "KO_NoMeta": dict(use_metabolic_gate=False, use_associative_eval=True, alpha_spend=0.0, tau_a=3.0),
+        "Intact_BackboneOnly": dict(use_metabolic_gate=True, use_associative_eval=False, alpha_spend=5.0, tau_a=3.0),
+        "KO4_IP3R2_BackboneOnly": dict(use_metabolic_gate=True, use_associative_eval=False, alpha_spend=0.002, tau_a=60.0),
     }
     runs: Dict[str, List[float]] = {k: [] for k in conditions}
     total_runs = num_seeds * len(conditions)

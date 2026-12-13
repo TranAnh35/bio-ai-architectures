@@ -244,19 +244,35 @@ def test_baseline_fidelity_verdict_thresholds_and_record() -> None:
 
 
 def test_baseline_fidelity_registry_covers_deployed_baselines() -> None:
-    """Mọi baseline có math-fidelity test phải nằm trong registry của harness."""
+    """All 11 deployed baselines must exist in BASELINE_REGISTRY with valid math_check tests."""
     bf = _load_baseline_fidelity_module()
-    for name in ("Online-EWC", "SI", "RanPAC", "CBP", "XdG+SI"):
+    fidelity_test_src = (REPO_ROOT / "tests" / "test_baselines_fidelity.py").read_text(encoding="utf-8")
+    expected = (
+        "Online-EWC",
+        "SI",
+        "RanPAC",
+        "ACIL",
+        "CBP",
+        "XdG+SI",
+        "NeuronAstrocyte (PNAS 2023)",
+        "ActiveDendrites",
+        "LwF",
+        "AGEM",
+        "DER",
+    )
+    for name in expected:
         assert name in bf.BASELINE_REGISTRY, f"{name} thiếu trong BASELINE_REGISTRY"
-        assert bf.BASELINE_REGISTRY[name]["math_check"].startswith("test_")
+        mc = bf.BASELINE_REGISTRY[name]["math_check"]
+        assert mc.startswith("test_") and f"def {mc}" in fidelity_test_src, (
+            f"math_check {mc} for {name} not found in tests/test_baselines_fidelity.py"
+        )
 
 
 def test_track3_lifecycle_ablation_suite_registered_and_flags_propagate() -> None:
-    """E4: track3_lifecycle_ablation must be a registered suite; each lifecycle flag must
-    actually change the corresponding mechanism (not a no-op label)."""
+    """E4: track3_lifecycle_ablation registered, flags propagate, and associative_eval is decoupled."""
     import src.candidate1_mgdan.runner as runner
     from src.candidate1_mgdan.models_native import TripartiteMGDANNet
-    from src.candidate1_mgdan.syncytium import DynamicSpineSyncytiumLayer
+    from src.candidate1_mgdan.syncytium import DynamicSpineSyncytiumLayer, HomeostaticCascadeOptimizer
 
     assert "track3_lifecycle_ablation" in runner.ALL_SUITES
 
@@ -268,29 +284,124 @@ def test_track3_lifecycle_ablation_suite_registered_and_flags_propagate() -> Non
     no_cascade = TripartiteMGDANNet(
         16, 32, 4, num_layers=2, num_territories=8, rank=8, top_k=2, use_cascade_optimizer=False
     )
+    no_meta = TripartiteMGDANNet(
+        16, 32, 4, num_layers=2, num_territories=8, rank=8, top_k=2, use_metabolic_gate=False
+    )
+    no_astro = TripartiteMGDANNet(
+        16, 32, 4, num_layers=2, num_territories=8, rank=8, top_k=2, use_astrocyte=False
+    )
 
-    # Flag propagation: layer-level + model-level
+    # Decoupling contract: disabling MetabolicBudget or AstrocyteCore must NOT secretly disable AssociativeReadout!
+    assert no_meta.readout.use_associative_eval is True
+    assert no_astro.readout.use_associative_eval is True
+
     assert all(blk.use_structural_updates for blk in full.blocks)
     assert all(not blk.use_structural_updates for blk in no_struct.blocks)
-    assert isinstance(full.build_optimizer(1e-3), __import__("src.candidate1_mgdan.syncytium", fromlist=["HomeostaticCascadeOptimizer"]).HomeostaticCascadeOptimizer)
-    assert not isinstance(no_cascade.build_optimizer(1e-3), __import__("src.candidate1_mgdan.syncytium", fromlist=["HomeostaticCascadeOptimizer"]).HomeostaticCascadeOptimizer)
+    assert isinstance(full.build_optimizer(1e-3), HomeostaticCascadeOptimizer)
+    assert not isinstance(no_cascade.build_optimizer(1e-3), HomeostaticCascadeOptimizer)
 
-    # Structural OFF must freeze A_owner through a full forward/backward/step cycle,
-    # while FULL may legitimately change it (grow/prune) — assert the OFF case is exact.
+    # Run enough steps (> astro_stride) with opt.step() so structural updates can fire on `full` while `no_struct` stays frozen
     x = torch.randn(8, 16)
     y = torch.randint(0, 4, (8,))
-    a_before = [blk.A_owner.clone() for blk in no_struct.blocks]
-    for _ in range(3):
+    a_before_no_struct = [blk.A_owner.clone() for blk in no_struct.blocks]
+    opt_ns = no_struct.build_optimizer(1e-2)
+    for _ in range(10):
+        opt_ns.zero_grad(set_to_none=True)
         logits = no_struct(x)
         loss = nn.functional.cross_entropy(logits, y) + no_struct.compute_extra_loss(x, logits)
         loss.backward()
         no_struct.post_backward_gate()
-        no_struct.post_step_update()
+        opt_ns.step()
         no_struct.set_last_loss(loss.detach())
-    for blk, a0 in zip(no_struct.blocks, a_before):
+        no_struct.post_step_update()
+    for blk, a0 in zip(no_struct.blocks, a_before_no_struct):
         assert torch.equal(blk.A_owner, a0), "use_structural_plasticity=False failed to freeze A_owner"
 
-    # Direct layer-level check: DynamicSpineSyncytiumLayer honors use_structural_updates
-    lay = DynamicSpineSyncytiumLayer(d_in=8, d_out=8, num_territories=4, num_spines=16, top_k=2,
-                                     use_structural_updates=False)
+    lay = DynamicSpineSyncytiumLayer(
+        d_in=8, d_out=8, num_territories=4, num_spines=16, top_k=2, use_structural_updates=False
+    )
     assert lay.use_structural_updates is False
+
+
+def test_eval_split_class_il_zero_task_id_leakage_by_default() -> None:
+    """Strict Class-IL must NOT call set_task_id during eval unless allow_task_id_eval=True, and must return AIA."""
+    from src.candidate1_mgdan.models_native import ContinualModelBase
+    from src.candidate1_mgdan.protocols import eval_split_class_il
+
+    class _TaskIdSpy(ContinualModelBase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc = nn.Linear(8, 4)
+            self.eval_task_id_calls = 0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc(x)
+
+        def set_task_id(self, task_id: int) -> None:
+            del task_id
+            if not self.training:
+                self.eval_task_id_calls += 1
+
+        def flops_per_sample(self) -> int:
+            return 64
+
+    torch.manual_seed(702)
+    X_tr = torch.randn(64, 8)
+    y_tr = torch.cat([torch.randint(0, 2, (32,)), torch.randint(2, 4, (32,))])
+    X_te = torch.randn(32, 8)
+    y_te = torch.cat([torch.randint(0, 2, (16,)), torch.randint(2, 4, (16,))])
+    spy = _TaskIdSpy()
+    res = eval_split_class_il(
+        spy, X_tr, y_tr, X_te, y_te, num_tasks=2, classes_per_task=2, epochs_per_task=1, batch_size=16, lr=1e-2
+    )
+    assert spy.eval_task_id_calls == 0, f"Class-IL eval leaked task_id {spy.eval_task_id_calls} times"
+    assert "aia" in res and 0.0 <= res["aia"] <= 1.0
+
+
+def test_boundary_free_stream_protocol_contract() -> None:
+    """eval_boundary_free_stream must visit 100% of samples with ZERO on_task_end calls."""
+    from src.candidate1_mgdan.baselines_cl import ACIL, CosineNCM, DER
+    from src.candidate1_mgdan.models_native import DenseMLP, TripartiteMGDANNet
+    from src.candidate1_mgdan.protocols import eval_boundary_free_stream
+
+    torch.manual_seed(703)
+    X_tr = torch.randn(80, 16)
+    y_tr = torch.repeat_interleave(torch.arange(4), 20)
+    X_te = torch.randn(40, 16)
+    y_te = torch.repeat_interleave(torch.arange(4), 10)
+
+    for model in (
+        TripartiteMGDANNet(16, 16, 4, num_layers=2, num_territories=4, num_spines=16, top_k=2),
+        ACIL(16, 4, d_proj=32, gamma=10.0),
+        CosineNCM(16, 4),
+        DER(DenseMLP(16, 24, 4, num_layers=2), memory_size=40, ref_batch_size=16, alpha=0.5, beta=0.5),
+    ):
+        res = eval_boundary_free_stream(
+            model, X_tr, y_tr, X_te, y_te,
+            num_segments=2, classes_per_segment=2, blurry_frac=0.25, epochs_per_segment=1, batch_size=16, lr=1e-2,
+        )
+        assert res["audit_stamp"].data_coverage_ok is True
+        assert 0.0 <= res["class_il_avg"] <= 1.0
+
+
+def test_parameter_parity_matched_pairs() -> None:
+    """Matched MLP, ActiveDendrites, and 2-layer CBP must stay within <= 5% trainable params of TripartiteMGDANNet."""
+    from src.candidate1_mgdan.baselines_bio import ActiveDendrites
+    from src.candidate1_mgdan.baselines_cl import CBP
+    from src.candidate1_mgdan.models_native import DenseMLP, TripartiteMGDANNet, match_mlp_hidden
+    from src.candidate1_mgdan.runner import match_active_dendrites_hidden
+
+    tri_c100 = TripartiteMGDANNet(512, 256, 100, num_layers=2, num_territories=20, rank=16, top_k=4)
+    p_c100 = tri_c100.memory_audit()["total_trainable"]
+    h_mlp = match_mlp_hidden(p_c100, 512, 100, num_layers=2)
+    h_ad = match_active_dendrites_hidden(p_c100, 512, 100, num_segments=8)
+    for m in (DenseMLP(512, h_mlp, 100, num_layers=2), ActiveDendrites(512, h_ad, 100, num_segments=8)):
+        rel = abs(m.memory_audit()["total_trainable"] - p_c100) / p_c100
+        assert rel <= 0.05, f"{type(m).__name__} CIFAR-100 param mismatch {rel*100:.1f}% > 5%"
+
+    tri_pm = TripartiteMGDANNet(784, 128, 10, num_layers=2, num_territories=16, rank=16, top_k=4)
+    p_pm = tri_pm.memory_audit()["total_trainable"]
+    h_pm = match_mlp_hidden(p_pm, 784, 10, num_layers=2)
+    cbp = CBP(784, h_pm, 10, num_layers=2)
+    rel_cbp = abs(cbp.memory_audit()["total_trainable"] - p_pm) / p_pm
+    assert rel_cbp <= 0.05, f"2-layer CBP Permuted-MNIST param mismatch {rel_cbp*100:.1f}% > 5%"

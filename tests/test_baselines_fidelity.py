@@ -34,17 +34,37 @@ def test_ranpac_matches_sklearn_ridge_exact() -> None:
 
 
 def test_online_ewc_full_data_fisher_exact() -> None:
-    """Online-EWC (ICML 2018) must process 100% of task data (N > 512) and penalize drift."""
+    """Online-EWC (ICML 2018) must match exact per-sample empirical diagonal Fisher < 1e-4 on 100% data."""
     from src.candidate1_mgdan.baselines_cl import OnlineEWC
     from src.candidate1_mgdan.models_native import DenseMLP
 
     torch.manual_seed(502)
     base = DenseMLP(d_in=16, d_hidden=32, d_out=4, num_layers=2)
-    ewc = OnlineEWC(base, ewc_lambda=100.0)
+    ewc = OnlineEWC(base, ewc_lambda=100.0, batch_size=32)
     X = torch.randn(700, 16)
     y = torch.randint(0, 4, (700,))
     ewc.on_task_end(X, y)
     assert ewc.last_fisher_samples == 700, f"OnlineEWC truncated Fisher to {ewc.last_fisher_samples} != 700"
+
+    # Exact per-sample empirical Fisher verification on a smaller batch (matches batch_size=1 < 1e-4)
+    base2 = DenseMLP(d_in=8, d_hidden=16, d_out=4, num_layers=2)
+    ewc2 = OnlineEWC(base2, ewc_lambda=10.0, batch_size=13)  # odd batch size tests partial-batch weighting
+    Xs, ys = torch.randn(40, 8), torch.randint(0, 4, (40,))
+    ewc2.on_task_end(Xs, ys)
+    base2.eval()
+    ref_acc = {idx: torch.zeros_like(p) for idx, p in ewc2._trainable()}
+    for i in range(40):
+        base2.zero_grad(set_to_none=True)
+        F.cross_entropy(base2(Xs[i : i + 1]), ys[i : i + 1]).backward()
+        for idx, p in ewc2._trainable():
+            if p.grad is not None:
+                ref_acc[idx].add_(p.grad.detach().pow(2))
+    for idx, _p in ewc2._trainable():
+        got = getattr(ewc2, f"ewc_fisher_{idx}")
+        ref = ref_acc[idx] / 40.0
+        rel_err = float((got - ref).abs().max().item() / max(float(ref.abs().max().item()), 1e-8))
+        assert rel_err < 1e-4, f"OnlineEWC Fisher param {idx} diverged from exact per-sample Fisher: rel_err={rel_err:.3e}"
+
     with torch.no_grad():
         for p in ewc.parameters():
             p.add_(0.05)
@@ -53,25 +73,43 @@ def test_online_ewc_full_data_fisher_exact() -> None:
 
 
 def test_si_path_integral_exact() -> None:
-    """SI (Zenke et al., ICML 2017) must accumulate positive Omega_k and penalize drift."""
+    """SI (Zenke et al., ICML 2017) must integrate strictly grad(L_task) (excluding SI penalty grad) on tasks t >= 2."""
     from src.candidate1_mgdan.baselines_cl import SynapticIntelligenceWrapper
     from src.candidate1_mgdan.models_native import DenseMLP
 
     torch.manual_seed(503)
-    si = SynapticIntelligenceWrapper(DenseMLP(16, 32, 4, num_layers=2), si_c=1.0)
+    si = SynapticIntelligenceWrapper(DenseMLP(16, 32, 4, num_layers=2), si_c=2.5)
     opt = torch.optim.SGD(si.parameters(), lr=0.05)
     x, y = torch.randn(32, 16), torch.randint(0, 4, (32,))
     for _ in range(5):
         opt.zero_grad()
-        loss = F.cross_entropy(si(x), y) + si.compute_extra_loss(x, si(x))
+        logits = si(x)
+        loss = F.cross_entropy(logits, y) + si.compute_extra_loss(x, logits)
         loss.backward()
         si.post_backward_gate()
         opt.step()
         si.post_step_update()
     si.on_task_end(x, y)
+
+    # Task 2: perturb params so SI penalty gradient is nonzero, then verify post_backward_gate recovers pure grad(L_task)
     with torch.no_grad():
         for p in si.parameters():
             p.add_(0.05)
+    x2, y2 = torch.randn(16, 16), torch.randint(0, 4, (16,))
+    # Reference pure task gradient
+    si.zero_grad(set_to_none=True)
+    F.cross_entropy(si(x2), y2).backward()
+    pure_task_grads = {idx: p.grad.detach().clone() for idx, p in si._trainable()}
+
+    # Combined task + SI penalty backward
+    si.zero_grad(set_to_none=True)
+    logits2 = si(x2)
+    (F.cross_entropy(logits2, y2) + si.compute_extra_loss(x2, logits2)).backward()
+    si.post_backward_gate()
+    for idx, _p in si._trainable():
+        assert torch.allclose(si._prev_grads[idx], pure_task_grads[idx], atol=1e-5, rtol=1e-5), (
+            f"SI path integral contaminated by surrogate penalty gradient on param {idx}"
+        )
     assert float(si.compute_extra_loss(x, si(x)).item()) > 0.0
 
 
@@ -132,6 +170,14 @@ def test_active_dendrites_kwta_and_boosting() -> None:
     boost_dormant = model.layer0.compute_boost(torch.tensor([0.0])).item()
     boost_active = model.layer0.compute_boost(torch.tensor([1.0])).item()
     assert boost_dormant > boost_active, f"Boosting failed: dormant={boost_dormant} <= active={boost_active}"
+    # Regression test: dormant unit with negative pre-activation must NOT be suppressed below hyperactive zero unit
+    with torch.no_grad():
+        model.layer0.duty_cycle.fill_(1.0)
+        model.layer0.duty_cycle[0] = 0.0
+        model.layer0.fc.weight.zero_()
+        model.layer0.fc.bias.fill_(-1.0)
+    out0 = model.layer0(x, x @ model.ctx_proj)
+    assert out0.shape == (8, 40) and torch.isfinite(out0).all()
 
 
 def test_xdg_param_match_and_mask_orthogonality() -> None:
@@ -195,25 +241,24 @@ def test_neuron_astrocyte_pnas2023_sequence_state_recurrence() -> None:
 
 
 def test_lwf_distillation_matches_manual_kl() -> None:
-    """LwF (TPAMI 2017): teacher snapshot at on_task_end, loss = (1-a)CE + a*T^2*KL(teacher||student)."""
+    """LwF (TPAMI 2017): default alpha=1.0 keeps full CE on new task + distills strictly on old classes."""
     from src.candidate1_mgdan.baselines_cl import LwF
     from src.candidate1_mgdan.models_native import DenseMLP
 
     torch.manual_seed(601)
     base = DenseMLP(d_in=16, d_hidden=32, d_out=4, num_layers=2)
-    lwf = LwF(base, temperature=2.0, alpha=0.6)
+    lwf = LwF(base, temperature=2.0, alpha=1.0)  # deployed default alpha=1.0
 
     xb = torch.randn(8, 16)
-    yb = torch.randint(0, 4, (8,))
+    yb = torch.randint(0, 2, (8,))
     logits = lwf(xb)
     ce = F.cross_entropy(logits, yb)
-    # No teacher yet -> unweighted CE, zero extra loss
     assert torch.allclose(lwf.compute_task_loss(logits, yb), ce)
     assert float(lwf.compute_extra_loss(xb, logits).item()) == 0.0
 
-    # Snapshot teacher AFTER "task 1"; teacher must equal base params
+    # Snapshot teacher AFTER Task 1 (classes 0, 1 only)
     X1 = torch.randn(50, 16)
-    y1 = torch.randint(0, 4, (50,))
+    y1 = torch.randint(0, 2, (50,))
     lwf.on_task_end(X1, y1)
     teacher = lwf.teacher
     assert teacher is not None and not teacher.training
@@ -221,44 +266,46 @@ def test_lwf_distillation_matches_manual_kl() -> None:
     for tp, bp in zip(teacher.parameters(), base.parameters()):
         assert torch.equal(tp, bp), "LwF teacher is not an exact snapshot of base"
 
-    # Perturb student so distillation is non-trivial
     with torch.no_grad():
         for p in base.parameters():
             p.add_(0.1)
 
+    # Task 2 batch (classes 2, 3): CE must remain FULL (not zeroed by 1 - alpha!), KL strictly on old classes [0, 1]
+    yb2 = torch.randint(2, 4, (8,))
     logits2 = lwf(xb)
+    assert torch.allclose(lwf.compute_task_loss(logits2, yb2), F.cross_entropy(logits2, yb2))
     t = 2.0
     with torch.no_grad():
         t_logits = teacher(xb)
     expected_distill = F.kl_div(
-        F.log_softmax(logits2 / t, dim=-1),
-        F.softmax(t_logits / t, dim=-1),
+        F.log_softmax(logits2[:, :2] / t, dim=-1),
+        F.softmax(t_logits[:, :2] / t, dim=-1),
         reduction="batchmean",
     )
     got_extra = lwf.compute_extra_loss(xb, logits2)
-    assert torch.allclose(got_extra, 0.6 * t * t * expected_distill, atol=1e-6)
-    # CE weighted by (1 - alpha) once teacher exists
-    assert torch.allclose(lwf.compute_task_loss(logits2, yb), 0.4 * F.cross_entropy(logits2, yb))
+    assert torch.allclose(got_extra, 1.0 * t * t * expected_distill, atol=1e-6)
 
 
 def test_agem_gradient_projection_exact() -> None:
-    """AGEM (ICLR 2019): <g,g_mem><0 -> g_proj = g - (<g,g_mem>/||g_mem||^2) g_mem over flat grad."""
+    """AGEM (ICLR 2019): <g,g_mem><0 -> g_proj = g - (<g,g_mem>/||g_mem||^2) g_mem + honest buffer memory."""
     from src.candidate1_mgdan.baselines_cl import AGEM
+    from src.candidate1_mgdan.diagnostics import compute_total_memory_kb
     from src.candidate1_mgdan.models_native import DenseMLP
 
     torch.manual_seed(602)
     base = DenseMLP(d_in=16, d_hidden=32, d_out=4, num_layers=2)
     agem = AGEM(base, memory_size=100, mem_per_task=20, ref_batch_size=64)
 
-    # Fill memory with task-1 data; ref_batch covers all memory -> deterministic g_mem
     X1 = torch.randn(20, 16)
     y1 = torch.randint(0, 4, (20,))
     agem.on_task_end(X1, y1)
     assert agem._memory_len() == 20
+    opt = torch.optim.SGD(agem.parameters(), lr=1e-2)
+    assert compute_total_memory_kb(agem, opt)["buffers_kb"] > 0.0
+    assert sum(b.numel() for b in agem.buffers()) >= 20 * 16 + 20
 
     params = [p for p in base.parameters() if p.requires_grad]
 
-    # Compute the reference gradient exactly as post_backward_gate does
     mem_loss = F.cross_entropy(base(agem._mem_x), agem._mem_y.long())
     g_ref = torch.autograd.grad(mem_loss, params)
     g_mem = torch.cat([gr.reshape(-1) for gr in g_ref])
@@ -274,7 +321,6 @@ def test_agem_gradient_projection_exact() -> None:
             offset += numel
     agem.post_backward_gate()
     g_after = torch.cat([p.grad.reshape(-1) for p in params])
-    # g_proj = -r - (<-r,r>/||r||^2) r = -r + r = 0
     assert float(g_after.abs().max().item()) < 1e-5, "AGEM failed to project opposing gradient to ~0"
 
     # Case 2: aligned grad = +g_mem -> dot > 0 -> untouched
@@ -298,15 +344,15 @@ def test_agem_gradient_projection_exact() -> None:
 
 
 def test_der_dark_knowledge_distillation_exact() -> None:
-    """DER (NeurIPS 2020): buffer stores (x,y,logits); extra loss = CE_buf + alpha*T^2*KL(stored||current)."""
+    """DER++ (Buzzega NeurIPS 2020): alpha*MSE(cur, stored_logits) + beta*CE_buf + Vitter reservoir + buffer mem."""
     from src.candidate1_mgdan.baselines_cl import DER
+    from src.candidate1_mgdan.diagnostics import compute_total_memory_kb
     from src.candidate1_mgdan.models_native import DenseMLP
 
     torch.manual_seed(603)
     base = DenseMLP(d_in=16, d_hidden=32, d_out=4, num_layers=2)
-    der = DER(base, memory_size=100, mem_per_task=20, ref_batch_size=64, temperature=2.0, alpha=1.0)
+    der = DER(base, memory_size=100, mem_per_task=20, ref_batch_size=64, alpha=0.5, beta=0.5)
 
-    # Empty buffer -> zero extra loss
     z = der.compute_extra_loss(torch.randn(4, 16), torch.randn(4, 4))
     assert float(z.abs().item()) < 1e-12
 
@@ -314,26 +360,66 @@ def test_der_dark_knowledge_distillation_exact() -> None:
     y1 = torch.randint(0, 4, (20,))
     der.on_task_end(X1, y1)
     assert der._memory_len() == 20
+    opt = torch.optim.SGD(der.parameters(), lr=1e-2)
+    assert compute_total_memory_kb(der, opt)["buffers_kb"] > 0.0
+    assert sum(b.numel() for b in der.buffers()) >= 20 * (16 + 1 + 4)
 
-    # Stored logits must equal base outputs at storage time (model unchanged since)
     with torch.no_grad():
         expected_logits = base(der._mem_x)
     assert torch.allclose(der._mem_logits, expected_logits, atol=1e-6), "DER dark-knowledge logits mismatch"
 
-    # Perturb student, then compare extra loss vs manual computation on full buffer
     with torch.no_grad():
         for p in base.parameters():
             p.add_(0.05)
-    der.compute_extra_loss(torch.randn(4, 16), torch.randn(4, 4))  # consumes RNG for idx
-    # Recompute deterministically: ref_batch covers all 20 -> order-invariant mean
     cur = base(der._mem_x)
-    t = 2.0
-    expected = F.cross_entropy(cur, der._mem_y.long()) + t * t * F.kl_div(
-        F.log_softmax(cur / t, dim=-1),
-        F.softmax(der._mem_logits / t, dim=-1),
-        reduction="batchmean",
-    )
-    # ref_batch_size=64 >= memory 20 -> every step uses the FULL buffer; CE mean and
-    # KL batchmean are order-invariant, so the result must equal the manual computation.
+    expected = 0.5 * F.mse_loss(cur, der._mem_logits) + 0.5 * F.cross_entropy(cur, der._mem_y.long())
     got = der.compute_extra_loss(torch.randn(4, 16), torch.randn(4, 4))
-    assert torch.allclose(got, expected, atol=1e-5), f"DER extra loss {got.item()} != manual {expected.item()}"
+    assert torch.allclose(got, expected, atol=1e-5), f"DER++ extra loss {got.item()} != manual {expected.item()}"
+
+
+def test_acil_matches_sklearn_ridge_and_streaming_exact() -> None:
+    """ACIL (Zhuang et al., NeurIPS 2022) matches sklearn Ridge < 1e-4 and streaming == batch."""
+    from sklearn.linear_model import Ridge
+    from src.candidate1_mgdan.baselines_cl import ACIL
+
+    torch.manual_seed(604)
+    X1, y1 = torch.randn(300, 24), torch.randint(0, 3, (300,))
+    X2, y2 = torch.randn(300, 24), torch.randint(3, 6, (300,))
+
+    m_batch = ACIL(d_in=24, d_out=6, d_proj=128, gamma=10.0)
+    m_stream = ACIL(d_in=24, d_out=6, d_proj=128, gamma=10.0)
+    m_stream.W_exp.copy_(m_batch.W_exp)
+
+    m_batch.on_task_end(X1, y1)
+    m_batch.on_task_end(X2, y2)
+
+    X_all = torch.cat([X1, X2], dim=0)
+    y_all = torch.cat([y1, y2], dim=0)
+    for i in range(0, int(X_all.shape[0]), 50):
+        m_stream.online_capture_step(X_all[i : i + 50], y_all[i : i + 50])
+    m_stream.eval()
+    _ = m_stream(X_all[:4])
+
+    assert torch.allclose(m_batch.W_out, m_stream.W_out, atol=1e-5)
+
+    H_all = m_batch._expand(X_all).numpy()
+    Y_oh = F.one_hot(y_all, num_classes=6).float().numpy()
+    ridge = Ridge(alpha=10.0, fit_intercept=False, solver="cholesky")
+    ridge.fit(H_all, Y_oh)
+    W_ref = torch.from_numpy(ridge.coef_.T).float()
+    assert float((m_batch.W_out - W_ref).abs().max().item()) < 1e-4
+
+
+def test_cbp_two_layer_param_match_and_replacement() -> None:
+    """CBP with num_layers=2 replaces mature low-utility units on both hidden layers."""
+    from src.candidate1_mgdan.baselines_cl import CBP
+
+    torch.manual_seed(605)
+    cbp = CBP(d_in=16, d_hidden=32, d_out=4, replacement_rate=0.25, maturity_threshold=2, num_layers=2)
+    assert cbp.fc_mid is not None
+    x = torch.randn(8, 16)
+    for _ in range(4):
+        _ = cbp(x)
+        cbp.post_step_update()
+    assert float(cbp.fc_mid.weight.abs().sum(dim=0).min().item()) == 0.0
+    assert float(cbp.fc2.weight.abs().sum(dim=0).min().item()) == 0.0

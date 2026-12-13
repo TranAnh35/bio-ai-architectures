@@ -22,19 +22,21 @@ Với mỗi benchmark, khóa cứng trong bảng:
 | Eval cadence | Eval-after-every-task hay chỉ cuối; metric chính (vd: class-il avg, AIA) |
 | Seed policy | ≥3 seeds (mục tiêu 5); seed list cố định, ghi vào manifest |
 
-### 2.1 Các suite đã chốt (khớp implementation hiện tại)
+### 2.1 Các suite đã chốt (khớp 11 suites trong `runner.ALL_SUITES`)
 
 | Suite | Dataset | Split / task order | Preprocessing | Epochs/task | Batch | LR | Seeds | Eval cadence | Metric chính |
 |---|---|---|---|---|---|---|---|---|---|
-| Track 1A Static IID | Vision_CIFAR100 (+ domain khác) | full train/test torchvision | `load_cifar100_features` (frozen ResNet-18 features 512-d, cached) | 25 | 128 | 2e-3 | 3 (mục tiêu 5) | cuối run | final acc |
-| Track 1B Vision Split CIFAR-100 | CIFAR-100 features (50k/10k) | 10 tasks × 10 classes; contiguous class ranges `t*cpt:(t+1)*cpt` — task order cố định, KHÔNG shuffle | 100% data, full epochs, `eval_split_class_il` | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc + old_tasks_ret + last_task_acc |
-| Track 1B Split Fashion-MNIST | Fashion-MNIST (60k/10k) | 5 tasks × 2 classes, contiguous | `load_flat_dataset` [N,784] | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc |
-| Track 1B Split 20NG | 20 Newsgroups | 5 tasks × 4 classes, contiguous | `load_20newsgroups_sequences` | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc |
-| Track 1B Split UCI HAR | UCI HAR | 3 tasks × 2 classes, contiguous | `load_uci_har_raw` | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc |
-| Track 1B Permuted MNIST | MNIST (60k/10k) | **200 tasks × 1 epoch** (Dohare Nature 2024 protocol); permutation `torch.randperm(784, generator=seed+9000)` cố định per seed | `load_flat_dataset` | 1 | 128 | **1e-2** | 3 | after every task | early_plasticity / late_plasticity / anchor_retention |
-| Track 2 Drop-In | FMNIST / 20NG / UCI HAR | giống Track 1B tương ứng | giống Track 1B | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc (A/B: w/o forward-gain, w/o metabolic-lock, full) |
-| Track 3 Lifecycle Ablation (E4) | Fashion-MNIST | giống `track1b_split_fmnist`: 5 tasks × 2 classes, contiguous | `load_flat_dataset` | 15 | 128 | 2e-3 | 3 | after every task | class-il avg acc + `worst/mean_ablation_drop` (interaction metric) |
-| Plasticity stress | MNIST | curriculum stress | `load_flat_dataset` | theo `eval_plasticity_stress` | — | — | 3 | theo protocol | loss-of-plasticity metrics |
+| `track1a_static_iid` | CIFAR-100 / 20NG / UCI HAR | full train/test | `load_cifar100_features`, `load_20newsgroups_sequences` (PPMI-SVD+PE), `load_uci_har_raw` | 25 | 128 | 2e-3 | 3 (mục tiêu 5) | cuối run | final IID acc |
+| `track1b_vision_cifar100` | CIFAR-100 features (50k/10k) | 10 tasks × 10 classes (optional `class_order`) | 100% data, `eval_split_class_il` (`allow_task_id_eval=False`, True chỉ cho Oracle) | 15 | 128 | 2e-3 | 3 | after every task (AIA) + final | class-il avg, AIA, old_ret, last_acc |
+| `track1b_split_fmnist` | Fashion-MNIST (60k/10k) | 5 tasks × 2 classes | `load_flat_dataset` [N,784], param-matched ≤5% | 15 | 128 | 2e-3 | 3 | after every task (AIA) + final | class-il avg, AIA |
+| `track1b_streaming_fmnist` | Fashion-MNIST (60k/10k) | 5 overlapping blurry segments (25% blur), **ZERO `on_task_end` / `set_task_id`** | `eval_boundary_free_stream` + `online_capture_step` | 5 | 128 | 2e-3 | 3 | per segment + final | class-il avg, old_ret |
+| `track1b_nlp_20ng` | 20 Newsgroups | 5 tasks × 4 classes | `load_20newsgroups_sequences` (training-fit PPMI-SVD + sinusoidal PE) | 15 | 128 | 2e-3 | 3 | after every task (AIA) + final | class-il avg, AIA |
+| `track1b_biosignal_har` | UCI HAR | 3 tasks × 2 classes | `load_uci_har_raw` [N,9,128] | 15 | 128 | 2e-3 | 3 | after every task (AIA) + final | class-il avg, AIA |
+| `track1b_permuted_mnist` | MNIST (60k/10k) | **200 tasks × 1 epoch** (Dohare Nature 2024); `randperm(784, seed+9000)` | `load_flat_dataset`, `FineTuning` with LN, 2-layer `CBP` param-matched ≤5% | 1 | 128 | **3e-3** | 3 | after every task | early_plasticity / late_plasticity / anchor_retention |
+| `track2_mlp_dropin` | Fashion-MNIST | 5 tasks × 2 classes | `eval_split_class_il` (decoupled `use_associative_eval`) | 15 | 128 | 2e-3 | 3 | after every task (AIA) + final | class-il avg |
+| `track2_transformer_dropin` | 20 Newsgroups | 5 tasks × 4 classes | `eval_split_class_il` (decoupled `use_associative_eval`) | 15 | 128 | 2e-3 | 3 | after every task (AIA) + final | class-il avg |
+| `track2_resnet1d_dropin` | UCI HAR | 3 tasks × 2 classes | `eval_split_class_il` (decoupled `use_associative_eval`) | 15 | 128 | 2e-3 | 3 | after every task (AIA) + final | class-il avg |
+| `track3_lifecycle_ablation` | Fashion-MNIST | 5 tasks × 2 classes | Unconfounded single-block removal + 1-Layer depth ablation + param-matched Floor | 15 | 128 | 2e-3 | 3 | after every task (AIA) + final | class-il avg + `worst/mean_ablation_drop` (wired to Gate 2) |
 
 **Quy ước chung (áp cho mọi suite):** `mode="smoke"` chỉ dùng cho debug (1 seed, 2 task, 2 epoch) — KHÔNG tính vào kết quả báo cáo. Eval dùng 100% test split, không subsample. Task order cố định theo seed (`seed_all`), cấm `randint`/hardcoded slice (contract test `test_no_randint_or_hardcoded_slices_in_protocols`).
 
@@ -44,31 +46,31 @@ Với mỗi benchmark, khóa cứng trong bảng:
 
 Baseline hiện có trong `baselines_cl.py` / `models_native.py` / `models_dropin.py` (cột "Trạng thái" = fidelity-test coverage):
 
-| Tầng | Baseline | Paper / nguồn | Trạng thái |
+| Tầng | Baseline | Paper / nguồn (DOI verified) | Trạng thái |
 |---|---|---|---|
-| Lower bound | FineTuning (DenseMLP, no CL mechanism) | chuẩn | ✅ deployed mọi suite |
-| Regularization replay-free | Online-EWC (`ewc_lambda=250`) | Kirkpatrick PNAS 2017 | ✅ unit fidelity test (`test_online_ewc_full_data_fisher_exact`) |
-| | Synaptic Intelligence (`si_c=1.0`) | Zenke PNAS 2017 | ✅ unit fidelity test (`test_si_path_integral_exact`) |
-| | XdG+SI (Oracle — upper bound of expansion methods) | Veniat NeurIPS-W 2021 | ✅ deployed CIFAR-100 |
-| | LwF (`temperature=2.0, alpha=1.0`) | Li & Hoiem TPAMI 2017 | ✅ unit fidelity test (`test_lwf_distillation_matches_manual_kl`); E3 đợt 1 |
-| | AGEM (`memory_size=1000`) | Chaudhry ICLR 2019 | ✅ unit fidelity test (`test_agem_gradient_projection_exact`); E3 đợt 1 — tiny-buffer rehearsal, xếp tầng replay nhỏ |
-| | DER (`memory_size=1000/2000`) | Buzzega NeurIPS 2020 | ✅ unit fidelity test (`test_der_dark_knowledge_distillation_exact`); E3 đợt 2 — rehearsal tier, deployed FMNIST + CIFAR-100 |
-| | PODNet | Douillard ECCV 2020 | ❌ **chưa implement — cite số paper được** (feature-packing rehearsal, phức tạp) |
-| Parameter-isolation / prompt | CosineNCM | — (NCM classifier) | ✅ deployed |
-| | RanPAC (`d_proj=4096, ridge_lambda=100`) | RanPAC NeurIPS 2023 | ✅ unit fidelity test |
-| | L2P / DualPrompt / CODA-Prompt | — | ❌ chỉ khi benchmark ViT prompt-based |
-| Neurogenesis/pruning | CBP (`replacement_rate=5e-3, maturity=50`) | Dohate-style CBP (Dohare Nature 2024 lineage) | ✅ unit fidelity test; deployed Permuted MNIST |
-| | ActiveDendrites (kWTA segments) | Iyer 2024 lineage | ✅ deployed CIFAR-100 |
-| Bio-neighbor | NeuronAstrocyte (PNAS 2023) | PNAS 2025 astrocyte assoc. memory | ✅ deployed 20NG/Track2 — **đối thủ bio gần nhất, PHẢI có trong bảng** |
-| Upper bound (replay) | iCaRL / DER++ / replay buffer | — | ❌ **chưa implement — E3 backlog** (tham chiếu trần; AGEM đã cover chế độ tiny-buffer, iCaRL/DER++ để sau hoặc cite số paper) |
+| Lower bound | FineTuning (DenseMLP, no CL mechanism) | chuẩn | ✅ deployed mọi suite (param-matched ≤5%) |
+| Regularization replay-free | Online-EWC (`ewc_lambda=250`, exact per-sample Fisher) | Kirkpatrick PNAS 2017 (`10.1073/pnas.1611835114`) / Schwarz ICML 2018 | ✅ exact per-sample Fisher fidelity test |
+| | Synaptic Intelligence (`si_c=1.0`, pure task grad) | Zenke et al., ICML 2017 (`10.48550/arXiv.1703.04200`) | ✅ uncontaminated path-integral fidelity test; deployed CIFAR-100 + FMNIST |
+| | LwF (`temperature=2.0, alpha=1.0`, full new CE + old-class KL) | Li & Hoiem, TPAMI 2017 (`10.1109/TPAMI.2017.2773081`) | ✅ deployed CIFAR-100 + FMNIST |
+| Analytic / prompt replay-free | CosineNCM | — (NCM prototype control) | ✅ deployed CIFAR-100 + FMNIST + Streaming |
+| | RanPAC (`d_proj=4096/2048, ridge_lambda=100`) | McDonnell et al., NeurIPS 2023 (`10.48550/arXiv.2307.02251`) | ✅ sklearn Ridge fidelity test; deployed CIFAR-100 + FMNIST |
+| | ACIL (`d_proj=4096/2048, gamma=100`) | Zhuang et al., NeurIPS 2022 (`10.48550/arXiv.2205.14922`) | ✅ direct math neighbor of `AstrocyticAssociativeReadout`; deployed CIFAR-100 + FMNIST + Streaming |
+| | L2P / DualPrompt / CODA-Prompt | Wang et al., CVPR 2022 | 🟡 `L2P` implemented for ViT-B/16 (Phase 2) |
+| Task-IL Oracle | XdG+SI (Oracle — `allow_task_id_eval=True`) | Masse et al., PNAS 2018 (`10.1073/pnas.1803839115`) | ✅ deployed CIFAR-100 (explicit Oracle) |
+| Neurogenesis / pruning | CBP (`num_layers=2`, bias-corrected) | Dohare et al., Nature 2024 (`10.1038/s41586-024-07711-7`) | ✅ param-matched ≤5%; deployed Permuted MNIST |
+| | ActiveDendrites (kWTA + non-neg boosting) | Iyer et al., Frontiers in Neurorobotics 2022 (`10.48550/arXiv.2201.00042`) | ✅ param-matched ≤5%; deployed CIFAR-100 |
+| Bio-neighbor | NeuronAstrocyte (PNAS 2023) | Kozachkov et al., PNAS 2023 (`10.1073/pnas.2219150120`) | ✅ deployed 20NG / Track 2 |
+| Rehearsal (tiny-buffer replay) | AGEM (`memory_size=1000/2000`, Vitter reservoir, `register_buffer`) | Chaudhry et al., ICLR 2019 (`10.48550/arXiv.1812.00420`) | ✅ deployed CIFAR-100 + FMNIST (buffer memory 100% counted) |
+| | DER / DER++ (`alpha=0.5, beta=0.5`, MSE + CE, Vitter reservoir, `register_buffer`) | Buzzega et al., NeurIPS 2020 (`10.48550/arXiv.2004.07211`) | ✅ deployed CIFAR-100 + FMNIST + Streaming (buffer memory 100% counted) |
 
 **Quy tắc cho bảng kết quả:** mỗi suite phải có ≥1 baseline mỗi tầng. Suite nào thiếu tầng nào → ghi `N/A (chưa implement, tracked E3)` thay vì bỏ trống — cấm cherry-pick.
 
-### 3.2 Cho các benchmark khác (điền theo từng chiến trường)
+### 3.2 Chiến trường Phase 2 (đã loại bỏ `psMNIST` & `ARC-AGI` không phù hợp)
 
-- **Permuted/rotated MNIST:** cùng suite CL rút gọn.
-- **Continual ImageNet:** prompt-based (L2P, DualPrompt, CODA-Prompt) hoặc DER-family tùy backbone.
-- **psMNIST / nsCIFAR-10 / Super-dim ICL / ARC-AGI / NeuroBench:** đối thủ = SOTA gần nhất của từng benchmark, tra cứu ở Stage 0.
+- **Continual ImageNet (Dohare Nature 2024) & ImageNet-R (ViT-B/16):** LoP ảnh thật & pretrained Class-IL (đối chiếu L2P, DualPrompt, CODA-Prompt, RanPAC, ACIL).
+- **End-to-End Pixel Split CIFAR-100 (ResNet-18 từ đầu, 5 seeds) & nsCIFAR-10:** Loại bỏ ảo giác feature đông cứng, kiểm chứng phát hiện dịch chuyển nội sinh.
+- **Boundary-Free Streaming CL (`CORe50-NC/NI`, `CLEAR-10/100`, `Si-Blurry CIFAR-100`):** Kiểm chứng thực chiến chế độ không `on_task_end`.
+- **Bio-Signal thay thế UCI HAR 3-task:** `PAMAP2` (6 tasks) hoặc `WISDM` (9 tasks) + nối dữ liệu 2-photon `data/rupprecht2024/` cho Stage 5.
 
 ## 4. Fidelity Verification (Reproduction Check)
 
@@ -106,7 +108,7 @@ Ngưỡng gợi ý: `|deviation| ≤ 20%` → PASS; 20–30% → REVIEW (phải 
 
 ## 6. Run Manifest (Provenance mỗi lần chạy)
 
-Mỗi run benchmark phải sinh `run_manifest_<run_id>.json` (cell cuối notebook đã implement) chứa: git branch/SHA/dirty, python + package versions, CUDA/GPU, timestamp. Lưu cùng kết quả trong `research/<candidate>/<stage>_<benchmark>/` để tái lập.
+Mỗi run benchmark phải sinh `run_manifest_<run_id>.json` (Cell 13 notebook) chứa: git branch/SHA/dirty, python + package versions, CUDA/GPU, timestamp. Lưu cùng báo cáo tóm tắt trong `results/colab_reports/`.
 
 ## 7. Checklist trước Gate 4
 

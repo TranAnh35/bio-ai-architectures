@@ -26,11 +26,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 FIGURES = [
-    ("fig1", "scripts.visualize.fig1_block_structure", "fig1_block_structure", "Deep MGDAN block (neuron level)"),
-    ("fig2", "scripts.visualize.fig2_deep_network", "fig2_deep_network", "Deep MGDAN network (L blocks)"),
+    ("fig1", "scripts.visualize.fig1_block_structure", "fig1_block_structure", "Tripartite-MGDAN block (neuron level)"),
+    ("fig2", "scripts.visualize.fig2_deep_network", "fig2_deep_network", "Tripartite-MGDAN network (L blocks)"),
     ("fig3", "scripts.visualize.fig3_forward_pipeline", "fig3_forward_pipeline", "Forward pipeline"),
     ("fig4", "scripts.visualize.fig4_learning_system", "fig4_learning_system", "Learning system"),
-    ("fig5", "scripts.visualize.fig5_mlp_vs_deep", "fig5_mlp_vs_deep", "MLP vs Deep MGDAN + drop-in"),
+    ("fig5", "scripts.visualize.fig5_mlp_vs_deep", "fig5_mlp_vs_deep", "MLP vs Tripartite-MGDAN + drop-in"),
 ]
 
 IEEE_WIDTH_IN = 7.16

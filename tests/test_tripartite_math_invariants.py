@@ -4,7 +4,7 @@ Every test verifies a formal Lean 4 theorem in `formal/mgdan/MGDAN/` directly on
 - P0:  PV+ Lateral Centering exact positive-orthant shift & permutation invariance (`Primitives.lean`)
 - P1/P1c: Localized dendritic OOD attenuation & BCM sliding receptive radius (`Primitives.lean`)
 - P2:  HomeostaticBioAct non-dead gradient & ZeroAct unit derivative (`Primitives.lean`)
-- P3/O3: BoundedEnergyReadout box bounds & zero recency scale inflation (`Primitives.lean`, `OptimizerStep.lean`)
+- O3: Zero recency scale inflation (`OptimizerStep.lean`)
 - P9a/P9b/P10: Astrocytic Associative Readout exact task-order commutativity & monotone Gram (`Primitives.lean`)
 - F1:  Bit-exact `trainForward == evalForward` & zero target leakage (`ForwardFlow.lean`)
 - F2:  Multi-layer zero-init static residual equivalence (`ForwardFlow.lean`)
@@ -168,7 +168,7 @@ def test_f4_parameter_parity_and_sparse_active_flops_below_dense() -> None:
 
     tri = TripartiteMGDANNet(d_in=256, d_model=256, d_out=10, num_layers=2, num_territories=16, num_spines=256, top_k=4)
     dense = DenseMLP(d_in=256, d_hidden=256, d_out=10, num_layers=2)
-    assert tri.flops_per_sample() < dense.flops_per_sample()
+    assert tri.active_flops_per_sample() < dense.flops_per_sample()
 
 
 def test_f5_f6_f7_f8_dynamic_spine_conservation_silence_and_orthogonality() -> None:
@@ -479,7 +479,7 @@ def test_vd1_mc1_lop2_homeostatic_cascade_optimizer_invariants() -> None:
 
 
 def test_vd2_scale_free_pnn_invariance_across_loss_scales() -> None:
-    """Lean VD2: Scaling ALL losses by any positive alpha > 0 produces bit-identical Bio-PNN closure."""
+    """Scale-free Bio-PNN: Scaling ALL losses by any positive alpha > 0 produces bit-identical closure."""
     base_traj = [2.0, 1.5, 1.0, 0.6, 0.35] + [0.20] * 12 + [2.2]
     results = []
     for alpha in (0.05, 1.0, 50.0):

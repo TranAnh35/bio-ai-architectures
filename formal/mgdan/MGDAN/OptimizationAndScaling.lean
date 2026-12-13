@@ -1,24 +1,17 @@
 /-
-MGDAN.OptimizationAndScaling (14th & Final Top-Journal Mathlib Module): Static IID
-Convergence, Multi-Class Zero-Mean Margin, Sample-Splitting Bias–Variance & Compute Overhead.
+MGDAN.OptimizationAndScaling (Mathlib Module): Static IID Convergence & Multi-Class Zero-Mean Margin.
 
-Closes the final 3 theoretical blind spots for Static IID and Pareto Speed/Efficiency:
-1. `OS1a / OS1b` (Equiangular Zero-Mean Multi-Class Associative Targets — Hui & Belkin ICLR 2021):
+Formalizes 2 core scaling properties:
+1. `OS1a` (Equiangular Zero-Mean Multi-Class Associative Targets — Hui & Belkin ICLR 2021):
    Proves that standard one-hot targets for `C` classes have nonzero mean `1/C` (skewed 1-vs-(C-1)
    for `C = 100`), whereas zero-mean simplex targets (`1 - 1/C` for true class, `-1/C` for others)
-   sum identically to `0`, lie strictly orthogonal to the all-ones axis `1`, preserve an exact
-   class-count-invariant classification margin `Δ = 1` for EVERY `C ≥ 2`, and preserve the exact
-   unique optimality of Associative Hebbian Readout (`MG3a`)!
+   sum identically to `0`, lie strictly orthogonal to the all-ones axis `1`, and preserve an exact
+   class-count-invariant classification margin `Δ = 1` for EVERY `C ≥ 2`.
 2. `OS2a / OS2b` (Static IID Exponential Convergence vs Premature-Lock Bias Impossibility):
    - When `ω = 0` during Static IID learning on a `μ`-strongly convex quadratic `f(θ) = (μ/2)(θ - θ*)^2`,
      `homeostaticBioStep` converges EXPONENTIALLY at rate `|1 - ημ|^T` to the exact IID optimum `θ*`!
    - Conversely, if any premature astrocytic lock sets `ω > 0` around a stale anchor `θ_homeo ≠ θ*`,
      the unique equilibrium is STRICTLY BIASED away from `θ*` by `(ω / (μ + ω)) · |θ_homeo - θ*| > 0`!
-3. `OS3a / OS3b` (Shared-Trunk Sample-Splitting Protection & Routing Overhead Bound):
-   - Splitting `N` IID samples across `M ≥ 2` disjoint experts multiplies per-expert variance by `M`,
-     proving why retaining a shared residual trunk alongside sparse glial territories is essential.
-   - Slow-stride astrocyte updates (`stride ≥ 1`) with `M` territories and `S` spines bound
-     auxiliary compute ratio by `M / (2S) + 1 / stride`.
 -/
 
 import MGDAN.Basic

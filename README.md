@@ -13,19 +13,21 @@ Nghiên cứu và thiết kế các kiến trúc AI thế hệ mới lấy cảm
 ├── tests/                                         # Guardrails, contract, differential/fuzz, math invariants
 ├── formal/mgdan/                                  # Lean 4 + Mathlib proofs (lake build, 0 sorry/axiom)
 ├── docs/
-│   ├── specs/                                     # Spec 01–06: architecture → benchmark fidelity
-│   └── figures/                                   # Bộ hình Deep MGDAN (PDF/SVG/PNG)
-├── research/candidate1_dendritic_astrocyte/       # JSON kết quả theo stage/gate
+│   ├── ROADMAP.md                                 # Living Stage-Gate workstream tracker
+│   ├── specs/                                     # Live specs 06–09 (benchmark fidelity, Lean map, novelty)
+│   └── figures/                                   # Bộ hình Tripartite-MGDAN (PDF/SVG/PNG)
+├── results/colab_reports/                         # Báo cáo kiểm toán Colab T4 (summary_*.md/.json, run_manifest_*.json)
+├── research/candidate1_dendritic_astrocyte/       # JSON kết quả theo stage/gate (không chứa .md)
 ├── notebooks/mgdan_colab_benchmarks.ipynb        # Suite benchmark chạy trên Colab T4
-├── scripts/                                       # verify_ci_gate.py, visualize/
+├── scripts/                                       # verify_ci_gate.py, baseline_fidelity.py, visualize/
 └── .agents/skills/bio-ai-research-pipeline/      # Quy trình nghiên cứu 6 giai đoạn (Stage 0 → 5) + phiếu mẫu
     ├── SKILL.md
     └── resources/                                 # 3 mẫu phiếu: Scorecard, Operator Spec, Ablation & Pareto Matrix
 ```
 
-## Hình kiến trúc (Deep MGDAN)
+## Hình kiến trúc (Tripartite-MGDAN)
 
-Bộ 5 hình methodology `Deep MGDAN` (neuron-level, double-column 7.16 in, Arial/STIX-Sans,
+Bộ 5 hình methodology `Tripartite-MGDAN` (neuron-level, double-column 7.16 in, Arial/STIX-Sans,
 PDF + SVG + PNG 600 dpi) nằm trong [`docs/figures/`](docs/figures/README.md). Caption tiếng Anh,
 snippet LaTeX và hướng dẫn tái lập có trong [`docs/figures/README.md`](docs/figures/README.md).
 

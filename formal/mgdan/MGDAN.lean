@@ -10,4 +10,6 @@ import MGDAN.PlasticityStability
 import MGDAN.OptimizationAndScaling
 import MGDAN.ClosedLoopControl
 import MGDAN.DynamicalSystem
+import MGDAN.ScaleFreeControl
+import MGDAN.DeepComposition
 import MGDAN.MainTheorems

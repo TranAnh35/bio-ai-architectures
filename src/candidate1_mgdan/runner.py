@@ -14,6 +14,7 @@ import gc
 import hashlib
 import inspect
 import json
+import math
 import os
 import subprocess
 import sys
@@ -24,6 +25,7 @@ import torch
 
 from .baselines_bio import ActiveDendrites, NeuronAstrocyteTransformer, XdG
 from .baselines_cl import (
+    ACIL,
     AGEM,
     CBP,
     CosineNCM,
@@ -48,7 +50,7 @@ from .models_native import (
     TripartiteMGDANNet,
     match_mlp_hidden,
 )
-from .protocols import eval_plasticity_stress, eval_split_class_il, eval_static_iid
+from .protocols import eval_boundary_free_stream, eval_plasticity_stress, eval_split_class_il, eval_static_iid
 
 try:
     from rich.console import Console
@@ -218,6 +220,7 @@ ALL_SUITES = (
     "track1a_static_iid",
     "track1b_vision_cifar100",
     "track1b_split_fmnist",
+    "track1b_streaming_fmnist",
     "track1b_nlp_20ng",
     "track1b_biosignal_har",
     "track1b_permuted_mnist",
@@ -228,6 +231,20 @@ ALL_SUITES = (
 )
 
 PRIMARY_KEY = "Tripartite-MGDAN (Full)"
+
+
+def match_active_dendrites_hidden(
+    target_params: int, d_in: int, d_out: int, num_segments: int = 8
+) -> int:
+    """Closed-form hidden width so ActiveDendrites (2 layers + U_dend) matches target_params <= 5%."""
+    d_ctx = min(64, d_in)
+    # Params: h*(d_in + 1) + h*(h + 1) + 2*h*num_segments*d_ctx + d_out*(h + 1)
+    a = 1.0
+    b = float(d_in + d_out + 2 + 2 * num_segments * d_ctx)
+    c = float(d_out - target_params)
+    disc = max(0.0, b * b - 4.0 * a * c)
+    h = (-b + math.sqrt(disc)) / (2.0 * a)
+    return max(16, int(round(h)))
 
 
 def _cleanup_gpu() -> None:
@@ -481,29 +498,33 @@ def run_track1b_vision_cifar100(mode: str, dirs: Dict[str, str], device: torch.d
     for seed in range(seeds):
         _seed_all(seed)
         tri = TripartiteMGDANNet(512, 256, 100, num_layers=2, num_territories=20, rank=16, top_k=4).to(device)
-        h = match_mlp_hidden(tri.memory_audit()["total_trainable"], 512, 100, num_layers=2)
+        tri_params = tri.memory_audit()["total_trainable"]
+        h = match_mlp_hidden(tri_params, 512, 100, num_layers=2)
+        h_ad = match_active_dendrites_hidden(tri_params, 512, 100, num_segments=8)
         models = {
             "FineTuning": DenseMLP(512, h, 100, num_layers=2).to(device),
             "Online-EWC": OnlineEWC(DenseMLP(512, h, 100, num_layers=2), ewc_lambda=250.0).to(device),
             "SI": SynapticIntelligenceWrapper(DenseMLP(512, h, 100, num_layers=2), si_c=1.0).to(device),
-            "ActiveDendrites": ActiveDendrites(512, h, 100, num_segments=8, kwta_frac=0.25).to(device),
+            "ActiveDendrites": ActiveDendrites(512, h_ad, 100, num_segments=8, kwta_frac=0.25).to(device),
             "XdG+SI (Oracle)": SynapticIntelligenceWrapper(XdG(512, h, 100, max_tasks=10), si_c=1.0).to(device),
             "CosineNCM": CosineNCM(512, 100).to(device),
             "RanPAC": RanPAC(512, 100, d_proj=4096, ridge_lambda=100.0).to(device),
+            "ACIL": ACIL(512, 100, d_proj=4096, gamma=100.0).to(device),
             "LwF": LwF(DenseMLP(512, h, 100, num_layers=2), temperature=2.0, alpha=1.0).to(device),
             "AGEM": AGEM(DenseMLP(512, h, 100, num_layers=2), memory_size=2000, mem_per_task=200).to(device),
-            "DER": DER(DenseMLP(512, h, 100, num_layers=2), memory_size=2000, mem_per_task=400).to(device),
+            "DER": DER(DenseMLP(512, h, 100, num_layers=2), memory_size=2000, mem_per_task=400, alpha=0.5, beta=0.5).to(device),
             PRIMARY_KEY: tri,
         }
         for name, model in models.items():
             cfg = {"num_tasks": num_tasks, "classes_per_task": 10, "epochs_per_task": epochs, "batch_size": 128, "lr": 2e-3}
+            is_oracle = name == "XdG+SI (Oracle)"
 
-            def _train_c100(_m=model, _lbl=f"track1b_c100 S{seed+1}/{seeds} | {name}"):
+            def _train_c100(_m=model, _lbl=f"track1b_c100 S{seed+1}/{seeds} | {name}", _ora=is_oracle):
                 with _RunProgressLogger(_lbl, num_tasks, "task", "task_acc", is_percent=True) as prog:
                     return eval_split_class_il(
                         _m, Z_tr, y_tr, Z_te, y_te,
                         num_tasks=num_tasks, classes_per_task=10, epochs_per_task=epochs, device=device,
-                        progress_cb=prog.update,
+                        progress_cb=prog.update, allow_task_id_eval=_ora,
                     )
 
             res = _run_or_load(
@@ -532,15 +553,24 @@ def run_track1b_split_domain(suite: str, mode: str, dirs: Dict[str, str], device
     if suite == "track1b_split_fmnist":
         X_tr, y_tr, X_te, y_te = load_flat_dataset("fashion_mnist", dirs["datasets"], device)
         num_tasks, cpt = (2, 2) if mode == "smoke" else (5, 2)
-        make_models = lambda: {
-            "FineTuning": DenseMLP(784, 256, 10, num_layers=2).to(device),
-            "Online-EWC": OnlineEWC(DenseMLP(784, 256, 10, num_layers=2), ewc_lambda=250.0).to(device),
-            "CosineNCM": CosineNCM(784, 10).to(device),
-            "LwF": LwF(DenseMLP(784, 256, 10, num_layers=2), temperature=2.0, alpha=1.0).to(device),
-            "AGEM": AGEM(DenseMLP(784, 256, 10, num_layers=2), memory_size=1000, mem_per_task=200).to(device),
-            "DER": DER(DenseMLP(784, 256, 10, num_layers=2), memory_size=1000, mem_per_task=400).to(device),
-            PRIMARY_KEY: TripartiteMGDANNet(784, 256, 10, num_layers=2, num_territories=20, rank=16, top_k=4).to(device),
-        }
+
+        def _make_fmnist_models():
+            tri = TripartiteMGDANNet(784, 256, 10, num_layers=2, num_territories=20, rank=16, top_k=4).to(device)
+            h = match_mlp_hidden(tri.memory_audit()["total_trainable"], 784, 10, num_layers=2)
+            return {
+                "FineTuning": DenseMLP(784, h, 10, num_layers=2).to(device),
+                "Online-EWC": OnlineEWC(DenseMLP(784, h, 10, num_layers=2), ewc_lambda=250.0).to(device),
+                "SI": SynapticIntelligenceWrapper(DenseMLP(784, h, 10, num_layers=2), si_c=1.0).to(device),
+                "CosineNCM": CosineNCM(784, 10).to(device),
+                "RanPAC": RanPAC(784, 10, d_proj=2048, ridge_lambda=100.0).to(device),
+                "ACIL": ACIL(784, 10, d_proj=2048, gamma=100.0).to(device),
+                "LwF": LwF(DenseMLP(784, h, 10, num_layers=2), temperature=2.0, alpha=1.0).to(device),
+                "AGEM": AGEM(DenseMLP(784, h, 10, num_layers=2), memory_size=1000, mem_per_task=200).to(device),
+                "DER": DER(DenseMLP(784, h, 10, num_layers=2), memory_size=1000, mem_per_task=400, alpha=0.5, beta=0.5).to(device),
+                PRIMARY_KEY: tri,
+            }
+
+        make_models = _make_fmnist_models
         ref = PRIMARY_KEY
     elif suite == "track1b_nlp_20ng":
         X_tr, y_tr, X_te, y_te = load_20newsgroups_sequences(dirs["datasets"], device=device)
@@ -583,6 +613,54 @@ def run_track1b_split_domain(suite: str, mode: str, dirs: Dict[str, str], device
                 print(msg, flush=True)
         _cleanup_gpu()
     summary = _aggregate(runs, "class_il_avg", ref)
+    _print_suite_table(f"Summary — {suite}", summary, "class_il")
+    with open(os.path.join(dirs["results"], f"{mode}_{suite}_summary.json"), "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+    return summary
+
+
+def run_track1b_streaming_fmnist(mode: str, dirs: Dict[str, str], device: torch.device, force: bool = False) -> Dict[str, Any]:
+    """Track 1B: Task-Boundary-Free Blurry Streaming Fashion-MNIST (ZERO `on_task_end`, ZERO `set_task_id`)."""
+    suite = "track1b_streaming_fmnist"
+    seeds = 1 if mode == "smoke" else 3
+    num_segments, cpt = (2, 2) if mode == "smoke" else (5, 2)
+    epochs = 2 if mode == "smoke" else 5
+    X_tr, y_tr, X_te, y_te = load_flat_dataset("fashion_mnist", dirs["datasets"], device)
+    _log_suite_header(f"Track 1B Boundary-Free Stream — {suite} ({seeds} seeds × {num_segments} segs × {epochs} ep)")
+
+    runs: Dict[str, List[Dict[str, Any]]] = {}
+    for seed in range(seeds):
+        _seed_all(seed)
+        tri = TripartiteMGDANNet(784, 256, 10, num_layers=2, num_territories=20, rank=16, top_k=4).to(device)
+        h = match_mlp_hidden(tri.memory_audit()["total_trainable"], 784, 10, num_layers=2)
+        models = {
+            "FineTuning": DenseMLP(784, h, 10, num_layers=2).to(device),
+            "DER": DER(DenseMLP(784, h, 10, num_layers=2), memory_size=1000, mem_per_task=200, alpha=0.5, beta=0.5).to(device),
+            "CosineNCM": CosineNCM(784, 10).to(device),
+            "ACIL": ACIL(784, 10, d_proj=2048, gamma=100.0).to(device),
+            PRIMARY_KEY: tri,
+        }
+        for name, model in models.items():
+            cfg = {"num_segments": num_segments, "classes_per_segment": cpt, "blurry_frac": 0.25, "epochs": epochs, "lr": 2e-3}
+
+            def _train_stream(_m=model, _lbl=f"{suite} S{seed+1}/{seeds} | {name}"):
+                with _RunProgressLogger(_lbl, num_segments, "seg", "acc", is_percent=True) as prog:
+                    return eval_boundary_free_stream(
+                        _m, X_tr, y_tr, X_te, y_te,
+                        num_segments=num_segments, classes_per_segment=cpt, blurry_frac=0.25,
+                        epochs_per_segment=epochs, batch_size=128, lr=2e-3, device=device,
+                        progress_cb=prog.update,
+                    )
+
+            res = _run_or_load(dirs, suite, mode, seed, name, model, cfg, _train_stream, force=force)
+            runs.setdefault(name, []).append(res)
+            msg = f"[{suite} | S{seed+1}] {name:<28} ClassIL={res['class_il_avg']*100:5.1f}% OldRet={res['old_tasks_ret']*100:5.1f}% Last={res['last_task_acc']*100:5.1f}% ms={res['ms_per_step']:.2f}"
+            if _CONSOLE is not None:
+                _CONSOLE.print(f"[green]✓[/green] {msg}")
+            else:
+                print(msg, flush=True)
+        _cleanup_gpu()
+    summary = _aggregate(runs, "class_il_avg", PRIMARY_KEY)
     _print_suite_table(f"Summary — {suite}", summary, "class_il")
     with open(os.path.join(dirs["results"], f"{mode}_{suite}_summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
@@ -661,13 +739,12 @@ def run_track3_lifecycle_ablation(mode: str, dirs: Dict[str, str], device: torch
     eval_split_class_il). Unlike Track 2 component ablations (w/o ForwardGain etc.),
     each variant here removes ONE lifecycle block of the closed loop:
       - StructuralPlasticity: grow/prune/rebirth (Lean D1) off, A_owner frozen at init
-      - MetabolicBudget: Ca2+-budget spend + gamma-lock + LC-NE replenish off
-        (note: also disables associative eval via model-level AND — blocks are coupled)
+      - MetabolicBudget: Ca2+-budget spend + gamma-lock + LC-NE replenish off (decoupled from associative eval)
       - AssociativeReadout: sleep-phase Hebbian consolidation off (fast head remains)
       - CascadeOptimizer: HomeostaticCascadeOptimizer -> plain AdamW
-      - AstrocyteCore: use_astrocyte=False (removes Ca-integration + key recruitment +
-        dynamic rank together — the "no bio loop at all" control)
+      - AstrocyteCore: use_astrocyte=False (decoupled from associative eval)
       - ForwardGain: component-level reference (Track-2-style, for comparability)
+      - 1-Layer Depth Ablation: num_layers=1 vs 2-layer Full
     Anti-metaphor criterion: Full must beat EVERY single-block removal; interaction
     (non-additivity) is reported via worst/mean ablation drop in the summary JSON.
     """
@@ -680,16 +757,24 @@ def run_track3_lifecycle_ablation(mode: str, dirs: Dict[str, str], device: torch
     def _mgdan(**kw) -> TripartiteMGDANNet:
         return TripartiteMGDANNet(784, 256, 10, num_layers=2, num_territories=20, rank=16, top_k=4, **kw).to(device)
 
-    make_models = lambda: {
-        "FineTuning (Floor)": DenseMLP(784, 256, 10, num_layers=2).to(device),
-        PRIMARY_KEY: _mgdan(),
-        "w/o StructuralPlasticity": _mgdan(use_structural_plasticity=False),
-        "w/o MetabolicBudget": _mgdan(use_metabolic_gate=False),
-        "w/o AssociativeReadout": _mgdan(use_associative_eval=False),
-        "w/o CascadeOptimizer": _mgdan(use_cascade_optimizer=False),
-        "w/o AstrocyteCore": _mgdan(use_astrocyte=False),
-        "w/o ForwardGain (component ref)": _mgdan(use_forward_gain=False),
-    }
+    def _make_t3_models():
+        full_m = _mgdan()
+        h = match_mlp_hidden(full_m.memory_audit()["total_trainable"], 784, 10, num_layers=2)
+        return {
+            "FineTuning (Floor)": DenseMLP(784, h, 10, num_layers=2).to(device),
+            PRIMARY_KEY: full_m,
+            "Tripartite-MGDAN (1-Layer)": TripartiteMGDANNet(
+                784, 256, 10, num_layers=1, num_territories=20, rank=16, top_k=4
+            ).to(device),
+            "w/o StructuralPlasticity": _mgdan(use_structural_plasticity=False),
+            "w/o MetabolicBudget": _mgdan(use_metabolic_gate=False),
+            "w/o AssociativeReadout": _mgdan(use_associative_eval=False),
+            "w/o CascadeOptimizer": _mgdan(use_cascade_optimizer=False),
+            "w/o AstrocyteCore": _mgdan(use_astrocyte=False),
+            "w/o ForwardGain (component ref)": _mgdan(use_forward_gain=False),
+        }
+
+    make_models = _make_t3_models
     ref = PRIMARY_KEY
 
     _log_suite_header(f"Track 3 Lifecycle Ablation — {suite} ({seeds} seeds × {num_tasks} tasks × {epochs} ep)")
@@ -751,18 +836,18 @@ def run_track1b_permuted_mnist(mode: str, dirs: Dict[str, str], device: torch.de
         tri = TripartiteMGDANNet(784, 128, 10, num_layers=2, num_territories=16, rank=16, top_k=4).to(device)
         h = match_mlp_hidden(tri.memory_audit()["total_trainable"], 784, 10, num_layers=2)
         models = {
-            "FineTuning": DenseMLP(784, h, 10, num_layers=2, activation="relu", alpha_res=0.0, use_layernorm=False).to(device),
-            "CBP": CBP(784, h, 10, replacement_rate=5e-3, maturity_threshold=50, activation="relu").to(device),
+            "FineTuning": DenseMLP(784, h, 10, num_layers=2, activation="relu", alpha_res=0.0, use_layernorm=True).to(device),
+            "CBP": CBP(784, h, 10, replacement_rate=5e-3, maturity_threshold=50, activation="relu", num_layers=2).to(device),
             PRIMARY_KEY: tri,
         }
         for name, model in models.items():
-            cfg = {"num_tasks": num_tasks, "epochs_per_task": epochs_per_task, "batch_size": 128, "lr": 1e-2}
+            cfg = {"num_tasks": num_tasks, "epochs_per_task": epochs_per_task, "batch_size": 128, "lr": 3e-3}
 
             def _train_pm(_m=model, _lbl=f"pmnist S{seed+1}/{seeds} | {name}"):
                 with _RunProgressLogger(_lbl, num_tasks, "task", "acc", is_percent=True) as prog:
                     return eval_plasticity_stress(
                         _m, X_tr, y_tr, X_te, y_te, perms,
-                        epochs_per_task=epochs_per_task, lr=1e-2, device=device,
+                        epochs_per_task=epochs_per_task, lr=3e-3, device=device,
                         progress_cb=prog.update,
                     )
 
@@ -814,6 +899,15 @@ def export_compact_agent_summary(dirs: Dict[str, str], mode: str = "full") -> Tu
                 real_ablation_deltas[label] = float(sdata[full_k]["class_il_avg_mean"]) - float(
                     sdata[abl_k]["class_il_avg_mean"]
                 )
+
+    t3_p = os.path.join(res_dir, f"{mode}_track3_lifecycle_ablation_summary.json")
+    if os.path.exists(t3_p):
+        t3_data = json.load(open(t3_p, encoding="utf-8"))
+        if PRIMARY_KEY in t3_data:
+            full_t3 = float(t3_data[PRIMARY_KEY].get("class_il_avg_mean", 0.0))
+            for k, v in t3_data.items():
+                if k.startswith("w/o "):
+                    real_ablation_deltas[f"Track3: Full - ({k})"] = full_t3 - float(v.get("class_il_avg_mean", 0.0))
 
     ko_p = os.path.join(res_dir, "insilico_knockouts_ip3r2.json")
     ko_data: Optional[Dict[str, Any]] = None
@@ -934,6 +1028,8 @@ def main() -> None:
             run_track1a_static_iid(args.mode, dirs, device, force=args.force)
         elif suite == "track1b_vision_cifar100":
             run_track1b_vision_cifar100(args.mode, dirs, device, force=args.force)
+        elif suite == "track1b_streaming_fmnist":
+            run_track1b_streaming_fmnist(args.mode, dirs, device, force=args.force)
         elif suite in ("track1b_split_fmnist", "track1b_nlp_20ng", "track1b_biosignal_har"):
             run_track1b_split_domain(suite, args.mode, dirs, device, force=args.force)
         elif suite == "track1b_permuted_mnist":

@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "description": "Symbol-based Lean 4 <-> PyTorch <-> Test contract map (zero raw line numbers).",
+  "contracts": [
+    {
+      "lean_module": "MGDAN/Primitives.lean",
+      "lean_theorem": "P0a_pv_lateral_center_shift_invariant",
+      "python_symbol": "src.candidate1_mgdan.syncytium:DynamicSpineSyncytiumLayer._pv_lateral_center",
+      "test": "tests/test_tripartite_math_invariants.py:test_p0_pv_lateral_centering_shift_and_permutation_invariance"
+    },
+    {
+      "lean_module": "MGDAN/ForwardFlow.lean",
+      "lean_theorem": "F5_dynamic_spine_conservation_law",
+      "python_symbol": "src.candidate1_mgdan.syncytium:DynamicSpineSyncytiumLayer.forward",
+      "test": "tests/test_tripartite_math_invariants.py:test_f5_a_owner_integrity_under_forced_grow_prune_cycles"
+    },
+    {
+      "lean_module": "MGDAN/MemoryGeometry.lean",
+      "lean_theorem": "MG3b_online_streaming_hebbian_equals_batch_consolidation",
+      "python_symbol": "src.candidate1_mgdan.syncytium:AstrocyticAssociativeReadout.online_hebbian_capture",
+      "test": "tests/test_tripartite_math_invariants.py:test_os1_mg3_zero_mean_simplex_targets_and_online_streaming_equivalence"
+    },
+    {
+      "lean_module": "MGDAN/MultiTimescaleCascade.lean",
+      "lean_theorem": "MC1_cascade_weighted_memory_conservation_step",
+      "python_symbol": "src.candidate1_mgdan.syncytium:HomeostaticCascadeOptimizer.step",
+      "test": "tests/test_differential_and_fuzz.py:test_mc1_mc2_cascade_conservation_and_lyapunov_energy"
+    },
+    {
+      "lean_module": "MGDAN/MultiTimescaleCascade.lean",
+      "lean_theorem": "MC2_cascade_lyapunov_energy_dissipation",
+      "python_symbol": "src.candidate1_mgdan.syncytium:CascadeConfig",
+      "test": "tests/test_differential_and_fuzz.py:test_cascade_config_rejects_illegal_cfl_states"
+    },
+    {
+      "lean_module": "MGDAN/OptimizerStep.lean",
+      "lean_theorem": "O1_exact_zero_drift_with_momentum_and_wd",
+      "python_symbol": "src.candidate1_mgdan.syncytium:HomeostaticCascadeOptimizer.step",
+      "test": "tests/test_tripartite_math_invariants.py:test_vd1_mc1_lop2_homeostatic_cascade_optimizer_invariants"
+    },
+    {
+      "lean_module": "MGDAN/DynamicalSystem.lean",
+      "lean_theorem": "budgetGamma_eq_one_of_ge",
+      "python_symbol": "src.candidate1_mgdan.syncytium:DynamicSpineSyncytiumLayer._refresh_gamma",
+      "test": "tests/test_differential_and_fuzz.py:test_differential_closed_loop_astrocyte_recurrence_vs_naive_lean_reference"
+    },
+    {
+      "lean_module": "MGDAN/DynamicalSystem.lean",
+      "lean_theorem": "astrocyte_contraction_robust",
+      "python_symbol": "src.candidate1_mgdan.syncytium:DynamicSpineSyncytiumLayer.post_step_update",
+      "test": "tests/test_differential_and_fuzz.py:test_sufficient_conditions_rejected_at_construction"
+    },
+    {
+      "lean_module": "MGDAN/OptimizationAndScaling.lean",
+      "lean_theorem": "OS1a_zero_mean_simplex_target_properties",
+      "python_symbol": "src.candidate1_mgdan.syncytium:AstrocyticAssociativeReadout._build_targets",
+      "test": "tests/test_tripartite_math_invariants.py:test_os1_mg3_zero_mean_simplex_targets_and_online_streaming_equivalence"
+    },
+    {
+      "lean_module": "MGDAN/ClosedLoopControl.lean",
+      "lean_theorem": "CL2b_megf10_full_rebirth_continuity_and_positive_gradient",
+      "python_symbol": "src.candidate1_mgdan.syncytium:DynamicSpineSyncytiumLayer.post_step_update",
+      "test": "tests/test_closed_loop_contracts.py:test_contract_cl2_megf10_full_rebirth_escapes_rank1_collapse"
+    },
+    {
+      "lean_module": "MGDAN/ScaleFreeControl.lean",
+      "lean_theorem": "SF1_m_invariant_threshold_existence",
+      "python_symbol": "src.candidate1_mgdan.syncytium:DynamicSpineSyncytiumLayer",
+      "test": "tests/test_differential_and_fuzz.py:test_sf1_sf2_m_invariant_consolidation_across_M"
+    },
+    {
+      "lean_module": "MGDAN/ScaleFreeControl.lean",
+      "lean_theorem": "SF2_m_invariant_one_shift_lock_dichotomy",
+      "python_symbol": "src.candidate1_mgdan.syncytium:DynamicSpineSyncytiumLayer.post_step_update",
+      "test": "tests/test_differential_and_fuzz.py:test_sf1_sf2_m_invariant_consolidation_across_M"
+    },
+    {
+      "lean_module": "MGDAN/ScaleFreeControl.lean",
+      "lean_theorem": "SF3_scale_free_loss_ratio_invariant",
+      "python_symbol": "src.candidate1_mgdan.syncytium:DynamicSpineSyncytiumLayer.post_step_update",
+      "test": "tests/test_differential_and_fuzz.py:test_sf3_scale_free_structural_trigger_invariance"
+    },
+    {
+      "lean_module": "MGDAN/ScaleFreeControl.lean",
+      "lean_theorem": "SF4b_hill_critical_period_clock",
+      "python_symbol": "src.candidate1_mgdan.syncytium:HomeostaticCascadeOptimizer.step",
+      "test": "tests/test_differential_and_fuzz.py:test_sf4b_hill_critical_period_clock_annealing_and_rebirth"
+    },
+    {
+      "lean_module": "MGDAN/DeepComposition.lean",
+      "lean_theorem": "DC1b_uniform_lipschitz_deep_drift_closed_bound",
+      "python_symbol": "src.candidate1_mgdan.models_native:TripartiteMGDANNet",
+      "test": "tests/test_differential_and_fuzz.py:test_dc3_territory_local_associative_commutativity_streaming_and_memory"
+    },
+    {
+      "lean_module": "MGDAN/DeepComposition.lean",
+      "lean_theorem": "DC3_block_diagonal_territory_associative_guarantees",
+      "python_symbol": "src.candidate1_mgdan.syncytium:TerritoryLocalAssociativeReadout",
+      "test": "tests/test_differential_and_fuzz.py:test_dc3_territory_local_associative_commutativity_streaming_and_memory"
+    }
+  ]
+}

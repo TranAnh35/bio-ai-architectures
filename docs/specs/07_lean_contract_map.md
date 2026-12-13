@@ -4,8 +4,9 @@
 > **Quy tắc:** mọi theorem mới phải thêm 1 dòng; mọi thay đổi spec phải cập nhật cột "PyTorch counterpart" và "Discharge".
 > **Tags:** `[S]` structural — đúng cho định nghĩa toán tử, không phụ thuộc sinh học · `[C]` conditional — cần discharge hypothesis về thế giới/implementation · `[I]` interpretation — toán đúng nhưng cách đọc sinh học chỉ là diễn giải.
 
-**Đã audit:** 2026-12-12 · **Lean:** `formal/mgdan/MGDAN/` (13 modules, ~2.800 dòng, `lake build` 0 sorry/0 axiom)
-**PyTorch:** `src/candidate1_mgdan/` · **Tests:** `tests/` (59 pass)
+**Đã audit:** 2026-12-13 · **Lean:** `formal/mgdan/MGDAN/` (15 modules, `lake build` 6404 jobs, 0 sorry / 0 axiom)
+**Machine-verified symbol registry:** `formal/mgdan/contract_map.json` (checked by `test_lean_contract_map_symbols_resolve`)
+**PyTorch:** `src/candidate1_mgdan/` · **Tests:** `tests/` (82 pass)
 
 ---
 
@@ -142,6 +143,17 @@
 | PNN1 (Track-2 backbone zero drift khi pnn_gamma=0) | `pnnBackboneStep`, `runPnnBackbone` | `_BioPNNMixin._update_pnn_from_loss` (models_dropin.py:66) | `test` | S/I |
 | CT1a/b (astro Ca exact contraction `|(1-inv_tau)^T·Δc0|`) | `runAstroCa`, `astroCaUpdate` | astrocyte Ca state update | `test` | S/I — **robustness region ∀ inv_tau∈(0,1) → C1** |
 
+## 12b. `ScaleFreeControl.lean` & `DeepComposition.lean` (Phase 2 — Lean-First Derivation)
+
+| Theorem | Lean def | PyTorch counterpart | Discharge | Tag |
+|---|---|---|---|---|
+| SF1 (M-invariant threshold existence `c_θ/M`) | `mInvariantTheta` | `DynamicSpineSyncytiumLayer` (`theta_a = 0.5/M`) | `ctor` + `test` (`test_sf1_sf2_m_invariant_consolidation_across_M`) | S |
+| SF2 (M-normalized one-shift lock dichotomy) | `mNormalizedSpend` | `DynamicSpineSyncytiumLayer.post_step_update` (`alpha_spend = 1.5*M`) | `ctor` + `test` (`test_sf1_sf2_m_invariant_consolidation_across_M`) | S/I |
+| SF3 (Scale-free loss-ratio structural trigger) | `scaleFreeLossTrigger` | `DynamicSpineSyncytiumLayer.post_step_update` (`loss_fast > 1.15 * loss_min`) | `test` (`test_sf3_scale_free_structural_trigger_invariance`) | S |
+| SF4 / SF4b (Robbins–Monro & Hill-2 critical-period local clock) | `localClockLR`, `hillClockLR` | `HomeostaticCascadeOptimizer.step` (`local_clock_power`) | `test` (`test_sf4b_hill_critical_period_clock_annealing_and_rebirth`) | S/I |
+| DC1a/b, DC2 (L-layer Lipschitz drift compounding — closes Gap G4) | `deepDriftBound`, `geomSum` | `TripartiteMGDANNet` L-layer composition | `test` (structural) | S |
+| DC3 (Block-diagonal territory-local associative memory) | `blockDiagNormalEq`, `blockDiagLoss` | `TerritoryLocalAssociativeReadout` | `test` (`test_dc3_territory_local_associative_commutativity_streaming_and_memory`) | S/I |
+
 ## 13. `MainTheorems.lean` — Aggregations `[S]`/`[I]`
 
 | Theorem | Compose | Tag |
@@ -161,7 +173,7 @@
 | ~~G2~~ | `hStayLocked`, `hMono`, `hGammaMin` trên `cfg.gammaFn` | S1/L2/Master1 | ✅ **B3 done**: `budgetGamma` + 6 lemmas trong DynamicalSystem.lean; `hStayLocked` universal = false by design → quiet-step lemma |
 | ~~G2b~~ | CL1–CL3 recurrences chưa chắc có naive-lean differential test | CL1a/b, CL2a/b, CL3a | ✅ **B2 done**: `test_differential_closed_loop_astrocyte_recurrence_vs_naive_lean_reference` + coverage matrix §14 |
 | G3 | Step-size `ημ≤1`, CFL (đã cfg ✅), các sufficient conditions khác | OS2a, MC2, CL1a | ✅ **B4 done**: `_validate_adam_hyperparams`, layer param validation, `assert_quadratic_step_regime`, `test_sufficient_conditions_rejected_at_construction` |
-| G4 | Deep composition — KHÔNG có theorem (không phải gap discharge) | mọi bound per-layer | **D1**: proof mới |
+| ~~G4~~ | Deep composition — L-layer Lipschitz & soft-overlap compounding | mọi bound per-layer | ✅ **D1 done (Phase 2)**: `DeepComposition.lean` (`DC1a`, `DC1b`, `DC2`) |
 
 ## 14. Differential coverage matrix (B2 — verified 2026-12)
 
