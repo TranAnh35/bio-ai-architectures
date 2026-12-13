@@ -83,23 +83,30 @@ def compute_ci95(vals: List[float]) -> Tuple[float, float, float]:
 
 
 def welch_t_test_pvalue(a: List[float], b: List[float]) -> float:
-    """Two-sided Welch's t-test p-value (uses scipy.stats if available, else normal approximation)."""
-    if len(a) < 2 or len(b) < 2:
+    """Two-sided Welch's t-test p-value (exact centered float64 moments + Welch-Satterthwaite df)."""
+    na, nb = len(a), len(b)
+    if na < 2 or nb < 2:
         return 1.0
+    ta = torch.tensor(a, dtype=torch.float64)
+    tb = torch.tensor(b, dtype=torch.float64)
+    ma = float(ta.mean().item())
+    mb = float(tb.mean().item())
+    va = float(((ta - ma) ** 2).sum().item()) / float(na - 1)
+    vb = float(((tb - mb) ** 2).sum().item()) / float(nb - 1)
+    sa = va / float(na)
+    sb = vb / float(nb)
+    se2 = sa + sb
+    if se2 <= 1e-30:
+        return 0.0 if abs(ma - mb) > 1e-12 else 1.0
+    t_stat = abs(ma - mb) / math.sqrt(se2)
+    denom = (sa * sa) / float(na - 1) + (sb * sb) / float(nb - 1)
+    df = (se2 * se2) / max(denom, 1e-30)
     try:
         from scipy import stats  # type: ignore
 
-        _, pval = stats.ttest_ind(a, b, equal_var=False)
-        return float(pval) if not math.isnan(float(pval)) else 1.0
+        pval = float(2.0 * stats.t.sf(t_stat, df))
+        return pval if not math.isnan(pval) else 1.0
     except Exception:
-        ta = torch.tensor(a, dtype=torch.float64)
-        tb = torch.tensor(b, dtype=torch.float64)
-        va = float(ta.var(unbiased=True).item())
-        vb = float(tb.var(unbiased=True).item())
-        se = math.sqrt(va / len(a) + vb / len(b))
-        if se < 1e-12:
-            return 0.0 if abs(float(ta.mean() - tb.mean())) > 1e-12 else 1.0
-        t_stat = abs(float(ta.mean() - tb.mean())) / se
         return float(math.erfc(t_stat / math.sqrt(2.0)))
 
 

@@ -140,7 +140,9 @@ class OnlineEWC(ContinualModelBase):
         try:
             for i in range(0, n, self.batch_size):
                 self.zero_grad(set_to_none=True)
-                xb = x_task[i : i + self.batch_size]
+                xb = x_task[i : i + self.batch_size].detach()
+                if xb.is_floating_point():
+                    xb = xb.requires_grad_(True)
                 yb = y_task[i : i + self.batch_size]
                 out = self.base(xb)
                 loss = F.cross_entropy(out, yb, reduction="sum")
