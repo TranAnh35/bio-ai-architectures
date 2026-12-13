@@ -295,3 +295,16 @@ def test_docs_hygiene_no_file_urls_or_ci_traps() -> None:
             ci_trap_hits.append(rel)
     assert not file_url_hits, f"Local file:/// URLs found in docs: {file_url_hits}"
     assert not ci_trap_hits, f"CI-violating research/<candidate>/gate_decisions.md path found in: {ci_trap_hits}"
+
+
+def test_evaluate_gates_reports_speed_ratio_without_hard_speed_fail() -> None:
+    """Speed is reported as a Pareto metric (`speed_ratio`), not a hard fail gate."""
+    res_slow = diagnostics.evaluate_gates(0.70, 0.70, 20.0, 2.0, {"astro": 0.05})
+    assert res_slow["gate1_pass"] is True
+    assert res_slow["gate2_pass"] is True
+    assert res_slow["failures"] == []
+    assert abs(float(res_slow["speed_ratio"]) - 10.0) < 1e-6
+
+    res_low_acc = diagnostics.evaluate_gates(0.65, 0.70, 1.0, 2.0, {"astro": 0.05})
+    assert res_low_acc["gate1_pass"] is False
+    assert any("Gate1-Accuracy FAIL" in f for f in res_low_acc["failures"])

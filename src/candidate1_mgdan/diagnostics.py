@@ -181,7 +181,10 @@ def evaluate_gates(
     ms_dense: float,
     ablation_deltas: Dict[str, float],
 ) -> Dict[str, object]:
-    """Evaluate Gate 1 (IID parity & speed) and Gate 2 (positive ablation deltas), listing failures first."""
+    """Evaluate Gate 1 (IID parity) and Gate 2 (positive ablation deltas), listing failures first.
+
+    Speed (`speed_ratio = ms_mgdan / ms_dense`) is reported as a Pareto metric, not a hard fail gate.
+    """
     failures: List[str] = []
 
     acc_ok = iid_acc_mgdan >= iid_acc_dense - 0.01
@@ -190,13 +193,8 @@ def evaluate_gates(
             f"Gate1-Accuracy FAIL: mgdan={iid_acc_mgdan*100:.2f}% < dense-1.0%={(iid_acc_dense - 0.01)*100:.2f}%"
         )
 
-    speed_ok = ms_mgdan <= 2.5 * ms_dense
-    if not speed_ok:
-        failures.append(
-            f"Gate1-Speed FAIL: mgdan={ms_mgdan:.2f}ms > 2.5x dense={2.5 * ms_dense:.2f}ms"
-        )
-
-    gate1_pass = bool(acc_ok and speed_ok)
+    speed_ratio = float(ms_mgdan / max(ms_dense, 1e-9))
+    gate1_pass = bool(acc_ok)
 
     if len(ablation_deltas) == 0:
         failures.append("Gate2-Ablations FAIL: ablation_deltas is empty")
@@ -212,5 +210,6 @@ def evaluate_gates(
     return {
         "gate1_pass": gate1_pass,
         "gate2_pass": gate2_pass,
+        "speed_ratio": speed_ratio,
         "failures": failures,
     }

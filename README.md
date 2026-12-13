@@ -1,54 +1,36 @@
-# Bio-AI Architectures Research
+# Bio-AI Architectures Research — Unified P3 (Dendrite–Astrocyte)
 
-Nghiên cứu và thiết kế các kiến trúc AI thế hệ mới lấy cảm hứng từ nguyên lý y sinh phi-khớp thần kinh, đa thang thời gian và phi-nơ-ron — tập trung giải quyết 4 tử huyệt cấu trúc của học sâu đương đại (*mất độ dẻo, quên thảm họa, định tuyến $O(N^2)$, và nút thắt năng lượng/Backpropagation*).
+Nghiên cứu và thiết kế kiến trúc AI thế hệ mới lấy cảm hứng từ nguyên lý y sinh phi-khớp thần kinh và đa thang thời gian — hiện tập trung vào **hướng P3 (Ứng viên 1 nén gọn thành 1 hệ phương trình hợp nhất Dendrite–Astrocyte tối giản tham số)**.
 
 ## Cấu trúc Workspace
 
 ```text
 .
-├── GEMINI.md                                      # Nguyên tắc phán đoán không ép được bằng máy (7 điều)
-├── b_n_chi_n_l_c_bio_ai_chu_n_nature.html         # Tổng hợp chiến lược Bio-AI (7 khoảng trống & 3 kiến trúc ứng viên)
+├── GEMINI.md                                      # 7 nguyên tắc nghiên cứu cốt lõi (<= 2000 bytes)
+├── b_n_chi_n_l_c_bio_ai_chu_n_nature.html         # Tài liệu chiến lược Bio-AI gốc (7 khoảng trống & 3 ứng viên)
 ├── pyproject.toml                                 # Dependencies + ruff/pytest config
-├── src/candidate1_mgdan/                          # Toán tử MGDAN, baselines, protocols, runner
-├── tests/                                         # Guardrails, contract, differential/fuzz, math invariants
-├── formal/mgdan/                                  # Lean 4 + Mathlib proofs (lake build, 0 sorry/axiom)
 ├── docs/
-│   ├── ROADMAP.md                                 # Living Stage-Gate workstream tracker
-│   ├── specs/                                     # Live specs 06–09 (benchmark fidelity, Lean map, novelty)
-│   └── figures/                                   # Bộ hình Tripartite-MGDAN (PDF/SVG/PNG)
-├── results/colab_reports/                         # Báo cáo kiểm toán Colab T4 (summary_*.md/.json, run_manifest_*.json)
-├── research/candidate1_dendritic_astrocyte/       # JSON kết quả theo stage/gate (không chứa .md)
-├── notebooks/mgdan_colab_benchmarks.ipynb        # Suite benchmark chạy trên Colab T4
-├── scripts/                                       # verify_ci_gate.py, baseline_fidelity.py, visualize/
-└── .agents/skills/bio-ai-research-pipeline/      # Quy trình nghiên cứu 6 giai đoạn (Stage 0 → 5) + phiếu mẫu
-    ├── SKILL.md
-    └── resources/                                 # 3 mẫu phiếu: Scorecard, Operator Spec, Ablation & Pareto Matrix
+│   ├── p3_equation_spec.md                        # Hợp đồng phương trình đóng băng & whitelist tham số P3
+│   ├── p3_session_ledger.md                       # Sổ tay trạng thái đa phiên, lịch sử thí nghiệm & bài học thất bại
+│   └── specs/06_benchmark_fidelity_spec.md        # Giao thức benchmark đóng băng & 3 tầng baseline SOTA
+├── src/candidate1_mgdan/                          # Hạ tầng baselines SOTA, datasets, protocols, bio_validation & lõi cũ
+├── tests/                                         # Guardrails, baseline fidelity, protocol contracts, differential tests
+├── results/colab_reports/                         # Báo cáo kiểm toán Colab T4 lịch sử (đối chiếu)
+├── scripts/                                       # verify_ci_gate.py, baseline_fidelity.py, validate_rupprecht2024.py
+└── .agents/skills/bio-ai-research-pipeline/       # Quy trình nghiên cứu Stage-Gate (Stage 0 → 5)
 ```
 
-## Hình kiến trúc (Tripartite-MGDAN)
+*(Tài liệu MGDAN v1/v2 cũ đã được lược bỏ tại Mốc 0 và lưu trọn vẹn trong lịch sử Git tại commit checkpoint `1890e18`.)*
 
-Bộ 5 hình methodology `Tripartite-MGDAN` (neuron-level, double-column 7.16 in, Arial/STIX-Sans,
-PDF + SVG + PNG 600 dpi) nằm trong [`docs/figures/`](docs/figures/README.md). Caption tiếng Anh,
-snippet LaTeX và hướng dẫn tái lập có trong [`docs/figures/README.md`](docs/figures/README.md).
+## Quy ước Nhánh & Kiểm chứng CI
 
-```bash
-python -m scripts.visualize.build_all
-```
-
-## Quy ước Nhánh (Branching Workflow)
-
-- **`main`**: Nhánh ổn định chứa khung phương pháp luận, chuẩn kỷ luật nghiên cứu, tài liệu chiến lược và các phiên bản thực nghiệm đã qua kiểm duyệt (Pass Gates).
-- **`dev`**: Nhánh phát triển chính để thử nghiệm ý tưởng mới, chạy Stage 0–4 (khảo sát, thiết kế toán tử PyTorch/JAX, Micro-Prototype, Anti-Metaphor Ablation và benchmark).
-
-```bash
-# Tạo và chuyển sang nhánh dev để bắt đầu triển khai ý tưởng
-git checkout -b dev
-```
+- **`main`**: Nhánh ổn định chứa các mốc đã qua kiểm duyệt.
+- **`dev`**: Nhánh phát triển chính cho P3.
+- Trước khi push chạy `python scripts/verify_ci_gate.py`; ngay sau khi push chạy `python scripts/verify_ci_gate.py --watch-ci`.
 
 ## Chuẩn Kiểm chứng Cốt lõi
 
-Mọi kiến trúc đề xuất trong repo này đều phải vượt qua 4 tiêu chuẩn:
-1. **Thước đo sống còn** (*Continual ImageNet*, *Split CIFAR-100/EMNIST replay-free*, *psMNIST/nsCIFAR-10*, *Super-dimensional ICL*, *ARC-AGI*, *NeuroBench*).
-2. **Anti-Metaphor Ablation** ngang số tham số & FLOPs.
-3. **Đường biên Pareto 4 trục** (Hiệu năng, Wall-clock GPU, Tổng VRAM gồm trạng thái phụ trợ, FLOPs/Sparsity/Năng lượng).
-4. **Dự đoán sinh học bác bỏ được** (Falsifiable biological prediction).
+1. **Khóa Toán ↔ Code & Trần tham số:** Differential Reference Test (`float64`), `gradcheck`, và Parameter Budget Guardrail.
+2. **Không nạng chống:** Đánh giá trực diện biểu diễn Dendrite–Astrocyte, không dùng shortcut `x_hat` che lỗi biểu diễn.
+3. **Báo cáo trung thực 4 trục Pareto:** Accuracy, Wall-clock GPU (`speed_ratio`, không đặt ngưỡng đánh rớt tốc độ cứng), Tổng VRAM (gồm auxiliary buffers), FLOPs/Sparsity, kèm dormant ratio & effective rank.
+4. **Dự đoán sinh học bác bỏ được:** Đối chiếu trạng thái chậm với dữ liệu 2-photon astrocyte thật (`rupprecht2024`).
