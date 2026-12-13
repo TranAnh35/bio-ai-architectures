@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-FIDELITY_JSON = REPO_ROOT / "research" / "candidate1_dendritic_astrocyte" / "baseline_fidelity.json"
+FIDELITY_JSON = REPO_ROOT / "research" / "sdas" / "baseline_fidelity.json"
 
 # Ngưỡng deviation theo spec 06 §4
 PASS_THRESHOLD = 0.20
@@ -37,37 +37,37 @@ BASELINE_REGISTRY: Dict[str, Dict[str, Any]] = {
         "paper": {"doi": "10.1073/pnas.1611835114", "venue": "PNAS 2017", "note": "EWC; online variant Schwarz ICML 2018"},
         "kind": "regularization",
         "math_check": "test_online_ewc_full_data_fisher_exact",
-        "sanity_config": {"suite": "track1b_split_fmnist", "note": "smoke-mode slice trước khi full reproduction"},
+        "sanity_config": {"suite": "split_fmnist", "note": "smoke-mode slice trước khi full reproduction"},
     },
     "SI": {
         "paper": {"doi": "10.48550/arXiv.1703.04200", "venue": "ICML 2017 (Zenke et al., PMLR 70)"},
         "kind": "regularization",
         "math_check": "test_si_path_integral_exact",
-        "sanity_config": {"suite": "track1b_split_fmnist"},
+        "sanity_config": {"suite": "split_fmnist"},
     },
     "RanPAC": {
         "paper": {"doi": "10.48550/arXiv.2307.02251", "venue": "NeurIPS 2023 (McDonnell et al.)"},
         "kind": "analytic",
         "math_check": "test_ranpac_matches_sklearn_ridge_exact",
-        "sanity_config": {"suite": "track1b_vision_cifar100"},
+        "sanity_config": {"suite": "split_cifar100"},
     },
     "ACIL": {
         "paper": {"doi": "10.48550/arXiv.2205.14922", "venue": "NeurIPS 2022 (Zhuang et al.)"},
         "kind": "analytic",
         "math_check": "test_acil_matches_sklearn_ridge_and_streaming_exact",
-        "sanity_config": {"suite": "track1b_vision_cifar100"},
+        "sanity_config": {"suite": "split_cifar100"},
     },
     "CBP": {
         "paper": {"doi": "10.1038/s41586-024-07711-7", "venue": "Nature 2024 (Dohare et al.)"},
         "kind": "plasticity",
         "math_check": "test_cbp_unit_replacement_exact",
-        "sanity_config": {"suite": "track1b_permuted_mnist"},
+        "sanity_config": {"suite": "permuted_mnist"},
     },
     "XdG+SI": {
         "paper": {"doi": "10.1073/pnas.1803839115", "venue": "PNAS 2018 (Masse et al.) + ICML 2017 (SI)"},
         "kind": "expansion",
         "math_check": "test_xdg_param_match_and_mask_orthogonality",
-        "sanity_config": {"suite": "track1b_vision_cifar100"},
+        "sanity_config": {"suite": "split_cifar100"},
     },
     "NeuronAstrocyte (PNAS 2023)": {
         "paper": {
@@ -76,31 +76,31 @@ BASELINE_REGISTRY: Dict[str, Dict[str, Any]] = {
         },
         "kind": "bio_neighbor",
         "math_check": "test_neuron_astrocyte_pnas2023_sequence_state_recurrence",
-        "sanity_config": {"suite": "track1b_nlp_20ng"},
+        "sanity_config": {"suite": "streaming_fmnist"},
     },
     "ActiveDendrites": {
         "paper": {"doi": "10.48550/arXiv.2201.00042", "venue": "Frontiers in Neurorobotics 2022 (Iyer et al.)"},
         "kind": "bio_neighbor",
         "math_check": "test_active_dendrites_kwta_and_boosting",
-        "sanity_config": {"suite": "track1b_vision_cifar100"},
+        "sanity_config": {"suite": "split_cifar100"},
     },
     "LwF": {
         "paper": {"doi": "10.1109/TPAMI.2017.2773081", "venue": "TPAMI 2017 (Li & Hoiem)"},
         "kind": "regularization",
         "math_check": "test_lwf_distillation_matches_manual_kl",
-        "sanity_config": {"suite": "track1b_split_fmnist"},
+        "sanity_config": {"suite": "split_fmnist"},
     },
     "AGEM": {
         "paper": {"doi": "10.48550/arXiv.1812.00420", "venue": "ICLR 2019 (Chaudhry et al.)"},
         "kind": "replay_tiny_buffer",
         "math_check": "test_agem_gradient_projection_exact",
-        "sanity_config": {"suite": "track1b_split_fmnist"},
+        "sanity_config": {"suite": "split_fmnist"},
     },
     "DER": {
         "paper": {"doi": "10.48550/arXiv.2004.07211", "venue": "NeurIPS 2020 (Buzzega et al., DER++)"},
         "kind": "replay_tiny_buffer",
         "math_check": "test_der_dark_knowledge_distillation_exact",
-        "sanity_config": {"suite": "track1b_split_fmnist"},
+        "sanity_config": {"suite": "split_fmnist"},
     },
 }
 

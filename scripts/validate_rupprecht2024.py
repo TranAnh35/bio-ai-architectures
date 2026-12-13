@@ -11,7 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from candidate1_mgdan.bio_validation import run_rupprecht2024_validation  # noqa: E402
+from sdas.bio_validation import run_rupprecht2024_validation  # noqa: E402
 
 
 def main() -> None:

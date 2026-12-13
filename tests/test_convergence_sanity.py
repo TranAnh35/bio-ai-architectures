@@ -20,8 +20,8 @@ def _make_separable_4class_split(n_tr_per_class: int = 80, n_te_per_class: int =
 
 def test_dense_converges_with_cosine_schedule() -> None:
     """DenseMLP via protocols.eval_static_iid must converge cleanly (loss drop & acc > 0.85)."""
-    from src.candidate1_mgdan.models_native import DenseMLP
-    from src.candidate1_mgdan.protocols import eval_static_iid
+    from src.sdas.models_baselines import DenseMLP
+    from src.sdas.protocols import eval_static_iid
 
     X_tr, y_tr, X_te, y_te = _make_separable_4class_split(80, 40, 16, seed=701)
     model = DenseMLP(d_in=16, d_hidden=64, d_out=4, num_layers=2)
@@ -36,8 +36,8 @@ def test_dense_converges_with_cosine_schedule() -> None:
 
 def test_ranpac_no_artificial_collapse_on_2task_class_il() -> None:
     """RanPAC via protocols.eval_split_class_il on 100% task data must retain old classes > 0.70."""
-    from src.candidate1_mgdan.baselines_cl import RanPAC
-    from src.candidate1_mgdan.protocols import eval_split_class_il
+    from src.sdas.baselines_cl import RanPAC
+    from src.sdas.protocols import eval_split_class_il
 
     X_tr, y_tr, X_te, y_te = _make_separable_4class_split(80, 40, 16, seed=703)
     model = RanPAC(d_in=16, d_out=4, d_proj=128, ridge_lambda=1.0)

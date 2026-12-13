@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def test_no_randint_or_hardcoded_slices_in_protocols() -> None:
     """AST/source contract: protocols.py must NEVER use torch.randint, [:512], or [:2000]."""
-    proto_path = REPO_ROOT / "src" / "candidate1_mgdan" / "protocols.py"
+    proto_path = REPO_ROOT / "src" / "sdas" / "protocols.py"
     assert proto_path.is_file(), f"Missing canonical protocols.py: {proto_path}"
     src = proto_path.read_text(encoding="utf-8")
     for forbidden in ("torch.randint", "[:512]", "[:2000]"):
@@ -21,8 +21,8 @@ def test_no_randint_or_hardcoded_slices_in_protocols() -> None:
 
 def test_full_epoch_coverage_exact() -> None:
     """Every training sample 0..N-1 must be seen exactly `epochs` times (no randint subsampling)."""
-    from src.candidate1_mgdan.models_native import DenseMLP
-    from src.candidate1_mgdan.protocols import eval_static_iid
+    from src.sdas.models_baselines import DenseMLP
+    from src.sdas.protocols import eval_static_iid
 
     torch.manual_seed(602)
     N_tr, N_te, epochs = 100, 40, 3
@@ -38,8 +38,8 @@ def test_full_epoch_coverage_exact() -> None:
 
 def test_on_task_end_receives_100_percent_task_data() -> None:
     """on_task_end MUST receive 100% of task training samples (catches Xt[:512] truncation)."""
-    from src.candidate1_mgdan.models_native import ContinualModelBase
-    from src.candidate1_mgdan.protocols import eval_split_class_il
+    from src.sdas.models_baselines import ContinualModelBase
+    from src.sdas.protocols import eval_split_class_il
 
     class _SpyModel(ContinualModelBase):
         def __init__(self) -> None:
@@ -72,8 +72,8 @@ def test_on_task_end_receives_100_percent_task_data() -> None:
 
 def test_eval_uses_100_percent_test_set() -> None:
     """Evaluation MUST score 100% of X_te (N_te = 2500 > 2000 catches X_te[:2000] truncation)."""
-    from src.candidate1_mgdan.models_native import DenseMLP
-    from src.candidate1_mgdan.protocols import eval_plasticity_stress, eval_static_iid
+    from src.sdas.models_baselines import DenseMLP
+    from src.sdas.protocols import eval_plasticity_stress, eval_static_iid
 
     torch.manual_seed(604)
     X_tr, y_tr = torch.randn(64, 8), torch.randint(0, 4, (64,))
@@ -91,8 +91,8 @@ def test_eval_uses_100_percent_test_set() -> None:
 def test_audit_stamp_mandatory_fields() -> None:
     """Every protocol evaluator must return a frozen AuditStamp with all 10 required fields."""
     import dataclasses
-    from src.candidate1_mgdan.models_native import DenseMLP
-    from src.candidate1_mgdan.protocols import eval_static_iid
+    from src.sdas.models_baselines import DenseMLP
+    from src.sdas.protocols import eval_static_iid
 
     X_tr, y_tr = torch.randn(32, 8), torch.randint(0, 4, (32,))
     X_te, y_te = torch.randn(16, 8), torch.randint(0, 4, (16,))
@@ -108,22 +108,24 @@ def test_audit_stamp_mandatory_fields() -> None:
     assert required.issubset(fields) and stamp.data_coverage_ok is True
 
 
-def test_single_unified_architecture_and_track2_registry() -> None:
-    """runner.py must NEVER reference legacy DeepMGDANNet/MGDANLayer and must include all 3 Track 2 Drop-Ins."""
-    runner_path = REPO_ROOT / "src" / "candidate1_mgdan" / "runner.py"
+def test_single_unified_sdas_architecture() -> None:
+    """runner.py must NEVER reference legacy MGDAN classes and must register all 7 SDAS suites."""
+    import src.sdas.runner as runner
+
+    runner_path = REPO_ROOT / "src" / "sdas" / "runner.py"
     assert runner_path.is_file(), f"Missing canonical runner.py: {runner_path}"
     src = runner_path.read_text(encoding="utf-8")
-    for legacy in ("DeepMGDANNet", "MGDANLayer", "TransformerMGDANClassifier"):
+    for legacy in ("DeepMGDANNet", "MGDANLayer", "TripartiteMGDANNet", "TransformerMGDANClassifier"):
         assert legacy not in src, f"Legacy architecture '{legacy}' leaked into runner.py"
-    for track2 in ("MLPWithAstrocyte", "TransformerWithAstrocyte", "ResNet1DWithAstrocyte"):
-        assert track2 in src, f"Missing Track 2 Drop-In '{track2}' in runner.py"
+    assert "SDASNet" in src
+    assert len(runner.ALL_SUITES) == 7
 
 
 def test_split_class_il_trains_all_tasks_nonzero_lr() -> None:
     """Contract: eval_split_class_il must reset LR per task so Task 1..T-1 actually train (catches lr=0 bug)."""
     import torch.nn.functional as F
-    from src.candidate1_mgdan.models_native import DenseMLP
-    from src.candidate1_mgdan.protocols import eval_split_class_il
+    from src.sdas.models_baselines import DenseMLP
+    from src.sdas.protocols import eval_split_class_il
 
     g = torch.Generator().manual_seed(609)
     C = F.normalize(torch.randn(6, 16, generator=g), dim=-1) * 3.5
@@ -138,62 +140,28 @@ def test_split_class_il_trains_all_tasks_nonzero_lr() -> None:
     assert res["last_task_acc"] > 0.70, f"Task 2 did not train (lr=0 bug?): last_task_acc={res['last_task_acc']:.3f}"
 
 
-def test_smart_cache_skips_unchanged_and_invalidates_on_cfg_change() -> None:
-    """Smart SHA-256 fingerprint cache reuses unchanged baselines and invalidates when config/protocol changes."""
-    import tempfile
-    from src.candidate1_mgdan.models_native import DenseMLP
-    from src.candidate1_mgdan.runner import _load_cached_run, _save_cached_run, compute_run_fingerprint
+def test_benchmark_audit_fixes_pure_timing_memory_and_notebook_pin() -> None:
+    """Verify pure train ms/step + consolidation_ms, honest memory accounting, and pinned SDAS Colab notebook."""
+    import json
+    from src.sdas.diagnostics import compute_total_memory_kb
+    from src.sdas.protocols import eval_static_iid
+    from src.sdas.syncytium import SDASNet
 
-    m = DenseMLP(16, 32, 4, num_layers=2)
-    cfg1 = {"epochs": 10, "lr": 2e-3}
-    cfg2 = {"epochs": 15, "lr": 2e-3}
-    fp1 = compute_run_fingerprint("track1a", "full", 0, "DenseMLP", m, cfg1)
-    fp1_again = compute_run_fingerprint("track1a", "full", 0, "DenseMLP", m, cfg1)
-    fp2 = compute_run_fingerprint("track1a", "full", 0, "DenseMLP", m, cfg2)
-    assert fp1 == fp1_again and fp1 != fp2
-
-    with tempfile.TemporaryDirectory() as tmp:
-        _save_cached_run(tmp, "track1a", "full", 0, "DenseMLP", fp1, {"iid_acc": 0.91})
-        assert _load_cached_run(tmp, "track1a", "full", 0, "DenseMLP", fp1) == {"iid_acc": 0.91}
-        assert _load_cached_run(tmp, "track1a", "full", 0, "DenseMLP", fp2) is None
-
-
-def test_benchmark_audit_fixes_pure_timing_memory_and_no_placeholder_gate2() -> None:
-    """Verify benchmark audit fixes: pure train ms/step + consolidation_ms, packed opt memory, no placeholder Gate 2."""
-    from pathlib import Path
-    from src.candidate1_mgdan.diagnostics import compute_total_memory_kb
-    from src.candidate1_mgdan.models_native import TripartiteMGDANNet
-    from src.candidate1_mgdan.protocols import eval_static_iid
-
-    # 1. Pure train timing + separate consolidation_ms
     torch.manual_seed(7)
     X_tr = torch.randn(32, 16)
     y_tr = torch.randint(0, 4, (32,))
     X_te = torch.randn(16, 16)
     y_te = torch.randint(0, 4, (16,))
-    net = TripartiteMGDANNet(d_in=16, d_model=16, d_out=4, num_layers=2, num_territories=4, top_k=2)
+    net = SDASNet(d_in=16, d_model=16, d_out=4, num_layers=2, num_astrocytes=4)
     res = eval_static_iid(net, X_tr, y_tr, X_te, y_te, epochs=1, batch_size=16, lr=1e-2)
     assert "consolidation_ms" in res and res["consolidation_ms"] >= 0.0
 
-    # 2. Packed optimizer memory bytes accounted honestly in compute_total_memory_kb
     opt = net.build_optimizer(lr=1e-2, weight_decay=1e-4)
-    net.train()
-    loss = torch.nn.functional.cross_entropy(net(X_tr[:16]), y_tr[:16])
-    loss.backward()
-    opt.step()
-    assert opt.extra_memory_bytes() > 0
     mem = compute_total_memory_kb(net, opt)
-    assert mem["opt_and_grad_kb"] > opt.extra_memory_bytes() / 1024.0
+    assert mem["total_kb"] > 0.0 and mem["buffers_kb"] > 0.0
 
-    # 3. Zero fake {"placeholder": 0.01} in runner.py & valid Colab notebook JSON
-    runner_src = (Path(__file__).resolve().parent.parent / "src" / "candidate1_mgdan" / "runner.py").read_text(encoding="utf-8")
-    assert '"placeholder": 0.01' not in runner_src
-    import json
-    nb = json.load((Path(__file__).resolve().parent.parent / "notebooks" / "mgdan_colab_benchmarks.ipynb").open(encoding="utf-8"))
-    # Cell count is pinned: 1 header + 13 cells (Track 3 ablation, fidelity
-    # math-checks, --record runbook+generator added in E3-đợt-2/E4; update
-    # this pin deliberately, never drift).
-    assert len(nb["cells"]) == 14
+    nb = json.load((REPO_ROOT / "notebooks" / "sdas_colab_benchmarks.ipynb").open(encoding="utf-8"))
+    assert len(nb["cells"]) == 10
 
 
 def _load_baseline_fidelity_module():
@@ -268,65 +236,28 @@ def test_baseline_fidelity_registry_covers_deployed_baselines() -> None:
         )
 
 
-def test_track3_lifecycle_ablation_suite_registered_and_flags_propagate() -> None:
-    """E4: track3_lifecycle_ablation registered, flags propagate, and associative_eval is decoupled."""
-    import src.candidate1_mgdan.runner as runner
-    from src.candidate1_mgdan.models_native import TripartiteMGDANNet
-    from src.candidate1_mgdan.syncytium import DynamicSpineSyncytiumLayer, HomeostaticCascadeOptimizer
+def test_ablation_suite_registered_and_sdas_flags_propagate() -> None:
+    """ablation_suite is registered in runner.ALL_SUITES and SDASNet ablation flags propagate to all layers."""
+    import src.sdas.runner as runner
+    from src.sdas.syncytium import SDASNet
 
-    assert "track3_lifecycle_ablation" in runner.ALL_SUITES
+    assert "ablation_suite" in runner.ALL_SUITES
 
-    torch.manual_seed(701)
-    full = TripartiteMGDANNet(16, 32, 4, num_layers=2, num_territories=8, rank=8, top_k=2)
-    no_struct = TripartiteMGDANNet(
-        16, 32, 4, num_layers=2, num_territories=8, rank=8, top_k=2, use_structural_plasticity=False
-    )
-    no_cascade = TripartiteMGDANNet(
-        16, 32, 4, num_layers=2, num_territories=8, rank=8, top_k=2, use_cascade_optimizer=False
-    )
-    no_meta = TripartiteMGDANNet(
-        16, 32, 4, num_layers=2, num_territories=8, rank=8, top_k=2, use_metabolic_gate=False
-    )
-    no_astro = TripartiteMGDANNet(
-        16, 32, 4, num_layers=2, num_territories=8, rank=8, top_k=2, use_astrocyte=False
-    )
+    full = SDASNet(16, 32, 4, num_layers=2, num_astrocytes=8)
+    no_mod = SDASNet(16, 32, 4, num_layers=2, num_astrocytes=8, use_modulation=False)
+    no_il = SDASNet(16, 32, 4, num_layers=2, num_astrocytes=8, use_interlaminar=False)
+    no_tp = SDASNet(16, 32, 4, num_layers=2, num_astrocytes=8, use_tp_readout=False)
 
-    # Decoupling contract: disabling MetabolicBudget or AstrocyteCore must NOT secretly disable AssociativeReadout!
-    assert no_meta.readout.use_associative_eval is True
-    assert no_astro.readout.use_associative_eval is True
-
-    assert all(blk.use_structural_updates for blk in full.blocks)
-    assert all(not blk.use_structural_updates for blk in no_struct.blocks)
-    assert isinstance(full.build_optimizer(1e-3), HomeostaticCascadeOptimizer)
-    assert not isinstance(no_cascade.build_optimizer(1e-3), HomeostaticCascadeOptimizer)
-
-    # Run enough steps (> astro_stride) with opt.step() so structural updates can fire on `full` while `no_struct` stays frozen
-    x = torch.randn(8, 16)
-    y = torch.randint(0, 4, (8,))
-    a_before_no_struct = [blk.A_owner.clone() for blk in no_struct.blocks]
-    opt_ns = no_struct.build_optimizer(1e-2)
-    for _ in range(10):
-        opt_ns.zero_grad(set_to_none=True)
-        logits = no_struct(x)
-        loss = nn.functional.cross_entropy(logits, y) + no_struct.compute_extra_loss(x, logits)
-        loss.backward()
-        no_struct.post_backward_gate()
-        opt_ns.step()
-        no_struct.set_last_loss(loss.detach())
-        no_struct.post_step_update()
-    for blk, a0 in zip(no_struct.blocks, a_before_no_struct):
-        assert torch.equal(blk.A_owner, a0), "use_structural_plasticity=False failed to freeze A_owner"
-
-    lay = DynamicSpineSyncytiumLayer(
-        d_in=8, d_out=8, num_territories=4, num_spines=16, top_k=2, use_structural_updates=False
-    )
-    assert lay.use_structural_updates is False
+    assert all(lay.use_modulation and lay.use_interlaminar for lay in full.layers)
+    assert all(not lay.use_modulation for lay in no_mod.layers)
+    assert all(not lay.use_interlaminar for lay in no_il.layers)
+    assert full.use_tp_readout is True and no_tp.use_tp_readout is False
 
 
 def test_eval_split_class_il_zero_task_id_leakage_by_default() -> None:
     """Strict Class-IL must NOT call set_task_id during eval unless allow_task_id_eval=True, and must return AIA."""
-    from src.candidate1_mgdan.models_native import ContinualModelBase
-    from src.candidate1_mgdan.protocols import eval_split_class_il
+    from src.sdas.models_baselines import ContinualModelBase
+    from src.sdas.protocols import eval_split_class_il
 
     class _TaskIdSpy(ContinualModelBase):
         def __init__(self) -> None:
@@ -360,9 +291,10 @@ def test_eval_split_class_il_zero_task_id_leakage_by_default() -> None:
 
 def test_boundary_free_stream_protocol_contract() -> None:
     """eval_boundary_free_stream must visit 100% of samples with ZERO on_task_end calls."""
-    from src.candidate1_mgdan.baselines_cl import ACIL, CosineNCM, DER
-    from src.candidate1_mgdan.models_native import DenseMLP, TripartiteMGDANNet
-    from src.candidate1_mgdan.protocols import eval_boundary_free_stream
+    from src.sdas.baselines_cl import ACIL, CosineNCM, DER
+    from src.sdas.models_baselines import DenseMLP
+    from src.sdas.protocols import eval_boundary_free_stream
+    from src.sdas.syncytium import SDASNet
 
     torch.manual_seed(703)
     X_tr = torch.randn(80, 16)
@@ -371,7 +303,7 @@ def test_boundary_free_stream_protocol_contract() -> None:
     y_te = torch.repeat_interleave(torch.arange(4), 10)
 
     for model in (
-        TripartiteMGDANNet(16, 16, 4, num_layers=2, num_territories=4, num_spines=16, top_k=2),
+        SDASNet(16, 16, 4, num_layers=2, num_astrocytes=4),
         ACIL(16, 4, d_proj=32, gamma=10.0),
         CosineNCM(16, 4),
         DER(DenseMLP(16, 24, 4, num_layers=2), memory_size=40, ref_batch_size=16, alpha=0.5, beta=0.5),
@@ -385,22 +317,20 @@ def test_boundary_free_stream_protocol_contract() -> None:
 
 
 def test_parameter_parity_matched_pairs() -> None:
-    """Matched MLP, ActiveDendrites, and 2-layer CBP must stay within <= 5% trainable params of TripartiteMGDANNet."""
-    from src.candidate1_mgdan.baselines_bio import ActiveDendrites
-    from src.candidate1_mgdan.baselines_cl import CBP
-    from src.candidate1_mgdan.models_native import DenseMLP, TripartiteMGDANNet, match_mlp_hidden
-    from src.candidate1_mgdan.runner import match_active_dendrites_hidden
+    """Matched DenseMLP and 2-layer CBP must stay within <= 5% trainable params of SDASNet."""
+    from src.sdas.baselines_cl import CBP
+    from src.sdas.models_baselines import DenseMLP, match_mlp_hidden
+    from src.sdas.syncytium import SDASNet
 
-    tri_c100 = TripartiteMGDANNet(512, 256, 100, num_layers=2, num_territories=20, rank=16, top_k=4)
-    p_c100 = tri_c100.memory_audit()["total_trainable"]
+    sdas_c100 = SDASNet(512, 256, 100, num_layers=2, num_astrocytes=16)
+    p_c100 = sdas_c100.memory_audit()["total_trainable"]
     h_mlp = match_mlp_hidden(p_c100, 512, 100, num_layers=2)
-    h_ad = match_active_dendrites_hidden(p_c100, 512, 100, num_segments=8)
-    for m in (DenseMLP(512, h_mlp, 100, num_layers=2), ActiveDendrites(512, h_ad, 100, num_segments=8)):
-        rel = abs(m.memory_audit()["total_trainable"] - p_c100) / p_c100
-        assert rel <= 0.05, f"{type(m).__name__} CIFAR-100 param mismatch {rel*100:.1f}% > 5%"
+    m = DenseMLP(512, h_mlp, 100, num_layers=2)
+    rel = abs(m.memory_audit()["total_trainable"] - p_c100) / p_c100
+    assert rel <= 0.05, f"DenseMLP CIFAR-100 param mismatch {rel*100:.1f}% > 5%"
 
-    tri_pm = TripartiteMGDANNet(784, 128, 10, num_layers=2, num_territories=16, rank=16, top_k=4)
-    p_pm = tri_pm.memory_audit()["total_trainable"]
+    sdas_pm = SDASNet(784, 128, 10, num_layers=2, num_astrocytes=16)
+    p_pm = sdas_pm.memory_audit()["total_trainable"]
     h_pm = match_mlp_hidden(p_pm, 784, 10, num_layers=2)
     cbp = CBP(784, h_pm, 10, num_layers=2)
     rel_cbp = abs(cbp.memory_audit()["total_trainable"] - p_pm) / p_pm

@@ -1,16 +1,2 @@
 import MGDAN.Basic
-import MGDAN.Primitives
-import MGDAN.ForwardFlow
-import MGDAN.Expressivity
-import MGDAN.MemoryGeometry
-import MGDAN.OptimizerStep
-import MGDAN.VariationalDynamics
-import MGDAN.MultiTimescaleCascade
-import MGDAN.PlasticityStability
-import MGDAN.OptimizationAndScaling
-import MGDAN.ClosedLoopControl
-import MGDAN.DynamicalSystem
-import MGDAN.ScaleFreeControl
-import MGDAN.DeepComposition
-import MGDAN.P3SuperposedSyncytium
-import MGDAN.MainTheorems
+import MGDAN.SDASTheorems

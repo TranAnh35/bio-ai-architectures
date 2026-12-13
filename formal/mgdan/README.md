@@ -1,20 +1,15 @@
-# MGDAN Lean 4 Formalization — Scope & Limitations
+# SDAS Lean 4 Formalization — Scope & Core Theorems
 
-Formal proofs for the MGDAN operator spec on official Mathlib `ℝ` (`lake build`, 0 `sorry`, 0 custom `axiom`).
+Formal proofs for **SDAS (Superposed Dendrite–Astrocyte Syncytium)** on official Mathlib `ℝ` (`lake build`, 0 `sorry`, 0 custom `axiom`).
 
-## What is proven
+## Core Theorems (`MGDAN/SDASTheorems.lean`)
 
-Every theorem is a **conditional mathematical statement about the operator definitions** in this directory (e.g., `astroCaUpdate`, `metaplasticAdamStep`, `cascadeDiffusionStep`, `homeostaticBioStep`, `shiftGatedBudgetStep`). Proofs certify *structural properties* of the spec: contraction, conservation, boundedness, zero-drift conditions, unique optimality, orthogonality, closed-loop controller behavior.
+1. `SDAS_1_inter_task_logit_bias_impossibility`: WP × TP log-logit decomposition.
+2. `SDAS_2_woodbury_exact_gamma_contraction`: Exact step-level Woodbury contraction (`gamma * dw`) under any optimizer.
+3. `SDAS_3_syncytium_homeostatic_non_starvation`: Gap-junction equilibration guarantees `gamma_max = 1` as `t -> infinity`.
+4. `SDAS_4_coverage_adaptive_wp_tp_blending`: Zero-parameter `cov_ema` blending stays in `[0, 1]`, fixes `1.0` on full-class batches, and contracts exponentially toward split-task coverage.
+5. `SDAS_5_ip3r2_ko_attenuates_consolidation`: Attenuating intracellular astrocyte coupling (`alpha_ko < alpha`) strictly weakens metabolic locking on active modes.
 
-## What is NOT proven (explicit scope limits)
+## Explicit Scope Limits
 
-1. **Biology.** Lean does not model or verify biological mechanisms. The bio-inspired names (`astro*`, `MEGF10`, `IP3R2`, `Benna–Fusi`, `Dohare`) are interpretive labels for mathematical objects; biological evidence is checked at Stage 0 (literature) and Stage 5 (falsifiable predictions), never by proof.
-2. **Credit assignment.** Theorems take `grad` as an input (`StepInput.grad`). Properties of the *dynamics given a gradient signal* are proven; how gradients are computed (backprop vs local rules) is outside scope.
-3. **Floating-point reality.** `ℝ` is exact; PyTorch runs float32/TF32. Discretization/rounding gaps are not formalized — bounds with slack (e.g., `MG2a`) are expected to be robust, but this is an assumption, not a theorem.
-4. **Stochasticity.** All dynamics are deterministic; SGD noise, dropout, data-order randomness are not modeled.
-5. **Deep composition.** Most bounds are per-layer or per-step (`F3b` soft-overlap `≤ 2ε` per layer). Compounding across L layers is NOT yet bounded — this is the main known coverage gap (see `docs/ROADMAP.md` WS-D1).
-6. **Performance.** No theorem implies benchmark accuracy or forgetting rates; those are empirical claims requiring experiments.
-
-## Contract map
-
-For the theorem → definition → PyTorch symbol → hypothesis-discharge registry, see `docs/specs/07_lean_contract_map.md`. Any new theorem must add one row there.
+Lean proves conditional mathematical properties of the SDAS equations on exact `ℝ`; it does not model SGD stochasticity, data distributions, or benchmark accuracy (which are verified empirically via the 5-layer pytest suite and 3-seed GPU benchmarks).

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from src.candidate1_mgdan.bio_validation import (
+from src.sdas.bio_validation import (
     evaluate_recording_bio_predictions,
     extract_territory_dff,
     run_rupprecht2024_validation,

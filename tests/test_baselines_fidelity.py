@@ -11,7 +11,7 @@ import torch.nn.functional as F
 def test_ranpac_matches_sklearn_ridge_exact() -> None:
     """RanPAC (NeurIPS 2023) incremental Gram solve on 100% data must match sklearn Ridge < 1e-4."""
     from sklearn.linear_model import Ridge
-    from src.candidate1_mgdan.baselines_cl import RanPAC
+    from src.sdas.baselines_cl import RanPAC
 
     torch.manual_seed(501)
     X1, y1 = torch.randn(600, 32), torch.randint(0, 3, (600,))
@@ -35,8 +35,8 @@ def test_ranpac_matches_sklearn_ridge_exact() -> None:
 
 def test_online_ewc_full_data_fisher_exact() -> None:
     """Online-EWC (ICML 2018) must match exact per-sample empirical diagonal Fisher < 1e-4 on 100% data."""
-    from src.candidate1_mgdan.baselines_cl import OnlineEWC
-    from src.candidate1_mgdan.models_native import DenseMLP
+    from src.sdas.baselines_cl import OnlineEWC
+    from src.sdas.models_baselines import DenseMLP
 
     torch.manual_seed(502)
     base = DenseMLP(d_in=16, d_hidden=32, d_out=4, num_layers=2)
@@ -74,8 +74,8 @@ def test_online_ewc_full_data_fisher_exact() -> None:
 
 def test_si_path_integral_exact() -> None:
     """SI (Zenke et al., ICML 2017) must integrate strictly grad(L_task) (excluding SI penalty grad) on tasks t >= 2."""
-    from src.candidate1_mgdan.baselines_cl import SynapticIntelligenceWrapper
-    from src.candidate1_mgdan.models_native import DenseMLP
+    from src.sdas.baselines_cl import SynapticIntelligenceWrapper
+    from src.sdas.models_baselines import DenseMLP
 
     torch.manual_seed(503)
     si = SynapticIntelligenceWrapper(DenseMLP(16, 32, 4, num_layers=2), si_c=2.5)
@@ -115,7 +115,7 @@ def test_si_path_integral_exact() -> None:
 
 def test_cbp_unit_replacement_exact() -> None:
     """CBP (Dohare et al., Nature 2024) must reset lowest-utility mature unit outgoing weights to 0."""
-    from src.candidate1_mgdan.baselines_cl import CBP
+    from src.sdas.baselines_cl import CBP
 
     torch.manual_seed(504)
     cbp = CBP(d_in=16, d_hidden=32, d_out=4, replacement_rate=0.25, maturity_threshold=2)
@@ -129,35 +129,31 @@ def test_cbp_unit_replacement_exact() -> None:
 
 
 def test_standard_transformer_has_trainable_qkv() -> None:
-    """StandardTransformer & TransformerWithAstrocyte MUST use real nn.MultiheadAttention with trainable QKV."""
-    from src.candidate1_mgdan.models_dropin import TransformerWithAstrocyte
-    from src.candidate1_mgdan.models_native import StandardTransformer
+    """StandardTransformer MUST use real nn.MultiheadAttention with trainable QKV."""
+    from src.sdas.models_baselines import StandardTransformer
 
     torch.manual_seed(505)
     x = torch.randn(4, 12, 32)
     y = torch.randint(0, 4, (4,))
-    for model in (
-        StandardTransformer(d_model=32, d_ffn=64, d_out=4, num_layers=2, num_heads=4),
-        TransformerWithAstrocyte(d_model=32, d_ffn=64, d_out=4, num_layers=2, num_heads=4, num_territories=4),
-    ):
-        mhas = [m for m in model.modules() if isinstance(m, nn.MultiheadAttention)]
-        assert len(mhas) == 2, f"{type(model).__name__} missing real nn.MultiheadAttention"
-        model.train()
-        out = model(x, targets=y) if isinstance(model, TransformerWithAstrocyte) else model(x)
-        F.cross_entropy(out, y).backward()
-        qkv_grads = [
-            float(m.in_proj_weight.grad.abs().sum().item())
-            for m in mhas
-            if m.in_proj_weight is not None and m.in_proj_weight.grad is not None
-        ]
-        assert len(qkv_grads) == 2 and all(g > 0.0 for g in qkv_grads), (
-            f"{type(model).__name__} QKV weights received zero gradient"
-        )
+    model = StandardTransformer(d_model=32, d_ffn=64, d_out=4, num_layers=2, num_heads=4)
+    mhas = [m for m in model.modules() if isinstance(m, nn.MultiheadAttention)]
+    assert len(mhas) == 2, f"{type(model).__name__} missing real nn.MultiheadAttention"
+    model.train()
+    out = model(x)
+    F.cross_entropy(out, y).backward()
+    qkv_grads = [
+        float(m.in_proj_weight.grad.abs().sum().item())
+        for m in mhas
+        if m.in_proj_weight is not None and m.in_proj_weight.grad is not None
+    ]
+    assert len(qkv_grads) == 2 and all(g > 0.0 for g in qkv_grads), (
+        f"{type(model).__name__} QKV weights received zero gradient"
+    )
 
 
 def test_active_dendrites_kwta_and_boosting() -> None:
     """ActiveDendrites (Iyer et al., 2022) enforces exact k-WTA AND duty-cycle boosting."""
-    from src.candidate1_mgdan.baselines_bio import ActiveDendrites
+    from src.sdas.baselines_bio import ActiveDendrites
 
     torch.manual_seed(506)
     model = ActiveDendrites(d_in=32, d_hidden=40, d_out=4, num_segments=6, kwta_frac=0.25, boost_strength=2.0)
@@ -181,12 +177,13 @@ def test_active_dendrites_kwta_and_boosting() -> None:
 
 
 def test_xdg_param_match_and_mask_orthogonality() -> None:
-    """XdG (PNAS 2018 Oracle) must match TripartiteMGDANNet params <= 5% and apply distinct task masks."""
-    from src.candidate1_mgdan.baselines_bio import XdG
-    from src.candidate1_mgdan.models_native import TripartiteMGDANNet, match_mlp_hidden
+    """XdG (PNAS 2018 Oracle) must match SDASNet params <= 5% and apply distinct task masks."""
+    from src.sdas.baselines_bio import XdG
+    from src.sdas.models_baselines import match_mlp_hidden
+    from src.sdas.syncytium import SDASNet
 
-    tri = TripartiteMGDANNet(d_in=64, d_model=64, d_out=10, num_layers=2, num_territories=10)
-    target_p = tri.memory_audit()["total_trainable"]
+    sdas = SDASNet(d_in=64, d_model=64, d_out=10, num_layers=2, num_astrocytes=8)
+    target_p = sdas.memory_audit()["total_trainable"]
     h = match_mlp_hidden(target_p, 64, 10, num_layers=2)
     xdg = XdG(d_in=64, d_hidden=h, d_out=10, max_tasks=5, sparsity=0.8)
     rel = abs(xdg.memory_audit()["total_trainable"] - target_p) / target_p
@@ -202,7 +199,7 @@ def test_xdg_param_match_and_mask_orthogonality() -> None:
 def test_l2p_real_vit_prompt_prepending_and_class_mask() -> None:
     """L2P (CVPR 2022) must wrap a real frozen VisionTransformer, prepend prompts, and mask inactive classes."""
     from torchvision.models.vision_transformer import VisionTransformer
-    from src.candidate1_mgdan.baselines_bio import L2P
+    from src.sdas.baselines_bio import L2P
 
     tiny_vit = VisionTransformer(
         image_size=32, patch_size=8, num_layers=2, num_heads=4, hidden_dim=64, mlp_dim=128, num_classes=10
@@ -222,7 +219,7 @@ def test_l2p_real_vit_prompt_prepending_and_class_mask() -> None:
 
 def test_neuron_astrocyte_pnas2023_sequence_state_recurrence() -> None:
     """NeuronAstrocyteTransformer (PNAS 2023) is 3D-sequence-only with causal astrocyte state G_t."""
-    from src.candidate1_mgdan.baselines_bio import NeuronAstrocyteTransformer
+    from src.sdas.baselines_bio import NeuronAstrocyteTransformer
 
     torch.manual_seed(509)
     model = NeuronAstrocyteTransformer(d_model=32, d_out=4, num_layers=2, num_heads=4)
@@ -242,8 +239,8 @@ def test_neuron_astrocyte_pnas2023_sequence_state_recurrence() -> None:
 
 def test_lwf_distillation_matches_manual_kl() -> None:
     """LwF (TPAMI 2017): default alpha=1.0 keeps full CE on new task + distills strictly on old classes."""
-    from src.candidate1_mgdan.baselines_cl import LwF
-    from src.candidate1_mgdan.models_native import DenseMLP
+    from src.sdas.baselines_cl import LwF
+    from src.sdas.models_baselines import DenseMLP
 
     torch.manual_seed(601)
     base = DenseMLP(d_in=16, d_hidden=32, d_out=4, num_layers=2)
@@ -288,9 +285,9 @@ def test_lwf_distillation_matches_manual_kl() -> None:
 
 def test_agem_gradient_projection_exact() -> None:
     """AGEM (ICLR 2019): <g,g_mem><0 -> g_proj = g - (<g,g_mem>/||g_mem||^2) g_mem + honest buffer memory."""
-    from src.candidate1_mgdan.baselines_cl import AGEM
-    from src.candidate1_mgdan.diagnostics import compute_total_memory_kb
-    from src.candidate1_mgdan.models_native import DenseMLP
+    from src.sdas.baselines_cl import AGEM
+    from src.sdas.diagnostics import compute_total_memory_kb
+    from src.sdas.models_baselines import DenseMLP
 
     torch.manual_seed(602)
     base = DenseMLP(d_in=16, d_hidden=32, d_out=4, num_layers=2)
@@ -345,9 +342,9 @@ def test_agem_gradient_projection_exact() -> None:
 
 def test_der_dark_knowledge_distillation_exact() -> None:
     """DER++ (Buzzega NeurIPS 2020): alpha*MSE(cur, stored_logits) + beta*CE_buf + Vitter reservoir + buffer mem."""
-    from src.candidate1_mgdan.baselines_cl import DER
-    from src.candidate1_mgdan.diagnostics import compute_total_memory_kb
-    from src.candidate1_mgdan.models_native import DenseMLP
+    from src.sdas.baselines_cl import DER
+    from src.sdas.diagnostics import compute_total_memory_kb
+    from src.sdas.models_baselines import DenseMLP
 
     torch.manual_seed(603)
     base = DenseMLP(d_in=16, d_hidden=32, d_out=4, num_layers=2)
@@ -380,7 +377,7 @@ def test_der_dark_knowledge_distillation_exact() -> None:
 def test_acil_matches_sklearn_ridge_and_streaming_exact() -> None:
     """ACIL (Zhuang et al., NeurIPS 2022) matches sklearn Ridge < 1e-4 and streaming == batch."""
     from sklearn.linear_model import Ridge
-    from src.candidate1_mgdan.baselines_cl import ACIL
+    from src.sdas.baselines_cl import ACIL
 
     torch.manual_seed(604)
     X1, y1 = torch.randn(300, 24), torch.randint(0, 3, (300,))
@@ -412,7 +409,7 @@ def test_acil_matches_sklearn_ridge_and_streaming_exact() -> None:
 
 def test_cbp_two_layer_param_match_and_replacement() -> None:
     """CBP with num_layers=2 replaces mature low-utility units on both hidden layers."""
-    from src.candidate1_mgdan.baselines_cl import CBP
+    from src.sdas.baselines_cl import CBP
 
     torch.manual_seed(605)
     cbp = CBP(d_in=16, d_hidden=32, d_out=4, replacement_rate=0.25, maturity_threshold=2, num_layers=2)
