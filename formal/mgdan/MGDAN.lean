@@ -12,4 +12,5 @@ import MGDAN.ClosedLoopControl
 import MGDAN.DynamicalSystem
 import MGDAN.ScaleFreeControl
 import MGDAN.DeepComposition
+import MGDAN.P3SuperposedSyncytium
 import MGDAN.MainTheorems

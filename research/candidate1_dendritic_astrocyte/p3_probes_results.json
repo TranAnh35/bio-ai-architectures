@@ -1,0 +1,76 @@
+{
+  "commit": "dca7a07",
+  "device": "NVIDIA GeForce RTX 3050 Laptop GPU",
+  "probes": {
+    "probe_c_tp_calibration": {
+      "C0_Dense_CE": {
+        "class_il_avg": 0.19940000772476196,
+        "task_il_avg": 0.6506000310182571,
+        "linear_probe": 0.738599956035614,
+        "locked_modes": null,
+        "total_mem_kb": 4224.1953125
+      },
+      "C0_P3_CE": {
+        "class_il_avg": 0.25600001265993344,
+        "task_il_avg": 0.837000036239624,
+        "linear_probe": 0.8287000060081482,
+        "locked_modes": [
+          7,
+          7
+        ],
+        "total_mem_kb": 3439.265625
+      },
+      "C1_Dense_CosHead": {
+        "class_il_avg": 0.19940000772476196,
+        "task_il_avg": 0.680200046300888,
+        "linear_probe": 0.7371000051498413,
+        "locked_modes": null,
+        "total_mem_kb": 4244.11328125
+      },
+      "C1_P3_CosHead": {
+        "class_il_avg": 0.20820001289248466,
+        "task_il_avg": 0.9839000582695008,
+        "linear_probe": 0.8278999924659729,
+        "locked_modes": [
+          7,
+          0
+        ],
+        "total_mem_kb": 3456.76171875
+      },
+      "C2_Dense_ProtoTP": {
+        "class_il_avg": 0.1995000077295117,
+        "task_il_avg": 0.6999000310897827,
+        "linear_probe": 0.738599956035614,
+        "locked_modes": null,
+        "total_mem_kb": 4234.234375
+      },
+      "C2_P3_ProtoTP": {
+        "class_il_avg": 0.6391000270843505,
+        "task_il_avg": 0.9624000430107117,
+        "linear_probe": 0.8287000060081482,
+        "locked_modes": [
+          7,
+          7
+        ],
+        "total_mem_kb": 3449.3046875
+      },
+      "C3_Dense_BatchCE+Proto": {
+        "class_il_avg": 0.21160000637173654,
+        "task_il_avg": 0.951900041103363,
+        "linear_probe": 0.778499960899353,
+        "locked_modes": null,
+        "total_mem_kb": 4234.234375
+      },
+      "C3_P3_BatchCE+Proto": {
+        "class_il_avg": 0.6859000325202942,
+        "task_il_avg": 0.9728000402450562,
+        "linear_probe": 0.8238999843597412,
+        "locked_modes": [
+          7,
+          8
+        ],
+        "total_mem_kb": 3449.3046875
+      }
+    }
+  }
+}

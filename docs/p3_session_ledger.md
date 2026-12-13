@@ -108,3 +108,22 @@
   1. **Ý tưởng Bio (P3) ĐÚNG:** P3 bảo toàn tri thức trong từng task (`91.87%` Task-IL) và biểu diễn tầng ẩn (`82.85%` 10-class linear probe) mà không cần `x_hat` hay replay.
   2. **Nguyên nhân #1 (Strict Class-IL Loss/Readout — phân rã WP × TP, Kim et al. NeurIPS 2022):** P3 đã giải tốt WP (`91.87%`), nhưng huấn luyện discriminative 2 lớp/task không có năng lượng OOD/Task-ID (TP) khiến logit Task 4 vọt lên `+5.61` đè lên Task 0..3 (`-0.94..+1.23`).
   3. **Nguyên nhân #2 (Eq. 2 Sanger `e_norm` dồn vào 4–7/32 mode):** Gây khóa sớm trên Static CIFAR-100 (`-1.69%`) và loãng nợ khi `M=64`.
+
+### Kiểm chứng Gốc rễ bằng Lean 4 & Probes A, B, C (commit `dca7a07`, RTX 3050, `seed=0`)
+
+- **Lean 4 (`formal/mgdan/MGDAN/P3SuperposedSyncytium.lean`, `lake build` 6406 jobs, 0 lỗi, 0 `sorry`):**
+  1. `P3_1_inter_task_logit_bias_impossibility`: chứng minh phân rã WP × TP trong không gian log-logit (Class-IL fail 100% dưới bias dù WP đúng 100%, và khôi phục chính xác khi có TP calibration).
+  2. `P3_2_woodbury_exact_gamma_contraction`: chứng minh Step-Level Woodbury với $\lambda_m = \gamma_m^{-1} - 1$ co chính xác $\gamma_m \Delta w$ dưới mọi optimizer.
+  3. `P3_3_syncytium_homeostatic_non_starvation`: chứng minh $\tilde{a}_m = a_m - \min_j a_j$ luôn giữ ít nhất 1 mode có $\gamma_{m^*} = 1$ khi $t \to \infty$.
+- **Probe A — Permuted MNIST 100 Tasks (điểm yếu trung thực):**
+  - `DenseMLP`: `early 95.83% → late 95.29%` (`drop +0.54%`, `rank 113.8`, `4,224 KB`).
+  - `CBP(2-layer)`: `early 94.55% → late 94.49%` (`drop +0.06%`, `rank 81.1`, `4,216 KB`).
+  - `P3_Full(M=16)`: `early 96.87% → late 95.26%` (`drop +1.61%`, `rank 212.0`, `3,308 KB`).
+  - `P3_Full(M=32)`: `early 96.69% → late 94.25%` (`drop +2.44%`, `rank 214.6`, `3,439 KB`).
+  - *Kết luận:* P3 giữ rank gấp ~2× và khởi đầu cao nhất, nhưng ở 100 tasks có `drop +1.61%` (lớn hơn CBP `+0.06%`), ngang `DenseMLP` ở late plasticity.
+- **Probe B — Eq. 2 Debt Variants:** `log(1+e)` và `sqrt(e)` không cải thiện CIFAR-100 (`67.80%`, `67.57%`) và làm giảm Split FMNIST Task-IL (`81.3% → 70.0%`). Tăng `tau=200` nâng Split FMNIST `M=64` Task-IL lên **`90.91%`** (`CIFAR-100 = 67.92%`).
+- **Probe C — Giải TP (OOD Calibration) trên Split FMNIST (ZERO `x_hat`, ZERO replay, ZERO `task_id` lúc eval):**
+  - `C0_Dense_CE` vs `C0_P3_CE`: CIL `19.94%` vs `25.60%` | TIL `65.06%` vs `83.70%`.
+  - `C1_Dense_CosHead` vs `C1_P3_CosHead`: CIL `19.94%` vs `20.82%` | TIL `68.02%` vs **`98.39%`**.
+  - `C2_Dense_ProtoTP` vs `C2_P3_ProtoTP` (`+10 KB` EMA prototype trên ẩn `h`): CIL **`19.95%` vs `63.91%` (`+43.96%`)** | TIL `69.99%` vs `96.24%`.
+  - `C3_Dense_BatchCE+Proto` vs `C3_P3_BatchCE+Proto`: CIL **`21.16%` vs `68.59%` (`+47.43%`)** | TIL `95.19%` vs **`97.28%`** | VRAM **`3,449 KB`** (nhỏ hơn `DenseMLP 4,234 KB` và nhỏ hơn `11.4×` so với `ACIL 39,280 KB`).
