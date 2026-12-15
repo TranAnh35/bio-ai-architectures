@@ -1,0 +1,2244 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Giải Phẫu Chuyên Sâu Dự Án SDAS — Mổ Xẻ Từ Nguyên Lý Sinh Học Đến Kiến Trúc AI</title>
+  <style>
+    :root {
+      --bg: #FAF8F5;
+      --bg-alt: #F3EFE8;
+      --surface: #FFFFFF;
+      --surface-muted: #F8F6F2;
+      --ink: #182026;
+      --ink-muted: #4A5568;
+      --ink-subtle: #64748B;
+      --border: #E2DCD0;
+      --border-strong: #C9C0B1;
+
+      --teal: #0F766E;
+      --teal-dark: #115E59;
+      --teal-soft: #CCFBF1;
+      --teal-bg: #F0FDFA;
+
+      --crimson: #B91C1C;
+      --crimson-bg: #FEF2F2;
+      --crimson-border: #FECACA;
+
+      --amber: #B45309;
+      --amber-bg: #FFFBEB;
+      --amber-border: #FDE68A;
+
+      --indigo: #3730A3;
+      --indigo-bg: #EEF2FF;
+      --indigo-border: #C7D2FE;
+
+      --emerald: #047857;
+      --emerald-bg: #ECFDF5;
+      --emerald-border: #A7F3D0;
+
+      --radius-sm: 0.5rem;
+      --radius-md: 0.85rem;
+      --radius-lg: 1.15rem;
+      --shadow-sm: 0 1px 3px rgba(24, 32, 38, 0.06);
+      --shadow-md: 0 8px 24px -8px rgba(24, 32, 38, 0.10);
+
+      --font-sans: 'Be Vietnam Pro', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-serif: Georgia, 'Times New Roman', serif;
+      --font-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      scroll-padding-top: 5.5rem;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      font-size: 1rem;
+      line-height: 1.68;
+      color: var(--ink);
+      background: var(--bg);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Skip link */
+    .skip-link {
+      position: absolute;
+      inset-block-start: -4rem;
+      inset-inline-start: 1rem;
+      background: var(--teal);
+      color: #fff;
+      padding: 0.5rem 1rem;
+      border-radius: var(--radius-sm);
+      z-index: 100;
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .skip-link:focus {
+      inset-block-start: 0.75rem;
+    }
+
+    /* Header & Sticky Nav */
+    .site-header {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 50;
+      background: rgba(250, 248, 245, 0.94);
+      backdrop-filter: blur(10px);
+      border-block-end: 1px solid var(--border);
+    }
+
+    .header-inner {
+      max-inline-size: 82rem;
+      margin-inline: auto;
+      padding: 0.75rem 1.25rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem 1.5rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    .brand-mark {
+      inline-size: 2.4rem;
+      block-size: 2.4rem;
+      border-radius: 0.65rem;
+      background: linear-gradient(135deg, var(--teal), var(--indigo));
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 0.95rem;
+      letter-spacing: -0.02em;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-weight: 700;
+      font-size: 0.98rem;
+      line-height: 1.25;
+      color: var(--ink);
+    }
+
+    .brand-sub {
+      font-size: 0.76rem;
+      color: var(--ink-subtle);
+    }
+
+    .top-nav ul {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+
+    .top-nav a {
+      display: inline-block;
+      padding: 0.38rem 0.72rem;
+      border-radius: var(--radius-sm);
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--ink-muted);
+      text-decoration: none;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+
+    .top-nav a:hover,
+    .top-nav a:focus-visible {
+      background: var(--bg-alt);
+      color: var(--teal-dark);
+      outline: 2px solid transparent;
+    }
+
+    /* Main Container */
+    main {
+      max-inline-size: 82rem;
+      margin-inline: auto;
+      padding: 2rem 1.25rem 4rem;
+      display: flex;
+      flex-direction: column;
+      gap: 2.75rem;
+    }
+
+    /* Typography */
+    h1 {
+      margin: 0.35rem 0 0.75rem;
+      font-size: clamp(1.65rem, 2.8vw, 2.35rem);
+      line-height: 1.2;
+      letter-spacing: -0.025em;
+      color: var(--ink);
+    }
+
+    h2 {
+      margin: 0 0 0.5rem;
+      font-size: clamp(1.3rem, 2vw, 1.65rem);
+      line-height: 1.25;
+      letter-spacing: -0.015em;
+      color: var(--ink);
+    }
+
+    h3 {
+      margin: 1.15rem 0 0.45rem;
+      font-size: 1.08rem;
+      line-height: 1.35;
+      color: var(--ink);
+    }
+
+    p {
+      margin: 0 0 0.85rem;
+      color: var(--ink-muted);
+    }
+
+    p:last-child { margin-block-end: 0; }
+
+    strong { color: var(--ink); }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.86em;
+      background: var(--bg-alt);
+      border: 1px solid var(--border);
+      padding: 0.1em 0.38em;
+      border-radius: 0.3rem;
+      color: #0F172A;
+    }
+
+    pre {
+      margin: 0.75rem 0 1rem;
+      padding: 0.95rem 1.1rem;
+      background: #141B24;
+      color: #E2E8F0;
+      border-radius: var(--radius-sm);
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      line-height: 1.55;
+      border: 1px solid #263142;
+    }
+
+    pre code {
+      background: transparent;
+      border: none;
+      padding: 0;
+      color: inherit;
+      font-size: inherit;
+    }
+
+    .eyebrow {
+      display: inline-block;
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--teal);
+    }
+
+    .section-header {
+      border-block-end: 1px solid var(--border);
+      padding-block-end: 0.85rem;
+      margin-block-end: 1.35rem;
+    }
+
+    /* Hero / Executive Verdict */
+    .hero-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: clamp(1.35rem, 3vw, 2.25rem);
+      box-shadow: var(--shadow-md);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .hero-panel::before {
+      content: "";
+      position: absolute;
+      inset-block-start: 0;
+      inset-inline: 0;
+      block-size: 5px;
+      background: linear-gradient(90deg, var(--crimson), var(--amber), var(--teal));
+    }
+
+    .hero-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-block-end: 0.75rem;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.22rem 0.62rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+      border: 1px solid transparent;
+    }
+
+    .badge-crimson { background: var(--crimson-bg); color: var(--crimson); border-color: var(--crimson-border); }
+    .badge-amber   { background: var(--amber-bg);   color: var(--amber);   border-color: var(--amber-border); }
+    .badge-teal    { background: var(--teal-bg);    color: var(--teal-dark); border-color: #99F6E4; }
+    .badge-indigo  { background: var(--indigo-bg);  color: var(--indigo);  border-color: var(--indigo-border); }
+    .badge-emerald { background: var(--emerald-bg); color: var(--emerald); border-color: var(--emerald-border); }
+
+    .verdict-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 17.5rem), 1fr));
+      gap: 1rem;
+      margin-block-start: 1.5rem;
+    }
+
+    .verdict-card {
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 1.1rem 1.2rem;
+    }
+
+    .verdict-card.critical {
+      background: var(--crimson-bg);
+      border-color: var(--crimson-border);
+    }
+
+    .verdict-card.hopeful {
+      background: var(--teal-bg);
+      border-color: #99F6E4;
+    }
+
+    .verdict-card.warning {
+      background: var(--amber-bg);
+      border-color: var(--amber-border);
+    }
+
+    .verdict-label {
+      font-size: 0.74rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      margin-block-end: 0.35rem;
+    }
+
+    .verdict-card.critical .verdict-label { color: var(--crimson); }
+    .verdict-card.hopeful .verdict-label  { color: var(--teal-dark); }
+    .verdict-card.warning .verdict-label  { color: var(--amber); }
+
+    .verdict-value {
+      font-size: 1.15rem;
+      font-weight: 800;
+      color: var(--ink);
+      margin-block-end: 0.4rem;
+      line-height: 1.3;
+    }
+
+    .verdict-desc {
+      font-size: 0.88rem;
+      color: var(--ink-muted);
+      margin: 0;
+    }
+
+    /* Callout boxes */
+    .callout {
+      padding: 1.1rem 1.25rem;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border);
+      border-inline-start: 4px solid var(--teal);
+      background: var(--surface);
+      margin: 1rem 0;
+    }
+
+    .callout.danger {
+      border-inline-start-color: var(--crimson);
+      background: var(--crimson-bg);
+      border-color: var(--crimson-border);
+    }
+
+    .callout.warn {
+      border-inline-start-color: var(--amber);
+      background: var(--amber-bg);
+      border-color: var(--amber-border);
+    }
+
+    .callout.idea {
+      border-inline-start-color: var(--indigo);
+      background: var(--indigo-bg);
+      border-color: var(--indigo-border);
+    }
+
+    .callout-title {
+      font-weight: 700;
+      font-size: 0.94rem;
+      color: var(--ink);
+      margin-block-end: 0.35rem;
+    }
+
+    /* Cards & Grids */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+      gap: 1.25rem;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+      gap: 1.15rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 1.25rem 1.35rem;
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* Meter bars (Bio Fidelity vs ML Disguise) */
+    .meter-list {
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+      margin-block-start: 0.85rem;
+    }
+
+    .meter-row {
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+    }
+
+    .meter-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 0.75rem;
+      font-size: 0.86rem;
+      font-weight: 600;
+    }
+
+    .meter-track {
+      block-size: 0.58rem;
+      background: var(--bg-alt);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    .meter-fill {
+      block-size: 100%;
+      border-radius: 999px;
+      inline-size: var(--pct, 50%);
+      background: var(--bar-color, var(--teal));
+    }
+
+    /* Responsive Tables (Modern Web Guidance pattern) */
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(640px, 80vh);
+      container-type: inline-size;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .table-wrapper:focus-visible {
+      outline: 3px solid var(--teal);
+      outline-offset: 2px;
+    }
+
+    table {
+      inline-size: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 0.88rem;
+      text-align: left;
+    }
+
+    caption {
+      caption-side: top;
+      text-align: left;
+      padding: 0.85rem 1rem;
+      font-weight: 700;
+      font-size: 0.94rem;
+      color: var(--ink);
+      background: var(--surface-muted);
+      border-block-end: 1px solid var(--border);
+    }
+
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 2;
+    }
+
+    thead th {
+      background: var(--bg-alt);
+      color: var(--ink);
+      font-weight: 700;
+      padding: 0.7rem 0.9rem;
+      border-block-end: 2px solid var(--border-strong);
+      white-space: nowrap;
+    }
+
+    tbody th, tbody td {
+      padding: 0.7rem 0.9rem;
+      border-block-end: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      background: var(--surface);
+      font-weight: 700;
+      color: var(--ink);
+      z-index: 1;
+      border-inline-end: 1px solid var(--border);
+    }
+
+    tbody tr:hover th,
+    tbody tr:hover td {
+      background: #FBF9F5;
+    }
+
+    @container (width < 640px) {
+      table, thead, tbody, tr, th, td {
+        display: block;
+      }
+      thead {
+        display: none;
+      }
+      tbody tr {
+        margin: 0.75rem;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        overflow: hidden;
+        background: var(--surface);
+      }
+      tbody th {
+        position: static;
+        background: var(--bg-alt);
+        border-inline-end: none;
+        border-block-end: 1px solid var(--border);
+      }
+      tbody td {
+        border-block-end: 1px dashed var(--border);
+        padding: 0.55rem 0.85rem;
+      }
+      tbody td:last-child {
+        border-block-end: none;
+      }
+      tbody td::before {
+        content: attr(data-label) ": ";
+        font-weight: 700;
+        color: var(--ink);
+        display: inline;
+      }
+    }
+
+    /* Filter Toolbar (<search> landmark) */
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem 1rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 0.9rem 1.1rem;
+      margin-block-end: 1.25rem;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .filter-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.45rem;
+    }
+
+    .filter-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-muted);
+      color: var(--ink-muted);
+      font-family: inherit;
+      font-size: 0.82rem;
+      font-weight: 600;
+      padding: 0.4rem 0.78rem;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .filter-btn:hover {
+      border-color: var(--teal);
+      color: var(--teal-dark);
+    }
+
+    .filter-btn[aria-pressed="true"] {
+      background: var(--teal);
+      border-color: var(--teal);
+      color: #fff;
+    }
+
+    .search-input-wrap {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+
+    .search-input {
+      font-family: inherit;
+      font-size: 0.86rem;
+      padding: 0.42rem 0.75rem;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      color: var(--ink);
+      min-inline-size: 13.5rem;
+    }
+
+    .search-input:focus-visible {
+      outline: 2px solid var(--teal);
+      outline-offset: 1px;
+    }
+
+    .toggle-all-btn {
+      appearance: none;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 0.82rem;
+      font-weight: 600;
+      padding: 0.42rem 0.82rem;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+    }
+
+    .toggle-all-btn:hover {
+      background: var(--bg-alt);
+    }
+
+    [data-toggle-all][aria-expanded="true"] .label-expand,
+    [data-toggle-all][aria-expanded="false"] .label-collapse {
+      display: none;
+    }
+
+    .result-count {
+      font-size: 0.82rem;
+      color: var(--ink-subtle);
+      font-weight: 600;
+    }
+
+    /* Accordion (<details>/<summary>, Modern Web Guidance pattern) */
+    .issue-accordion {
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+    }
+
+    .issue-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .issue-item[open] {
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow-md);
+    }
+
+    .issue-item[hidden] {
+      display: none;
+    }
+
+    .issue-item > summary {
+      list-style: none;
+      display: flex;
+      align-items: flex-start;
+      gap: 0.75rem;
+      padding: 1.05rem 1.25rem;
+      cursor: pointer;
+      user-select: none;
+      background: var(--surface);
+    }
+
+    .issue-item > summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .issue-item > summary:hover {
+      background: var(--surface-muted);
+    }
+
+    .issue-item > summary:focus-visible {
+      outline: 2px solid var(--teal);
+      outline-offset: -2px;
+    }
+
+    .issue-item > summary::before {
+      content: "▸";
+      display: inline-grid;
+      place-items: center;
+      inline-size: 1.35rem;
+      block-size: 1.35rem;
+      margin-block-start: 0.1rem;
+      flex-shrink: 0;
+      border-radius: 0.35rem;
+      background: var(--bg-alt);
+      color: var(--teal-dark);
+      font-size: 0.88rem;
+      font-weight: 800;
+      rotate: 0deg;
+    }
+
+    .issue-item[open] > summary::before {
+      rotate: 90deg;
+      background: var(--teal);
+      color: #fff;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .issue-item > summary::before {
+        transition: rotate 0.2s ease, background-color 0.2s ease;
+      }
+      .issue-item::details-content {
+        interpolate-size: allow-keywords;
+        overflow: clip;
+        contain: layout;
+        transition: block-size 0.28s ease, content-visibility 0.28s ease;
+        transition-behavior: allow-discrete;
+      }
+      .issue-item:not([open])::details-content {
+        block-size: 0;
+      }
+    }
+
+    .summary-content {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+      flex: 1;
+      min-inline-size: 0;
+    }
+
+    .summary-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.45rem;
+    }
+
+    .issue-num {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--ink-subtle);
+    }
+
+    .issue-title-text {
+      font-weight: 700;
+      font-size: 1.03rem;
+      color: var(--ink);
+      line-height: 1.35;
+    }
+
+    .issue-subtitle {
+      font-size: 0.86rem;
+      color: var(--ink-subtle);
+    }
+
+    .issue-body {
+      padding: 0 1.25rem 1.35rem;
+      border-block-start: 1px solid var(--border);
+      background: #FCFBF9;
+    }
+
+    .four-pillar-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+      gap: 1rem;
+      margin-block-start: 1rem;
+    }
+
+    .pillar-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      padding: 0.95rem 1.05rem;
+    }
+
+    .pillar-box.bio {
+      border-block-start: 3px solid var(--teal);
+    }
+
+    .pillar-box.flaw {
+      border-block-start: 3px solid var(--crimson);
+    }
+
+    .pillar-box.effect {
+      border-block-start: 3px solid var(--amber);
+    }
+
+    .pillar-box.fix {
+      border-block-start: 3px solid var(--indigo);
+    }
+
+    .pillar-heading {
+      font-size: 0.78rem;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-block-end: 0.5rem;
+    }
+
+    .pillar-box.bio .pillar-heading    { color: var(--teal-dark); }
+    .pillar-box.flaw .pillar-heading   { color: var(--crimson); }
+    .pillar-box.effect .pillar-heading { color: var(--amber); }
+    .pillar-box.fix .pillar-heading    { color: var(--indigo); }
+
+    .pillar-box ul, .card ul, .card ol {
+      margin: 0.35rem 0 0;
+      padding-inline-start: 1.15rem;
+      color: var(--ink-muted);
+      font-size: 0.9rem;
+    }
+
+    .pillar-box li, .card li {
+      margin-block-end: 0.4rem;
+    }
+
+    .pillar-box p {
+      font-size: 0.9rem;
+    }
+
+    .xray-strip {
+      margin-block-start: 0.85rem;
+      padding: 0.75rem 0.95rem;
+      border-radius: var(--radius-sm);
+      background: #1E293B;
+      color: #F1F5F9;
+      font-size: 0.86rem;
+    }
+
+    .xray-strip strong {
+      color: #FCD34D;
+    }
+
+    .xray-strip code {
+      background: rgba(255, 255, 255, 0.12);
+      border-color: rgba(255, 255, 255, 0.2);
+      color: #99F6E4;
+    }
+
+    /* Equations */
+    .math-block {
+      font-family: var(--font-mono);
+      font-size: 0.86rem;
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-inline-start: 3px solid var(--indigo);
+      padding: 0.7rem 0.95rem;
+      border-radius: var(--radius-sm);
+      margin: 0.65rem 0;
+      overflow-x: auto;
+      color: var(--ink);
+    }
+
+    /* SVG Figure */
+    figure {
+      margin: 1rem 0;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 1rem;
+      box-shadow: var(--shadow-sm);
+    }
+
+    figcaption {
+      margin-block-start: 0.75rem;
+      font-size: 0.84rem;
+      color: var(--ink-subtle);
+      border-block-start: 1px solid var(--border);
+      padding-block-start: 0.6rem;
+    }
+
+    .svg-wrap {
+      inline-size: 100%;
+      overflow-x: auto;
+    }
+
+    .svg-wrap svg {
+      display: block;
+      inline-size: 100%;
+      min-inline-size: 620px;
+      block-size: auto;
+    }
+
+    /* Protocol Rules List */
+    .rule-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 1.1rem 1.25rem;
+      display: flex;
+      gap: 0.9rem;
+      align-items: flex-start;
+    }
+
+    .rule-index {
+      inline-size: 2rem;
+      block-size: 2rem;
+      border-radius: 50%;
+      background: var(--teal);
+      color: #fff;
+      font-weight: 800;
+      font-size: 0.88rem;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      margin-block-start: 0.1rem;
+    }
+
+    .prompt-quote {
+      margin: 0.6rem 0 0;
+      padding: 0.65rem 0.85rem;
+      background: var(--bg-alt);
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 0.81rem;
+      color: var(--ink);
+      border-inline-start: 3px solid var(--teal);
+    }
+
+    /* Decision Paths */
+    .path-card {
+      background: var(--surface);
+      border: 2px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 1.35rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+
+    .path-card.recommended {
+      border-color: var(--teal);
+      background: linear-gradient(180deg, var(--teal-bg) 0%, var(--surface) 38%);
+    }
+
+    .path-card.avoid {
+      border-color: var(--crimson-border);
+      background: linear-gradient(180deg, var(--crimson-bg) 0%, var(--surface) 35%);
+    }
+
+    footer {
+      border-block-start: 1px solid var(--border);
+      background: var(--bg-alt);
+      padding: 1.75rem 1.25rem;
+      font-size: 0.84rem;
+      color: var(--ink-subtle);
+    }
+
+    .footer-inner {
+      max-inline-size: 82rem;
+      margin-inline: auto;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .mt-sm { margin-block-start: 0.85rem; }
+    .mt-md { margin-block-start: 1.25rem; }
+    .mt-lg { margin-block-start: 1.5rem; }
+
+    @media print {
+      .site-header, .filter-bar { display: none; }
+      .issue-item { break-inside: avoid; }
+      body { background: #fff; }
+    }
+  </style>
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Chuyển tới nội dung chính</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">BIO</div>
+        <div>
+          <div class="brand-title">Báo Cáo Giải Phẫu Chuyên Sâu: Dự Án SDAS</div>
+          <div class="brand-sub">Kiểm toán Sinh học – Toán học – Code – Quy trình Nghiên cứu (ADR #1 → ADR #8)</div>
+        </div>
+      </div>
+      <nav class="top-nav" aria-label="Điều hướng các phần phân tích">
+        <ul>
+          <li><a href="#verdict">1. Phán quyết gốc</a></li>
+          <li><a href="#xray">2. X-Quang Bio vs ML</a></li>
+          <li><a href="#autopsy">3. Mổ xẻ 10 Phần tử</a></li>
+          <li><a href="#deep-questions">4. Activation, ReLU &amp; Optimizer</a></li>
+          <li><a href="#agent-drift">5. Lỗi Làm việc với Agent</a></li>
+          <li><a href="#roadmap">6. Lộ trình Thoát hiểm</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+
+    <!-- SECTION 1: EXECUTIVE VERDICT -->
+    <section id="verdict" class="hero-panel" aria-labelledby="main-title">
+      <div class="hero-meta">
+        <span class="badge badge-crimson">SDAS Code (v1 &amp; ADR #8): Cần Tái cấu trúc Gốc rễ</span>
+        <span class="badge badge-teal">Hướng nghiên cứu Gốc (Dendrite + Astrocyte + Ca²⁺): Rất xứng đáng</span>
+        <span class="badge badge-amber">Trực giác của bạn: Đúng 100%</span>
+      </div>
+
+      <h1 id="main-title">Giải Phẫu Dự Án SDAS: Tại Sao Một Ý Tưởng Y Sinh Đột Phá Lại Đang Bị Hút Về Thành MLP + MoE?</h1>
+
+      <p>
+        Sự mông lung và nghi ngờ của bạn ở thời điểm hiện tại <strong>không phải là dấu hiệu cho thấy hướng nghiên cứu sinh học bị sai</strong> — ngược lại, đó là <strong>trực giác khoa học sắc bén</strong> đang phát hiện ra một sự thật mà 8 vòng sửa đổi kiến trúc (<code>ADR #1 → ADR #8</code>), 411 dòng chứng minh Lean 4, và 50 bài kiểm thử xanh đã che khuất: <strong>cách dịch thuật hiện tại đã phẳng hóa (flatten) các cơ chế y sinh giàu cấu trúc thành tổ hợp của những toán tử ML cổ điển</strong> (<code>MLP + Softmax Prototype Attention + FiLM Gating + EMA Fast Weights + AdamW</code>) rồi dán nhãn sinh học lên trên.
+      </p>
+
+      <div class="verdict-grid">
+        <article class="verdict-card critical">
+          <div class="verdict-label">1. Phán quyết về Code SDAS hiện tại (ADR #8)</div>
+          <div class="verdict-value">DỪNG VÁ LỖI — Không viết thêm ADR #9</div>
+          <p class="verdict-desc">
+            Nếu tiếp tục sửa trên khung <code>RMSNorm → Linear → ReLU</code> + prototype <code>U</code> + <code>AdamW</code> + benchmark ảnh tĩnh, mô hình sẽ không bao giờ qua được vòng phản biện <em>Nature / PNAS</em> (lỗi <strong>Metaphor Repackaging</strong> &amp; <strong>Tautological Bio Validation</strong>).
+          </p>
+        </article>
+
+        <article class="verdict-card hopeful">
+          <div class="verdict-label">2. Phán quyết về Ý tưởng Gốc (Dendrite + Astrocyte + Ca²⁺)</div>
+          <div class="verdict-value">CÓ GIÁ TRỊ MỞ HƯỚNG MỚI — Đáng theo đuổi</div>
+          <p class="verdict-desc">
+            Sự kết hợp <strong>tương tác bậc ba/bậc bốn tại khớp thần kinh</strong> + <strong>động lực học Ca²⁺ hưng phấn chạy cả khi suy luận</strong> + <strong>học cục bộ 3 nhân tố qua nhánh đỉnh Apical</strong> là vùng trống thật sự mà cả MLP lẫn MoE đều không sở hữu.
+          </p>
+        </article>
+
+        <article class="verdict-card warning">
+          <div class="verdict-label">3. Nguyên nhân gốc khiến dự án đi lệch</div>
+          <div class="verdict-value">Hố đen Lực hút ML (ML Gravity Well)</div>
+          <p class="verdict-desc">
+            Đưa mô hình Bio vào đấu trường thiết kế riêng cho MLP (<code>Split CIFAR-100</code>, minibatch trộn, <code>AdamW</code>) + để AI Agent tối ưu theo benchmark và sự tiện lợi đại số đã kéo mọi phương trình quay ngược về ML cũ.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <!-- SECTION 2: X-RAY BIO VS ML -->
+    <section id="xray" aria-labelledby="xray-heading">
+      <div class="section-header">
+        <span class="eyebrow">Phần 02 / Bài kiểm tra Xóa tên Sinh học (De-Biologization X-Ray)</span>
+        <h2 id="xray-heading">Mức Độ "Sinh Học Thật" Của Từng Thành Phần Trong <code>src/sdas/</code> Hiện Tại</h2>
+        <p>
+          Để trả lời thẳng câu hỏi <em>"Kiến trúc hiện tại khác gì MLP và MoE?"</em>, hãy áp dụng bài kiểm tra tàn nhẫn nhất của reviewer các tạp chí đỉnh cao: <strong>xóa bỏ toàn bộ tên biến sinh học</strong> trong <code>src/sdas/syncytium.py</code> và <code>src/sdas/bio_validation.py</code>, rồi đọc nguyên bản biểu thức toán học bên dưới.
+        </p>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Đo độ trung thực Sinh học (Bio Fidelity) vs. Mức độ "ML đội lốt"</h3>
+          <p>Đánh giá trực tiếp trên code ADR #8 hiện hành (<code>syncytium.py</code>, <code>protocols.py</code>, <code>bio_validation.py</code>):</p>
+          <div class="meter-list">
+            <div class="meter-row">
+              <div class="meter-head">
+                <span>1. Nhánh gai Basal (<code>SyncytiumLayer</code>)</span>
+                <span>10% Bio / 90% MLP thuần</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" style="--pct: 10%; --bar-color: var(--crimson);"></div></div>
+            </div>
+            <div class="meter-row">
+              <div class="meter-head">
+                <span>2. Phản hồi Apical (<code>b * g_apical</code>)</span>
+                <span>25% Bio / 75% FiLM + Self-Gating</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" style="--pct: 25%; --bar-color: var(--crimson);"></div></div>
+            </div>
+            <div class="meter-row">
+              <div class="meter-head">
+                <span>3. Tế bào hình sao &amp; Engram (<code>U, pi</code>)</span>
+                <span>20% Bio / 80% Online K-Means + Hopfield/MoE</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" style="--pct: 20%; --bar-color: var(--crimson);"></div></div>
+            </div>
+            <div class="meter-row">
+              <div class="meter-head">
+                <span>4. Sóng Ca²⁺ SERCA (<code>ca</code>)</span>
+                <span>15% Bio / 85% Bộ lọc EMA bậc 1</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" style="--pct: 15%; --bar-color: var(--crimson);"></div></div>
+            </div>
+            <div class="meter-row">
+              <div class="meter-head">
+                <span>5. Cắt tỉa MEGF10 (<code>2*alive + usage</code>)</span>
+                <span>10% Bio / 90% LFU Cache Eviction</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" style="--pct: 10%; --bar-color: var(--crimson);"></div></div>
+            </div>
+            <div class="meter-row">
+              <div class="meter-head">
+                <span>6. Khớp 2 pha STC + Tối ưu hóa (<code>AdamW</code>)</span>
+                <span>20% Bio / 80% Backprop + EMA Fast Weights</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" style="--pct: 20%; --bar-color: var(--amber);"></div></div>
+            </div>
+            <div class="meter-row">
+              <div class="meter-head">
+                <span>7. Hình nón Dale Readout (<code>W &gt;= 0</code>)</span>
+                <span>15% Bio / 85% Mẹo chống Negative Logit</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" style="--pct: 15%; --bar-color: var(--crimson);"></div></div>
+            </div>
+            <div class="meter-row">
+              <div class="meter-head">
+                <span>8. Kiểm chứng Rupprecht 2024 (<code>bio_validation.py</code>)</span>
+                <span>5% Bio / 95% Phép thử tự xác nhận (Tautology)</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" style="--pct: 5%; --bar-color: var(--crimson);"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>So sánh ranh giới: MLP vs. MoE vs. SDAS hiện tại vs. Bio Thực thụ</h3>
+          <figure>
+            <div class="svg-wrap">
+              <svg viewBox="0 0 760 360" role="img" aria-label="Sơ đồ so sánh cấu trúc tính toán giữa MLP/MoE, SDAS ADR 8 hiện tại và Kiến trúc Tripartite Dendrite-Astrocyte thực thụ">
+                <defs>
+                  <marker id="arr-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748B"/>
+                  </marker>
+                  <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#B91C1C"/>
+                  </marker>
+                  <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#0F766E"/>
+                  </marker>
+                </defs>
+
+                <!-- Column 1: MLP / MoE -->
+                <rect x="10" y="12" width="225" height="336" rx="12" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+                <text x="122" y="36" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">1. MLP / Soft-MoE chuẩn</text>
+                <rect x="35" y="58" width="175" height="44" rx="8" fill="#FFFFFF" stroke="#94A3B8"/>
+                <text x="122" y="77" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1E293B">Nơ-ron điểm: y = ReLU(Wx)</text>
+                <text x="122" y="93" text-anchor="middle" font-size="10" fill="#64748B">Tuyến tính bậc 1 + cắt ngưỡng</text>
+
+                <rect x="35" y="130" width="175" height="52" rx="8" fill="#FFFFFF" stroke="#94A3B8"/>
+                <text x="122" y="150" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1E293B">Router / Gate: π = softmax(Ux)</text>
+                <text x="122" y="167" text-anchor="middle" font-size="10" fill="#64748B">Chọn cụm nơ-ron / expert</text>
+
+                <rect x="35" y="212" width="175" height="48" rx="8" fill="#FFFFFF" stroke="#94A3B8"/>
+                <text x="122" y="232" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1E293B">Học: Backprop + AdamW</text>
+                <text x="122" y="248" text-anchor="middle" font-size="10" fill="#64748B">Trạng thái tĩnh lúc eval()</text>
+
+                <line x1="122" y1="102" x2="122" y2="128" stroke="#64748B" stroke-width="1.5" marker-end="url(#arr-gray)"/>
+                <line x1="122" y1="182" x2="122" y2="210" stroke="#64748B" stroke-width="1.5" marker-end="url(#arr-gray)"/>
+                <text x="122" y="294" text-anchor="middle" font-size="10.5" font-weight="700" fill="#475569">Bản chất: Phẳng &amp; Tĩnh</text>
+                <text x="122" y="312" text-anchor="middle" font-size="10" fill="#64748B">Không có động lực nội sinh</text>
+
+                <!-- Column 2: Current SDAS ADR #8 -->
+                <rect x="255" y="12" width="235" height="336" rx="12" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.5"/>
+                <text x="372" y="36" text-anchor="middle" font-size="13" font-weight="700" fill="#991B1B">2. SDAS ADR #8 Hiện Tại</text>
+                <rect x="275" y="58" width="195" height="44" rx="8" fill="#FFFFFF" stroke="#F87171"/>
+                <text x="372" y="77" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1E293B">Pass 1: ReLU(W · RMSNorm(x))</text>
+                <text x="372" y="93" text-anchor="middle" font-size="10" fill="#B91C1C">= MLP không bias (chưa có nhánh gai!)</text>
+
+                <rect x="275" y="130" width="195" height="52" rx="8" fill="#FFFFFF" stroke="#F87171"/>
+                <text x="372" y="150" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1E293B">U: Softmax Prototype → g_apical</text>
+                <text x="372" y="167" text-anchor="middle" font-size="10" fill="#B91C1C">= Hopfield + FiLM (≈ Soft-MoE!)</text>
+
+                <rect x="275" y="212" width="195" height="48" rx="8" fill="#FFFFFF" stroke="#F87171"/>
+                <text x="372" y="232" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1E293B">AdamW đè lên STC + EMA Ca²⁺</text>
+                <text x="372" y="248" text-anchor="middle" font-size="10" fill="#B91C1C">Ca²⁺ chết đứng khi eval(); xung đột m_t</text>
+
+                <line x1="372" y1="102" x2="372" y2="128" stroke="#B91C1C" stroke-width="1.5" marker-end="url(#arr-red)"/>
+                <line x1="372" y1="182" x2="372" y2="210" stroke="#B91C1C" stroke-width="1.5" marker-end="url(#arr-red)"/>
+                <text x="372" y="294" text-anchor="middle" font-size="10.5" font-weight="700" fill="#991B1B">Nguy cơ: Suy biến về Cột 1</text>
+                <text x="372" y="312" text-anchor="middle" font-size="10" fill="#B91C1C">Khác biệt chủ yếu ở tên gọi &amp; buffer</text>
+
+                <!-- Column 3: True Bio-Operator -->
+                <rect x="510" y="12" width="240" height="336" rx="12" fill="#F0FDFA" stroke="#5EEAD4" stroke-width="2"/>
+                <text x="630" y="36" text-anchor="middle" font-size="13" font-weight="700" fill="#115E59">3. Bio-Operator Đích Thực</text>
+                <rect x="528" y="58" width="204" height="52" rx="8" fill="#FFFFFF" stroke="#0F766E"/>
+                <text x="630" y="76" text-anchor="middle" font-size="11.5" font-weight="700" fill="#115E59">Nhánh gai NMDA + E/I Divisive</text>
+                <text x="630" y="92" text-anchor="middle" font-size="10" fill="#0F766E">Phi tuyến cục bộ cấp nhánh (1 neuron = XOR)</text>
+
+                <rect x="528" y="132" width="204" height="58" rx="8" fill="#FFFFFF" stroke="#0F766E"/>
+                <text x="630" y="150" text-anchor="middle" font-size="11.5" font-weight="700" fill="#115E59">Tripartite Synapse + Ca²⁺ 2 biến</text>
+                <text x="630" y="166" text-anchor="middle" font-size="10" fill="#0F766E">Điều biến cấp KHỚP (T_ijkl) + Pha trơ</text>
+                <text x="630" y="180" text-anchor="middle" font-size="10" fill="#0F766E">+ Sóng Cx43 chạy cả khi eval()</text>
+
+                <rect x="528" y="212" width="204" height="54" rx="8" fill="#FFFFFF" stroke="#0F766E"/>
+                <text x="630" y="230" text-anchor="middle" font-size="11.5" font-weight="700" fill="#115E59">Học Cục bộ 3 Nhân tố (No-BP)</text>
+                <text x="630" y="246" text-anchor="middle" font-size="10" fill="#0F766E">Apical Error × Pre·Post Tag × Ca²⁺</text>
+                <text x="630" y="260" text-anchor="middle" font-size="10" fill="#0F766E">Kiến trúc &amp; Optimizer là 1 thể</text>
+
+                <line x1="630" y1="110" x2="630" y2="130" stroke="#0F766E" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+                <line x1="630" y1="190" x2="630" y2="210" stroke="#0F766E" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+                <text x="630" y="294" text-anchor="middle" font-size="10.5" font-weight="700" fill="#115E59">Bản chất: Toán tử Bậc cao + Động</text>
+                <text x="630" y="312" text-anchor="middle" font-size="10" fill="#0F766E">MLP/MoE không thể tái tạo cấu trúc này</text>
+              </svg>
+            </div>
+            <figcaption>
+              <strong>Hình 1:</strong> Lý do bạn cảm thấy SDAS hiện tại (Cột 2) "rất giống MLP và MoE" là vì nó đang dùng phép tính của Cột 1 nhưng đặt tên theo Cột 3. Đột phá chuẩn <em>Nature</em> nằm hoàn toàn ở bước nhảy từ Cột 2 sang Cột 3.
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+
+      <!-- Summary comparison table -->
+      <div class="table-wrapper mt-md" tabindex="0" role="region" aria-labelledby="tbl-debiologize-caption">
+        <table>
+          <caption id="tbl-debiologize-caption">Bảng 1: Kết quả "Bài kiểm tra Xóa tên Sinh học" trên toàn bộ toán tử của SDAS ADR #8</caption>
+          <thead>
+            <tr>
+              <th scope="col">Tên gọi Sinh học trong SDAS</th>
+              <th scope="col">Vị trí trong Code</th>
+              <th scope="col">Công thức thực tế sau khi xóa tên Bio</th>
+              <th scope="col">Tương đương ML có sẵn</th>
+              <th scope="col">Cơ chế Bio thật bị đánh mất</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Nhánh gai Basal</th>
+              <td data-label="Vị trí"><code>syncytium.py:92-95</code></td>
+              <td data-label="Công thức"><code>ReLU(W · RMSNorm(x))</code></td>
+              <td data-label="Tương đương ML">MLP không bias (1943) + RMSNorm (2019)</td>
+              <td data-label="Bio bị mất">Tiểu đơn vị nhánh gai phân nhánh, phi tuyến NMDA cục bộ, tích hợp không gian–thời gian</td>
+            </tr>
+            <tr>
+              <th scope="row">Nhánh đỉnh Apical &amp; BAC-firing</th>
+              <td data-label="Vị trí"><code>syncytium.py:96-98, 171-195</code></td>
+              <td data-label="Công thức"><code>b ⊙ L2Norm(ReLU(c + ē(πU − ū)))</code></td>
+              <td data-label="Tương đương ML">Modern Hopfield Retrieval + FiLM Self-Gating</td>
+              <td data-label="Bio bị mất">Đổi chế độ phát xung (single vs burst) để tách kênh suy luận và kênh gán tín dụng lỗi cục bộ</td>
+            </tr>
+            <tr>
+              <th scope="row">Astrocyte Engram &amp; Spawning</th>
+              <td data-label="Vị trí"><code>syncytium.py:229-265</code></td>
+              <td data-label="Công thức"><code>s = b_all Uᵀ</code>; ngưỡng <code>s_max &lt; 0.5δ(1+e)</code></td>
+              <td data-label="Tương đương ML">Online K-Means / ART (Grossberg 1987) + Soft-MoE Router</td>
+              <td data-label="Bio bị mất">Vi miền khớp thần kinh (PAP microdomains), điều biến cặp tiền–hậu khớp (bậc 3–4), đồ thị Cx43</td>
+            </tr>
+            <tr>
+              <th scope="row">Sóng Ca²⁺ &amp; Bơm SERCA</th>
+              <td data-label="Vị trí"><code>syncytium.py:257-258</code></td>
+              <td data-label="Công thức"><code>c' = (1−1/τ)c + (1/τ)I</code>; <code>e' = e + (1/τ)c'(1−e)</code></td>
+              <td data-label="Tương đương ML">EMA bậc 1 + bộ đếm tích lũy đơn điệu</td>
+              <td data-label="Bio bị mất">Ngưỡng bùng nổ CICR, pha trơ kênh IP₃R2, tích phân hướng tâm, phục hồi chuyển hóa, chạy lúc eval()</td>
+            </tr>
+            <tr>
+              <th scope="row">Khuếch tán Fick Gap-Junction</th>
+              <td data-label="Vị trí"><code>syncytium.py:206-208</code></td>
+              <td data-label="Công thức"><code>exp(−α · ReLU(pᵢ − mean(p)))</code></td>
+              <td data-label="Tương đương ML">Mean-centered Soft Masking (cấp nơ-ron)</td>
+              <td data-label="Bio bị mất">Khuếch tán Laplacian thật giữa các astrocyte lân cận (∇²c), tương tác không gian cục bộ</td>
+            </tr>
+            <tr>
+              <th scope="row">Thực bào MEGF10</th>
+              <td data-label="Vị trí"><code>syncytium.py:238-245</code></td>
+              <td data-label="Công thức"><code>argmin(2·alive + usage)</code></td>
+              <td data-label="Tương đương ML">LFU Cache Slot Eviction</td>
+              <td data-label="Bio bị mất">Cắt tỉa &amp; tái sinh khớp thần kinh <code>W[i,j]</code> thưa yếu (structural rewiring)</td>
+            </tr>
+            <tr>
+              <th scope="row">Khớp 2 pha STC</th>
+              <td data-label="Vị trí"><code>syncytium.py:106-134</code></td>
+              <td data-label="Công thức">Bắt <code>ΔW</code> từ <code>AdamW</code> rồi ghi đè <code>W_slow + W_fast</code></td>
+              <td data-label="Tương đương ML">Fast/Slow EMA Weights chồng lên AdamW</td>
+              <td data-label="Bio bị mất">Eligibility trace cục bộ (Pre×Post), capture cấp khớp thần kinh, không mâu thuẫn momentum ngoài</td>
+            </tr>
+            <tr>
+              <th scope="row">Hình nón Dale Readout</th>
+              <td data-label="Vị trí"><code>syncytium.py:127-131</code></td>
+              <td data-label="Công thức"><code>W_out = clamp(W_out, min=0)</code></td>
+              <td data-label="Tương đương ML">Non-negative Linear Head</td>
+              <td data-label="Bio bị mất">Cân bằng 80% E (+) / 20% I (−) theo cột tiền khớp (Cornford et al., ICLR 2021)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 3: ELEMENT-BY-ELEMENT AUTOPSY -->
+    <section id="autopsy" aria-labelledby="autopsy-heading">
+      <div class="section-header">
+        <span class="eyebrow">Phần 03 / Mổ Xẻ Từng Phần Tử (Element-by-Element Autopsy)</span>
+        <h2 id="autopsy-heading">10 Vấn Đề Gốc Rễ: Nguyên Lý Sinh Học → Lỗi Trong Model → Hệ Quả → Hướng Thay Đổi</h2>
+        <p>
+          Mỗi mục bên dưới mổ xẻ một thành phần độc lập của hệ thống hiện tại. Bạn có thể mở nhiều mục cùng lúc để đối chiếu, hoặc dùng thanh lọc và ô tìm kiếm để tập trung vào nhóm vấn đề cần xử lý trước.
+        </p>
+      </div>
+
+      <search class="filter-bar" aria-label="Lọc và tìm kiếm các vấn đề trong báo cáo">
+        <div class="filter-group" role="group" aria-label="Lọc theo nhóm vấn đề">
+          <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">Tất cả (10)</button>
+          <button type="button" class="filter-btn" data-filter="arch" aria-pressed="false">Kiến trúc &amp; Nhánh gai (2)</button>
+          <button type="button" class="filter-btn" data-filter="astro" aria-pressed="false">Astrocyte &amp; Ca²⁺ (3)</button>
+          <button type="button" class="filter-btn" data-filter="opt" aria-pressed="false">Tối ưu &amp; Phi tuyến (2)</button>
+          <button type="button" class="filter-btn" data-filter="method" aria-pressed="false">Kiểm chứng, Lean &amp; Agent (3)</button>
+        </div>
+        <div class="search-input-wrap">
+          <label for="issue-search" class="result-count">Tìm nhanh:</label>
+          <input type="search" id="issue-search" class="search-input" placeholder="Vd: ReLU, AdamW, Ca2+, MoE, Lean...">
+          <button type="button" class="toggle-all-btn" id="btn-toggle-all" data-toggle-all commandfor="issues-list" command="--toggle-all" aria-expanded="false">
+            <span class="label-expand">Mở rộng tất cả</span>
+            <span class="label-collapse">Thu gọn tất cả</span>
+          </button>
+          <span class="result-count" id="visible-count" aria-live="polite">Hiển thị 10/10</span>
+        </div>
+      </search>
+
+      <div class="issue-accordion" id="issues-list">
+
+        <!-- ISSUE 1 -->
+        <details class="issue-item" data-cat="arch" data-severity="critical" open>
+          <summary>
+            <div class="summary-content">
+              <div class="summary-top">
+                <span class="issue-num">#01</span>
+                <span class="badge badge-crimson">Chí mạng</span>
+                <span class="badge badge-teal">Kiến trúc &amp; Nhánh gai</span>
+              </div>
+              <span class="issue-title-text">Nhánh gai "vô hình": Xương sống truyền thẳng vẫn là nơ-ron điểm MLP thuần túy</span>
+              <span class="issue-subtitle"><code>SyncytiumLayer.forward</code> (<code>syncytium.py:88-98</code>) &amp; cơ chế 2 bán nhịp (<code>syncytium.py:350-372</code>)</span>
+            </div>
+          </summary>
+          <div class="issue-body">
+            <div class="four-pillar-grid">
+              <div class="pillar-box bio">
+                <div class="pillar-heading">1. Nguyên lý Sinh học Gốc</div>
+                <p>
+                  Một nơ-ron hình tháp vỏ não (<em>Poirazi et al., Neuron 2003</em>; <em>Larkum, TINS 2013</em>; <em>Gidon et al., Science 2020</em>; <em>Chavlis &amp; Poirazi, Nat. Comm. 2025</em>) <strong>không phải là một bộ cộng tuyến tính đơn giản <code>∑ wⱼxⱼ</code></strong>.
+                </p>
+                <ul>
+                  <li><strong>Tính toán 2 tầng bên trong 1 nơ-ron:</strong> Cây nhánh gai chia thành <em>K</em> nhánh (branches) độc lập về điện học; mỗi nhánh có thụ thể NMDA tạo <em>dendritic plateau spike</em> phi tuyến cục bộ khi các khớp gần nhau đồng kích hoạt. Nhờ đó <strong>1 nơ-ron đơn lẻ giải được hàm XOR</strong> (một khả năng bất khả thi với nơ-ron điểm!).</li>
+                  <li><strong>Vai trò thực của Apical BAC-firing:</strong> Khi nhánh đỉnh (Apical) nhận tín hiệu top-down đồng thời với Basal, nơ-ron chuyển từ <em>single spike</em> sang <em>high-frequency burst</em> — tạo <strong>kênh song song tách biệt giữa tín hiệu suy luận và tín hiệu dạy/lỗi cục bộ</strong> (<em>Payeur et al., Nat. Neurosci. 2021</em>).</li>
+                </ul>
+              </div>
+              <div class="pillar-box flaw">
+                <div class="pillar-heading">2. Model hiện tại đang làm gì &amp; Sai ở đâu</div>
+                <p>
+                  Trong <code>SyncytiumLayer.forward</code>:
+                </p>
+                <div class="math-block">b = ReLU(W · RMSNorm(x));  h = b ⊙ g_apical</div>
+                <ul>
+                  <li><strong>Không hề tồn tại nhánh gai (branches):</strong> Toàn bộ đầu vào trộn phẳng qua 1 phép nhân ma trận dày đặc <code>F.linear</code>. Nếu tắt <code>g_apical</code>, kiến trúc suy biến <strong>chính xác 100% thành MLP không bias</strong> — lý do bạn thấy "không có nhánh gai thì giống hệt MLP".</li>
+                  <li><strong>Nghịch lý nhân quả của 2 bán nhịp:</strong> <code>SDASNet.forward</code> chạy hết lượt 1 từ tầng <code>0 → L−2</code> để gom <code>b_all</code>, rồi mới tính <code>g_apical</code> và <strong>quay ngược lại chạy lần 2 từ tầng <code>0 → L−2</code> trên cùng 1 ảnh tĩnh</strong>. Vừa nhân đôi FLOPs, vừa phi nhân quả theo thời gian sinh học (trong não, phản hồi top-down/astrocyte có trễ thời gian <code>t−1 → t</code> trong dòng tín hiệu liên tục).</li>
+                </ul>
+              </div>
+              <div class="pillar-box effect">
+                <div class="pillar-heading">3. Hệ quả Thực nghiệm &amp; Lý thuyết</div>
+                <ul>
+                  <li>Không có lợi thế biểu diễn cấp nơ-ron so với MLP cùng số tham số (thua <code>DenseMLP</code> trên Static IID CIFAR-100 và PTB-XL Macro-F1).</li>
+                  <li>Trong kiểm toán v1, <code>SDAS_wo_Mod</code> (tắt điều biến) thậm chí <strong>thắng</strong> <code>SDAS_Full</code> trên cả Split FMNIST lẫn Split CIFAR-100, chứng tỏ phép nhân <code>b ⊙ g_apical</code> không tạo năng lực tính toán mới mà chỉ dễ thành kênh nhiễu.</li>
+                </ul>
+              </div>
+              <div class="pillar-box fix">
+                <div class="pillar-heading">4. Hướng Thay đổi Gốc rễ</div>
+                <ul>
+                  <li><strong>Cài đặt tiểu đơn vị nhánh gai thật (Multi-Branch Dendritic Subunits):</strong> Mỗi nơ-ron <em>i</em> có <em>K</em> nhánh thưa kết nối với tập con đặc trưng đầu vào <em>B<sub>ik</sub></em>, mỗi nhánh có tương tác NMDA bậc hai (tích giữa đầu vào cục bộ và điện thế nhánh) trước khi tích hợp về soma.</li>
+                  <li><strong>Trả lại tính nhân quả thời gian cho Apical:</strong> Nhánh Apical nhận hồi tiếp từ <strong>tầng trên <code>l+1</code> ở bước trước <code>t−1</code></strong> (Predictive Coding / Burstprop) và từ <strong>trạng thái chậm astrocyte <code>c(t)</code></strong>, không chạy 2 lượt forward lặp lại trên ảnh tĩnh.</li>
+                </ul>
+              </div>
+            </div>
+            <div class="xray-strip">
+              <strong>X-Quang Xóa tên Sinh học:</strong> <code>SyncytiumLayer</code> hiện tại = <code>RMSNorm + Dense Linear + ReLU + FiLM element-wise gain</code>. Không có toán tử nhánh gai nào xuất hiện trong đồ thị tính toán.
+            </div>
+          </div>
+        </details>
+
+        <!-- ISSUE 2 -->
+        <details class="issue-item" data-cat="astro" data-severity="critical" open>
+          <summary>
+            <div class="summary-content">
+              <div class="summary-top">
+                <span class="issue-num">#02</span>
+                <span class="badge badge-crimson">Chí mạng</span>
+                <span class="badge badge-teal">Astrocyte &amp; Ca²⁺</span>
+              </div>
+              <span class="issue-title-text">Tế bào hình sao bị thoái hóa thành Soft-MoE Router + Bộ nhớ Prototype (Online K-Means / Hopfield)</span>
+              <span class="issue-subtitle"><code>AstrocyteSyncytium</code> (<code>syncytium.py:139-265</code>) — Trả lời trực tiếp nghi ngờ "không khác gì MoE"</span>
+            </div>
+          </summary>
+          <div class="issue-body">
+            <div class="four-pillar-grid">
+              <div class="pillar-box bio">
+                <div class="pillar-heading">1. Nguyên lý Sinh học Gốc</div>
+                <p>
+                  Tế bào hình sao (<em>Araque et al., TINS 1999</em>; <em>Bushong et al., 2002</em>; <em>Kozachkov et al., PNAS 2023</em>) <strong>không phải là bộ nhớ lưu vector đặc trưng (prototype) của nơ-ron để định tuyến cụm nơ-ron như MoE</strong>:
+                </p>
+                <ul>
+                  <li><strong>Cấp độ giải phẫu là KHỚP THẦN KINH (Synapse-level):</strong> Hàng nghìn nhánh ngoại vi (PAP leaflets) ôm trực tiếp từng khe khớp, cảm nhận đồng thời tiền khớp &amp; hậu khớp để tạo <strong>tương tác bậc 3–4 (Tripartite Tensor <em>T<sub>ijkl</sub></em>)</strong>.</li>
+                  <li><strong>Mạng đồng hợp bào khuếch tán thật (Syncytium):</strong> Các tế bào hình sao liên thông vật lý qua kênh khe <strong>Connexin-43</strong> tạo lan truyền tín hiệu giữa các láng giềng theo tô-pô không gian, không phải <code>softmax</code> toàn cục giữa các prototype độc lập.</li>
+                </ul>
+              </div>
+              <div class="pillar-box flaw">
+                <div class="pillar-heading">2. Model hiện tại đang làm gì &amp; Sai ở đâu</div>
+                <div class="math-block">s = b_all · Uᵀ;  π = softmax(β · s);  û = π · U</div>
+                <ul>
+                  <li><strong>Giống hệt Soft-MoE / Modern Hopfield:</strong> Mỗi hàng <code>U[a]</code> là một tâm cụm (cluster centroid) được cập nhật bằng trung bình động không giám sát (<code>U += η(1−e)b̄</code>). Khi suy luận, <code>π</code> tính độ giống cosine rồi pha trộn các <code>U[a]</code> để tạo mặt nạ bật/tắt nhóm nơ-ron <code>g_apical</code> — về bản chất là <strong>routing cụm nơ-ron kiểu MoE</strong>!</li>
+                  <li><strong>Chết cứng khi Representation Drift:</strong> Vì <code>U</code> lưu ảnh chụp vector kích hoạt <code>b_all</code> của tầng ẩn, chỉ cần trọng số <code>W</code> tầng 0 xoay nhẹ khi học tác vụ mới thì toàn bộ <code>U</code> cũ (đã bị khóa bởi <code>1 - e_meta → 0</code>) lập tức bị lệch hệ tọa độ và truy xuất sai hoàn toàn!</li>
+                  <li><strong>Gộp cả batch vào 1 slot:</strong> Dòng <code>u_new = normalize((is_novel * b_all).sum(0))</code> (<code>syncytium.py:237</code>) trộn mọi mẫu mới thuộc các lớp khác nhau trong cùng minibatch thành 1 vector trung bình mờ nhòe!</li>
+                </ul>
+              </div>
+              <div class="pillar-box effect">
+                <div class="pillar-heading">3. Hệ quả Thực nghiệm &amp; Lý thuyết</div>
+                <ul>
+                  <li>Thất bại trên <code>Streaming CIFAR-100</code> (<code>33.25%</code> vs <code>CosineNCM 54.12%</code>) và <code>Split CIFAR-100</code> do trôi không gian biểu diễn làm vô hiệu hóa bảng <code>U</code>.</li>
+                  <li><strong>Dễ bị bác bỏ về tính mới:</strong> Reviewer có thể chỉ thẳng <code>U</code> + <code>softmax</code> + <code>g_apical</code> là sự kết hợp lại của <em>Adaptive Resonance Theory (1987)</em> + <em>Modern Hopfield (2020)</em> + <em>FiLM (2018)</em>.</li>
+                </ul>
+              </div>
+              <div class="pillar-box fix">
+                <div class="pillar-heading">4. Hướng Thay đổi Gốc rễ</div>
+                <ul>
+                  <li><strong>Nâng cấp từ Neuron-Masking lên Synapse-Modulating (Hypernetwork sinh học nội tại):</strong> Trạng thái tế bào hình sao <code>cₐ(t)</code> trực tiếp điều biến <strong>tương tác bậc thấp của ma trận khớp thần kinh</strong> <code>W_eff(t) = W₀ + ∑ₐ ψ(cₐ(t)) · PₐQₐᵀ</code> hoặc <strong>độ dẫn cục bộ của từng tiểu đơn vị nhánh gai</strong> (tương tác bậc 3–4, không phải mặt nạ vector trên nơ-ron!).</li>
+                  <li><strong>Đồ thị Connexin-43 thực:</strong> Đặt các tế bào hình sao trên lưới/đồ thị có toán tử Laplacian <code>L_Cx43</code> để sóng Ca<sup>2+</sup> khuếch tán thật sự sang láng giềng thay vì chỉ trừ trung bình toàn cục.</li>
+                </ul>
+              </div>
+            </div>
+            <div class="xray-strip">
+              <strong>X-Quang Xóa tên Sinh học:</strong> <code>AstrocyteSyncytium</code> hiện tại = <code>Online Competitive K-Means (ART) + Softmax Key-Value Attention + FiLM Gate</code>. Khác biệt với Soft-MoE gần như bằng 0 ở tầng toán tử suy luận.
+            </div>
+          </div>
+        </details>
+
+        <!-- ISSUE 3 -->
+        <details class="issue-item" data-cat="astro" data-severity="critical">
+          <summary>
+            <div class="summary-content">
+              <div class="summary-top">
+                <span class="issue-num">#03</span>
+                <span class="badge badge-crimson">Chí mạng</span>
+                <span class="badge badge-teal">Astrocyte &amp; Ca²⁺</span>
+              </div>
+              <span class="issue-title-text">Sóng Ca²⁺ bị rút gọn thành 1 dòng EMA đơn điệu — và hoàn toàn CHẾT ĐỨNG lúc suy luận</span>
+              <span class="issue-subtitle"><code>syncytium.py:255-259</code> &amp; <code>SDASTheorems.lean:60-66</code></span>
+            </div>
+          </summary>
+          <div class="issue-body">
+            <div class="four-pillar-grid">
+              <div class="pillar-box bio">
+                <div class="pillar-heading">1. Nguyên lý Sinh học Gốc</div>
+                <p>
+                  Động lực học Ca<sup>2+</sup> tế bào hình sao (<em>Li &amp; Rinzel 1994</em>; <em>De Pittà et al., 2009</em>; <em>Rupprecht et al., Nature Neuroscience 2024</em>) là một <strong>hệ động lực phi tuyến hưng phấn (excitable nonlinear dynamical system)</strong>:
+                </p>
+                <ul>
+                  <li><strong>Ngưỡng bùng nổ CICR (Calcium-Induced Calcium Release):</strong> Tín hiệu nhỏ dưới ngưỡng bị bơm SERCA dập tắt ngay (lọc nhiễu tuyệt đối); chỉ khi tích lũy vượt ngưỡng mới giải phóng ồ ạt Ca<sup>2+</sup> từ lưới nội chất (ER).</li>
+                  <li><strong>Pha trơ (Refractory Period):</strong> Kênh IP<sub>3</sub>R2 bị bất hoạt bởi chính nồng độ Ca<sup>2+</sup> cao → tạo biến phục hồi chậm <em>r</em>, tự động kết thúc đỉnh sóng và <strong>chống bão hòa/khóa cứng vĩnh viễn</strong>.</li>
+                  <li><strong>Tích phân hướng tâm &amp; Chạy thời gian thực:</strong> Sóng Ca<sup>2+</sup> hoạt động <em>liên tục trong lúc sinh vật trải nghiệm thế giới</em> (cả lúc suy luận, không cần nhãn phân lớp!) để tích phân lịch sử sự kiện trong quá khứ gần (vài giây đến vài chục giây).</li>
+                </ul>
+              </div>
+              <div class="pillar-box flaw">
+                <div class="pillar-heading">2. Model hiện tại đang làm gì &amp; Sai ở đâu</div>
+                <div class="math-block">ca' = (1 − 1/τ)·ca + (1/τ)·I;   e_meta' = e_meta + (1/τ)·ca'·(1 − e_meta)</div>
+                <ul>
+                  <li><strong>Chỉ là EMA bậc 1 tầm thường:</strong> Không có ngưỡng CICR, không có bơm SERCA phi tuyến Hill <code>c² / (K² + c²)</code>, không có pha trơ! Mọi nhiễu nhỏ đều rỉ vào <code>ca</code> rồi cộng dồn vĩnh viễn vào <code>e_meta</code>.</li>
+                  <li><strong>Khóa cứng một chiều (Monotonic Ratchet):</strong> Vì <code>ca' &gt;= 0</code>, <code>e_meta</code> <strong>chỉ tăng không bao giờ giảm</strong> (chứng minh trong <code>ADR8_2</code>: <code>e ≤ e'</code>). Không có pha hồi phục chuyển hóa (sleep/homeostatic downscaling) → sớm muộn mọi nút đều tiến về trạng thái đóng băng.</li>
+                  <li><strong>Ca²⁺ bị tắt hoàn toàn trong <code>eval()</code>:</strong> Vì <code>update_from_batch</code> chỉ gọi trong <code>post_step_update</code> khi huấn luyện (và cần nhãn <code>y</code> để tính <code>delta = 1 - p_true</code>), lúc suy luận <code>ca</code> <strong>không hề chạy và thậm chí không tham gia vào <code>compute_apical_gains</code>!</strong> (Kiểm tra <code>syncytium.py:171-195</code>: biến <code>self.ca</code> không hề xuất hiện một lần nào trong <code>forward</code>!).</li>
+                </ul>
+              </div>
+              <div class="pillar-box effect">
+                <div class="pillar-heading">3. Hệ quả Thực nghiệm &amp; Lý thuyết</div>
+                <ul>
+                  <li><strong>Nghịch lý trớ trêu:</strong> Biến <code>self.ca</code> — ngôi sao của bài báo — <strong>hoàn toàn không được đọc ở bất kỳ đâu trong quá trình suy luận</strong>! Nó chỉ là biến trung gian chậm 1 nhịp trước khi cộng vào <code>e_meta</code> lúc train.</li>
+                  <li>Trên môi trường tĩnh (IID CIFAR-100) hay chuỗi dài, sự tích lũy một chiều của <code>e_meta</code> gây kẹt độ dẻo (over-freeze).</li>
+                </ul>
+              </div>
+              <div class="pillar-box fix">
+                <div class="pillar-heading">4. Hướng Thay đổi Gốc rễ</div>
+                <ul>
+                  <li><strong>Hệ động lực Ca²⁺ 2 biến có pha trơ + phục hồi chuyển hóa:</strong>
+                    <div class="math-block">dc/dt = −v_serca·c²/(K²+c²) + (1−r)·σ(I_syn + g_NE·surprise − θ) + κ·L_Cx43·c<br>dr/dt = (c − r) / τ_ref</div>
+                    (Hoặc dạng rời rạc ổn định bước lớn). Có đủ ngưỡng lọc nhiễu, xung hưng phấn, pha trơ, và khuếch tán Cx43.</li>
+                  <li><strong>Để Ca²⁺ hoạt động trực tiếp trong <code>forward/eval</code> (không dùng nhãn):</strong> Trên dòng dữ liệu thời gian thực, <code>c(t)</code> tích phân hoạt động cục bộ để trực tiếp điều biến khớp thần kinh (working memory / online context adaptation), còn neuromodulator (bất ngờ cảm giác hoặc reward) chỉ hạ ngưỡng mở kênh IP<sub>3</sub>R2!</li>
+                </ul>
+              </div>
+            </div>
+            <div class="xray-strip">
+              <strong>X-Quang Xóa tên Sinh học:</strong> <code>ca</code> hiện tại = <code>1st-order EMA</code> hoàn toàn vắng mặt khỏi đường truyền suy luận (<code>forward</code>). <code>e_meta</code> = <code>monotone saturating counter</code>.
+            </div>
+          </div>
+        </details>
+
+        <!-- ISSUE 4 -->
+        <details class="issue-item" data-cat="opt" data-severity="critical" open>
+          <summary>
+            <div class="summary-content">
+              <div class="summary-top">
+                <span class="issue-num">#04</span>
+                <span class="badge badge-crimson">Chí mạng</span>
+                <span class="badge badge-amber">Tối ưu &amp; Phi tuyến</span>
+              </div>
+              <span class="issue-title-text">Xung đột cơ học giữa <code>AdamW + Backprop</code> và Khớp 2 pha STC — Optimizer đang "đánh nhau" với mô hình Bio</span>
+              <span class="issue-subtitle"><code>protocols.py:43-53</code> &amp; <code>syncytium.py:100-134</code> — Trả lời trực tiếp trăn trở về Bio-Optimizer</span>
+            </div>
+          </summary>
+          <div class="issue-body">
+            <div class="four-pillar-grid">
+              <div class="pillar-box bio">
+                <div class="pillar-heading">1. Nguyên lý Sinh học Gốc</div>
+                <p>
+                  Não bộ học bằng <strong>Quy tắc 3 nhân tố cục bộ (Three-Factor Neo-Hebbian Plasticity — Frémaux &amp; Gerstner 2016; Frey &amp; Morris 1997)</strong>:
+                </p>
+                <ul>
+                  <li><strong>Synaptic Tag (Early-LTP) là Eligibility Trace cục bộ:</strong> Được tạo bởi sự trùng hợp tiền–hậu khớp tại đúng khe khớp <code>(i, j)</code> và suy giảm mũ theo thời gian.</li>
+                  <li><strong>Capture (Late-LTP) là cấp KHỚP (Synapse-specific):</strong> Tế bào hình sao giải phóng yếu tố củng cố (D-serine / lactate / PRP) cho <em>từng vi miền khớp</em>, cho phép cùng 1 nơ-ron vừa giữ chặt khớp cũ vừa học khớp mới.</li>
+                  <li><strong>Không có bộ nhớ Adam toàn cục bên ngoài khớp thần kinh:</strong> Mọi động lượng/lịch sử tối ưu phải nằm <em>bên trong chính trạng thái vật lý của khớp thần kinh</em> (Cascade metaplasticity — <em>Benna &amp; Fusi, Nat. Neurosci. 2016</em>).</li>
+                </ul>
+              </div>
+              <div class="pillar-box flaw">
+                <div class="pillar-heading">2. Model hiện tại đang làm gì &amp; Sai ở đâu</div>
+                <ul>
+                  <li><strong>Ghi đè trọng số sau lưng AdamW:</strong> Trong <code>_train_step</code>, <code>optimizer.step()</code> cập nhật <code>W</code> bằng momentum <code>m_t</code> và phương sai <code>v_t</code> của <code>AdamW</code>. Ngay sau đó <code>post_step_update()</code> lấy <code>dw = W - _w_prev</code> rồi <strong>lén ghi đè ngược <code>self.W ← W_slow' + W_fast'</code></strong>!</li>
+                  <li><strong>Hiệu ứng khuếch đại nhiễu <code>√τ ×</code> trên nơ-ron đang khóa:</strong> Khi <code>gamma = 0</code>, <code>W_slow</code> bị khóa, nhưng <code>AdamW</code> không hề biết <code>W</code> đã bị kéo lùi nên tiếp tục bơm bước <code>dw</code> ổn định vào <code>W_fast</code>. Ở trạng thái cân bằng động:
+                    <div class="math-block">W_fast* = (1 − η_med)·W_fast* + dw  ⇒  W_fast* = dw / η_med = √τ · dw ≈ 7.07 · dw</div>
+                    Tức là nơ-ron bị khóa cấu trúc vẫn bị <code>W_fast</code> làm trôi mạnh trong suốt tác vụ mới!</li>
+                  <li><strong>Khóa cấp Nơ-ron thay vì cấp Khớp:</strong> <code>gamma</code> có shape <code>[L_hid, H]</code> — khóa toàn bộ hàng ma trận <code>W[i, :]</code>. Một nơ-ron đã đóng góp cho tác vụ 1 sẽ bị khóa cả hàng, không thể tái tổ hợp với đặc trưng mới.</li>
+                  <li><strong><code>delta = 1 - p_true</code> phụ thuộc nhãn 100 lớp trực tiếp:</strong> Phi sinh học — vỏ não không có vector one-hot giám sát để tính xác suất đúng cho từng mẫu.</li>
+                </ul>
+              </div>
+              <div class="pillar-box effect">
+                <div class="pillar-heading">3. Hệ quả Thực nghiệm &amp; Lý thuyết</div>
+                <ul>
+                  <li>Trạng thái bên trong của <code>AdamW</code> (<code>exp_avg</code>, <code>exp_avg_sq</code>) trở nên không nhất quán với quỹ đạo thực của <code>W</code> → dao động loss, hội tụ kém và tăng gấp 3 lần VRAM phụ trợ (<code>W_slow</code> + <code>W_fast</code> + <code>m_t</code> + <code>v_t</code>!).</li>
+                  <li>Khó tách biệt đóng góp: không rõ khả năng học đến từ <code>AdamW + CosineAnnealingLR</code> hay từ cơ chế sinh học.</li>
+                </ul>
+              </div>
+              <div class="pillar-box fix">
+                <div class="pillar-heading">4. Hướng Thay đổi Gốc rễ</div>
+                <ul>
+                  <li><strong>Tích hợp Optimizer thành 1 hệ phương trình sinh học duy nhất:</strong> Bỏ hẳn vòng hack <code>AdamW → ghi đè STC</code>. Thiết kế <strong>Metaplastic Synaptic Optimizer</strong> nội tại (trạng thái khớp 2–3 pha kiểu Benna–Fusi kết hợp chuẩn hóa cục bộ theo độ lớn hoạt động tiền khớp — hoạt động giống tự nhiên như <em>homeostatic scaling</em> thay vì <code>v_t</code> của AdamW!).</li>
+                  <li><strong>Mở khóa hướng đột phá Backprop-Free:</strong> Sử dụng chính <strong>Nhánh đỉnh Apical</strong> truyền tín hiệu mục tiêu/lỗi cục bộ (<em>Dendritic Predictive Coding / Burstprop</em>) để sinh ra đạo hàm cục bộ tại mỗi tầng, rồi để sóng Ca<sup>2+</sup> tế bào hình sao điều phối quy tắc 3 nhân tố cấp khớp.</li>
+                </ul>
+              </div>
+            </div>
+            <div class="xray-strip">
+              <strong>X-Quang Xóa tên Sinh học:</strong> Vòng lặp học hiện tại = <code>AdamW</code> chạy đụng đầu trực tiếp với một bộ <code>Fast/Slow EMA filter</code> ở tầng <code>post_step_update</code>, nhân bản bộ nhớ trạng thái lên 4× mà không giải quyết được gán tín dụng cục bộ.
+            </div>
+          </div>
+        </details>
+
+        <!-- ISSUE 5 -->
+        <details class="issue-item" data-cat="opt" data-severity="structural">
+          <summary>
+            <div class="summary-content">
+              <div class="summary-top">
+                <span class="issue-num">#05</span>
+                <span class="badge badge-amber">Cấu trúc sâu</span>
+                <span class="badge badge-amber">Tối ưu &amp; Phi tuyến</span>
+              </div>
+              <span class="issue-title-text">Hiểu lầm về "Không âm / ReLU" &amp; "Dale Readout" — Phá hủy 50% không gian pha và tạo Bẫy Nón Dương</span>
+              <span class="issue-subtitle"><code>syncytium.py:33-39, 95, 127-131</code> — Trả lời trực tiếp câu hỏi về ReLU &amp; tín hiệu âm/dương trong não</span>
+            </div>
+          </summary>
+          <div class="issue-body">
+            <div class="four-pillar-grid">
+              <div class="pillar-box bio">
+                <div class="pillar-heading">1. Nguyên lý Sinh học Gốc</div>
+                <ul>
+                  <li><strong>Não bộ CÓ tín hiệu âm (Ức chế chủ động ≠ Im lặng):</strong> Tốc độ xung đầu ra <code>r ≥ 0</code>, nhưng điện thế màng dưới ngưỡng <em>V<sub>m</sub></em> và dòng hậu khớp có đủ cả <strong>Khử cực dương (EPSP — Glutamate)</strong> lẫn <strong>Ưu phân cực âm (IPSP — GABA từ 20% nơ-ron ức chế PV/SST/VIP)</strong>. <code>0</code> là cân bằng E/I; âm là <em>bị ức chế chủ động</em>!</li>
+                  <li><strong>Định luật Dale là ràng buộc theo CỘT (presynaptic), KHÔNG phải cấm dấu âm ở Readout:</strong> 80% nơ-ron tiết chất hưng phấn (cột <code>≥ 0</code>) và 20% nơ-ron tiết chất ức chế (cột <code>≤ 0</code>).</li>
+                  <li><strong>Phi tuyến trong não đến từ cơ chế vật lý nội tại, không phải hàm <code>ReLU</code> cắt cụt:</strong> Kênh NMDA (phi tuyến đa thức bậc 2), chuẩn hóa chia của interneuron ức chế (<em>Divisive Normalization — Carandini &amp; Heeger 2012</em>), và điều biến nhân của tế bào hình sao (tương tác bậc 3–4).</li>
+                </ul>
+              </div>
+              <div class="pillar-box flaw">
+                <div class="pillar-heading">2. Model hiện tại đang làm gì &amp; Sai ở đâu</div>
+                <ul>
+                  <li><strong>Ép <code>RMSNorm + ReLU</code> toàn bộ:</strong> Mọi nơ-ron có tiền kích hoạt âm đều bị san bằng về <code>0</code> giống hệt nơ-ron không nhận tín hiệu → tạo <em>dead neurons</em> và nhốt toàn bộ biểu diễn vào nón dương <code>ℝ<sub>≥0</sub><sup>H</sup></code> (góc cosine giữa mọi vector đều lớn!).</li>
+                  <li><strong>Vá lỗi nhân tạo bằng <code>_tonic_excess_unit</code>:</strong> Để thoát bẫy nón dương (nơi cosine ResNet-18 lên tới <code>0.641</code>), code phải vá thêm <code>F.normalize(F.relu(b - b.mean()))</code> — tức là trừ trung bình toàn cục rồi lại cắt <code>ReLU</code> lần nữa!</li>
+                  <li><strong>Cắt sạch trọng số âm ở Readout (<code>W_out &gt;= 0</code>):</strong> Gọi là "Projected Dale Cone" (<code>ADR8_6</code>), nhưng thực chất đây chỉ là <strong>mẹo CL để tránh đẩy logit lớp cũ xuống âm</strong> khi học bằng Cross-Entropy. Thiếu hoàn toàn quần thể ức chế I nên khả năng phân tách lớp trên bài nhiều lớp (100 lớp CIFAR-100) bị bóp nghẹt!</li>
+                </ul>
+              </div>
+              <div class="pillar-box effect">
+                <div class="pillar-heading">3. Hệ quả Thực nghiệm &amp; Lý thuyết</div>
+                <ul>
+                  <li>Gây sụp đổ thảm khốc trên CIFAR-100 ở Micro-Probe ADR #6 (<code>1.43%</code> IID và <code>3.79%</code> Split 10×10) do bẫy hình nón dương và suy giảm biên độ phân tách.</li>
+                  <li>Triệt tiêu cơ chế học ức chế (inhibitory plasticity — <em>Vogels et al., Science 2011</em>), vốn là chìa khóa thật sự giúp não bộ duy trì cân bằng E/I và chống quên!</li>
+                </ul>
+              </div>
+              <div class="pillar-box fix">
+                <div class="pillar-heading">4. Hướng Thay đổi Gốc rễ</div>
+                <ul>
+                  <li><strong>Tách rõ Quần thể E (80%) và I (20%) đúng định luật Dale</strong> (hoặc biểu diễn dòng điện màng có dấu <code>V<sub>m</sub> ∈ ℝ</code> qua E/I balance), kết hợp <strong>Divisive Normalization</strong> <code>rᵢ = φ(zᵢ) / (σ + (1/H)∑ⱼ φ(zⱼ))</code> thay cho <code>RMSNorm</code>.</li>
+                  <li><strong>Khai thác Phi tuyến Nội tại từ Kiến trúc:</strong> Cho phép tương tác nhân giữa nhánh gai NMDA và điều biến astrocyte tự tạo phi tuyến bậc cao mà không cần dựa vào <code>ReLU</code> cứng gây chết đơn vị. (Xem phân tích chi tiết ở Phần 04 bên dưới).</li>
+                </ul>
+              </div>
+            </div>
+            <div class="xray-strip">
+              <strong>X-Quang Xóa tên Sinh học:</strong> <code>Projected Dale Cone</code> = Non-negative output head nhằm chữa triệu chứng forgetting của Cross-Entropy; <code>RMSNorm + ReLU + tonic_excess</code> = chuỗi 3 phép chuẩn hóa/cắt ngưỡng vá chéo lẫn nhau.
+            </div>
+          </div>
+        </details>
+
+        <!-- ISSUE 6 -->
+        <details class="issue-item" data-cat="astro" data-severity="structural">
+          <summary>
+            <div class="summary-content">
+              <div class="summary-top">
+                <span class="issue-num">#06</span>
+                <span class="badge badge-amber">Cấu trúc sâu</span>
+                <span class="badge badge-teal">Astrocyte &amp; Ca²⁺</span>
+              </div>
+              <span class="issue-title-text">"Thực bào MEGF10" &amp; "Khuếch tán Fick Gap-Junction" bị rút gọn thành LFU Cache và Mean-Centering</span>
+              <span class="issue-subtitle"><code>syncytium.py:206-208, 238-245</code> — Hai tên gọi sinh học lớn nhưng phép toán hoàn toàn rỗng cấu trúc không gian</span>
+            </div>
+          </summary>
+          <div class="issue-body">
+            <div class="four-pillar-grid">
+              <div class="pillar-box bio">
+                <div class="pillar-heading">1. Nguyên lý Sinh học Gốc</div>
+                <ul>
+                  <li><strong>MEGF10/MERTK (Chung et al., Nature 2013):</strong> Tế bào hình sao ăn bỏ các <strong>khớp thần kinh thực thụ (synapses)</strong> yếu hoặc mất đồng bộ hoạt động → tái cấu trúc mạng nối dây thưa (structural rewiring) giúp giải phóng sức chứa và hồi sinh nơ-ron chết.</li>
+                  <li><strong>Connexin-43 Gap Junctions:</strong> Kênh vật lý nối các tế bào hình sao <em>kề nhau trong không gian</em>, tuân theo định luật khuếch tán Fick <code>∂c/∂t = D·∇²c</code> trên mạng đồ thị lân cận, cho phép phân phối tài nguyên năng lượng (lactate) và truyền sóng Ca<sup>2+</sup> cục bộ.</li>
+                </ul>
+              </div>
+              <div class="pillar-box flaw">
+                <div class="pillar-heading">2. Model hiện tại đang làm gì &amp; Sai ở đâu</div>
+                <ul>
+                  <li><code>slot_idx = (2.0 * alive + usage).argmin()</code> chỉ xóa một dòng trong bảng prototype <code>U</code> khi đầy bộ đệm <code>A_max</code>. <strong>Không một khớp thần kinh nào trong ma trận <code>W</code> được cắt tỉa hay tái sinh!</strong></li>
+                  <li><code>p_tilde = relu(p_neur - p_neur.mean())</code> gọi là "Fick diffusive gap-junction excess debt", nhưng trừ giá trị trung bình toàn cục tương đương đồ thị đầy đủ <em>K<sub>H</sub></em> vô hướng đồng nhất — xóa sổ hoàn toàn cấu trúc lân cận không gian và chỉ là một phép chuẩn hóa trung bình.</li>
+                </ul>
+              </div>
+              <div class="pillar-box effect">
+                <div class="pillar-heading">3. Hệ quả Thực nghiệm &amp; Lý thuyết</div>
+                <ul>
+                  <li>Trên bài kiểm tra <code>Permuted FMNIST (200T)</code> (Loss of Plasticity — Dohare <em>Nature 2024</em>), SDAS hòa/thua nhẹ <code>DenseMLP(SiLU+LN)</code> (<code>88.39%</code> vs <code>88.78%</code>) vì không hề có cơ chế tái sinh khớp/nơ-ron chết thật trong <code>W</code>.</li>
+                  <li>Khi xóa đi các prototype cũ bằng LFU, ký ức cũ trên các tác vụ ít gặp trong luồng dữ liệu dài sẽ bị xóa sổ bất ngờ mà không chuyển giao sang cấu trúc <code>W_slow</code>.</li>
+                </ul>
+              </div>
+              <div class="pillar-box fix">
+                <div class="pillar-heading">4. Hướng Thay đổi Gốc rễ</div>
+                <ul>
+                  <li>Nếu giữ MEGF10: gắn nó vào <strong>cắt tỉa &amp; tái sinh kết nối thưa của chính nhánh gai <code>W</code></strong> (chọn lọc các khớp có hoạt động thấp dưới sự giám sát của astrocyte bao phủ, giải phóng bậc tự do chống Loss of Plasticity một cách tự nhiên).</li>
+                  <li>Nếu giữ Gap-Junction: cài đặt ma trận kề thưa 1D/2D <code>A_Cx43</code> thật sự với chi phí <code>O(A)</code> (mỗi astrocyte chỉ nối 4–6 láng giềng), tạo lan truyền sóng không gian–thời gian có thể quan sát và đo vận tốc sóng được!</li>
+                </ul>
+              </div>
+            </div>
+            <div class="xray-strip">
+              <strong>X-Quang Xóa tên Sinh học:</strong> <code>MEGF10</code> = LFU slot eviction trên buffer phụ; <code>Fick Gap-Junction</code> = <code>ReLU(x − mean(x))</code>.
+            </div>
+          </div>
+        </details>
+
+        <!-- ISSUE 7 -->
+        <details class="issue-item" data-cat="method" data-severity="critical" open>
+          <summary>
+            <div class="summary-content">
+              <div class="summary-top">
+                <span class="issue-num">#07</span>
+                <span class="badge badge-crimson">Chí mạng</span>
+                <span class="badge badge-indigo">Kiểm chứng, Lean &amp; Agent</span>
+              </div>
+              <span class="issue-title-text">Phép kiểm chứng Sinh học Stage 5 (<code>bio_validation.py</code>) là một "Tautology" (Tự xác nhận toán học)!</span>
+              <span class="issue-subtitle"><code>src/sdas/bio_validation.py:210-232</code> — Phát hiện cực kỳ nghiêm trọng phải sửa ngay trước khi trích dẫn bất kỳ đâu</span>
+            </div>
+          </summary>
+          <div class="issue-body">
+            <div class="four-pillar-grid">
+              <div class="pillar-box bio">
+                <div class="pillar-heading">1. Nguyên lý Kiểm chứng Khoa học (Bidirectional Bio Validation)</div>
+                <p>
+                  Để một bài báo Bio-AI đạt chuẩn <em>Nature / Nature Neuroscience</em>, phép đối chiếu sinh học (<em>Rupprecht et al., 2024</em>) phải là một <strong>dự đoán có khả năng bị bác bỏ (falsifiable prediction)</strong>: đưa kích thích hành vi / hoạt động nơ-ron / tín hiệu norepinephrine thật vào mô hình để <strong>dự đoán dữ liệu Ca<sup>2+</sup> đo được bằng kính hiển vi 2-photon</strong> (hoặc dự đoán hành vi khi can thiệp di truyền IP₃R2-KO thật), và phải <strong>vượt qua các mô hình kiểm chứng đối chứng (null/linear EMA baseline)</strong>.
+                </p>
+              </div>
+              <div class="pillar-box flaw">
+                <div class="pillar-heading">2. Code <code>bio_validation.py</code> thực tế đang làm gì?</div>
+                <pre role="region" aria-label="Đoạn mã tautology trong bio_validation.py" tabindex="0"><code># src/sdas/bio_validation.py:210-231
+def _sdas_locked_frac(alpha_val: float) -> float:
+    sync = AstrocyteSyncytium(..., alpha=alpha_val)
+    for i in range(0, t_len, 16):
+        chunk = F.normalize(torch.relu(dff[i:i+16]), dim=-1)
+        sync.update_from_batch(chunk, torch.ones(...))
+    _, gm = sync.compute_astrocyte_gammas() # exp(-alpha * e_tilde)
+    return (gm[alive_mask] &lt; 0.5).float().mean()
+# So sánh: _sdas_locked_frac(25.0) vs _sdas_locked_frac(2.5)</code></pre>
+                <ul>
+                  <li><strong>Lỗi 1 (Tautology toán học):</strong> So sánh tỷ lệ <code>exp(−25·x) &lt; 0.5</code> với <code>exp(−2.5·x) &lt; 0.5</code> trên cùng ngưỡng <code>0.5</code>! Với <em>bất kỳ dữ liệu nào</em> (kể cả nhiễu trắng ngẫu nhiên!), <code>exp(−25x)</code> luôn nhỏ hơn <code>exp(−2.5x)</code>! Con số <code>p = 1.18e-10</code> <strong>chỉ đo lại bất đẳng thức <code>25 &gt; 2.5</code></strong>!</li>
+                  <li><strong>Lỗi 2 (Nhầm đại lượng vật lý):</strong> Đem tín hiệu <code>dF/F0</code> (vốn là Ca<sup>2+</sup> của astrocyte!) nhồi vào làm đầu vào <code>b_all</code> (vốn là hoạt động nơ-ron!).</li>
+                  <li><strong>Lỗi 3 (Null surrogate quá yếu):</strong> Test 1 so tự tương quan của video 2-photon thật với khung hình bị <code>randperm</code> xáo trộn hoàn toàn — bất kỳ tín hiệu liên tục nào cũng thắng <code>randperm</code>.</li>
+                </ul>
+              </div>
+              <div class="pillar-box effect">
+                <div class="pillar-heading">3. Hệ quả Thực nghiệm &amp; Học thuật</div>
+                <ul>
+                  <li>Tạo <strong>ảo giác thành công giả</strong> ("Stage 5 Bio Validation PASS với p = 1.18e-10" đã được đưa cả vào slide và tài liệu thuyết trình <code>deliverables/SDAS_concept_2026-12-15/</code>!).</li>
+                  <li>Nếu nộp bài với phép thử này, bất kỳ nhà thần kinh học tính toán nào đọc phần Methods trong 2 phút cũng sẽ <strong>bác thẳng (desk reject)</strong> và làm mất uy tín khoa học của toàn bộ nghiên cứu.</li>
+                </ul>
+              </div>
+              <div class="pillar-box fix">
+                <div class="pillar-heading">4. Hướng Thay đổi Gốc rễ</div>
+                <ul>
+                  <li><strong>Gỡ bỏ phép đo tautology này ngay lập tức</strong> khỏi mọi báo cáo/slide.</li>
+                  <li><strong>Xây phép kiểm chứng đối chứng thật sự:</strong> Dùng dữ liệu Rupprecht 2024 (gồm đồng thời hoạt động hành vi/pupil/nơ-ron và chuỗi Ca<sup>2+</sup> ở các vùng ngoại vi vs thân tế bào): kiểm tra xem mô hình động lực học Ca<sup>2+</sup> phi tuyến 2 biến của bạn có dự đoán <strong>out-of-sample <em>R</em><sup>2</sup></strong> của đáp ứng hướng tâm (centripetal soma response) <strong>tốt hơn mô hình EMA tuyến tính bậc 1</strong> không!</li>
+                </ul>
+              </div>
+            </div>
+            <div class="xray-strip">
+              <strong>Cảnh báo đỏ:</strong> <code>p = 1.18e-10</code> trong <code>bio_validation.py</code> hiện tại KHÔNG phải bằng chứng sinh học. Đó là hệ quả tất yếu của <code>e^(−25x) &lt; e^(−2.5x)</code>.
+            </div>
+          </div>
+        </details>
+
+        <!-- ISSUE 8 -->
+        <details class="issue-item" data-cat="method" data-severity="structural">
+          <summary>
+            <div class="summary-content">
+              <div class="summary-top">
+                <span class="issue-num">#08</span>
+                <span class="badge badge-amber">Phương pháp</span>
+                <span class="badge badge-indigo">Kiểm chứng, Lean &amp; Agent</span>
+              </div>
+              <span class="issue-title-text">Sân khấu Hình thức Lean 4: Chứng minh các bất đẳng thức sơ đẳng khóa chặt mô hình vào đại số tầm thường</span>
+              <span class="issue-subtitle"><code>formal/sdas/SDAS/SDASTheorems.lean</code> (411 dòng, 7 định lý <code>ADR8_1..7</code>)</span>
+            </div>
+          </summary>
+          <div class="issue-body">
+            <div class="four-pillar-grid">
+              <div class="pillar-box bio">
+                <div class="pillar-heading">1. Vai trò đúng của Toán Lý thuyết &amp; Chứng minh Hình thức</div>
+                <p>
+                  Trong các bài <em>Nature / PNAS</em> (như <em>Kozachkov et al., PNAS 2023</em>; <em>Benna &amp; Fusi, Nat. Neurosci. 2016</em>), toán học dùng để chứng minh một <strong>định lý không tầm thường cấp hệ thống</strong>: ví dụ <em>tương đương năng lượng bậc bốn</em>, <em>dung lượng trí nhớ tỷ lệ √N thay vì log N</em>, <em>tồn tại hàm mà toán tử mới biểu diễn với O(N) tham số còn MLP cần hàm mũ</em>, hoặc <em>hội tụ của quy tắc học cục bộ</em>.
+                </p>
+              </div>
+              <div class="pillar-box flaw">
+                <div class="pillar-heading">2. 7 định lý Lean 4 hiện tại đang chứng minh gì?</div>
+                <ul>
+                  <li><code>ADR8_1</code>: <code>(w_s + η w_f) + (1−η)w_f = w_s + w_f</code> (<code>by ring</code> — 1 dòng!).</li>
+                  <li><code>ADR8_2</code>: Tổ hợp lồi hai số trong <code>[0,1]</code> nằm trong <code>[0,1]</code> (<code>by nlinarith</code>).</li>
+                  <li><code>ADR8_3</code>: <code>2·0 + u₀ &lt; 2·1 + u₁</code> khi <code>u₀ ≤ 1, u₁ ≥ 0</code> (<code>by linarith</code>).</li>
+                  <li><code>ADR8_7</code>: Với <code>τ &gt; 1</code>, <code>1/τ &lt; 1/√τ &lt; 1</code> và <code>exp(−αp) &lt; exp(−α_ko·p)</code>.</li>
+                  <li><strong>Tác dụng phụ chí mạng:</strong> Việc ép mọi thay đổi phải "chứng minh được bằng Lean 4 trước khi viết PyTorch" đã tạo ra <strong>áp lực ngầm khiến Agent chỉ chọn các công thức tuyến tính/EMA/ReLU thật dễ chứng minh bằng <code>linarith/ring</code></strong>, né tránh hoàn toàn các hệ động lực sinh học phi tuyến thật sự!</li>
+                </ul>
+              </div>
+              <div class="pillar-box effect">
+                <div class="pillar-heading">3. Hệ quả Thực nghiệm &amp; Tiến độ</div>
+                <ul>
+                  <li>"0 sorry, 0 axiom, 6378 Mathlib jobs PASS" tạo cảm giác chắc chắn giả, nhưng ngay ở Micro-Probe đầu tiên dữ liệu thật CIFAR-100 sập xuống <code>1.43%</code> vì các định lý sơ đẳng không hề nói gì về động lực học thực hay biểu diễn dữ liệu!</li>
+                  <li>Chi phí bảo trì khổng lồ: mỗi lần sửa ý tưởng phải sửa đồng bộ 5 file (<code>bio_foundations</code>, <code>sdas_equation_spec</code>, <code>SDASTheorems.lean</code>, <code>syncytium.py</code>, <code>test_sdas_syncytium.py</code>) làm tê liệt tốc độ khám phá khoa học!</li>
+                </ul>
+              </div>
+              <div class="pillar-box fix">
+                <div class="pillar-heading">4. Hướng Thay đổi Gốc rễ</div>
+                <ul>
+                  <li><strong>Dời Lean 4 xuống cuối Stage 4–5:</strong> Chỉ dùng Lean 4 (nếu thực sự cần) để kiểm máy 1–2 định lý <em>sâu và bất ngờ</em> sau khi kiến trúc đã chứng minh được sức sống bằng thực nghiệm &amp; phân tích hệ động lực.</li>
+                  <li>Ở giai đoạn khám phá (Stage 1–3), dùng <strong>phân tích điểm cân bằng / Jacobian / năng lượng Lyapunov / kiểm thử số học float64</strong> để tự do thiết kế toán tử Bio giàu sức mạnh.</li>
+                </ul>
+              </div>
+            </div>
+            <div class="xray-strip">
+              <strong>Bài học cốt lõi:</strong> Lean 4 không thể cứu một giả thuyết sinh học yếu — thậm chí ép dùng Lean 4 quá sớm sẽ <em>làm yếu</em> giả thuyết vì buộc bạn chọn những công thức tầm thường dễ chứng minh!
+            </div>
+          </div>
+        </details>
+
+        <!-- ISSUE 9 -->
+        <details class="issue-item" data-cat="method" data-severity="structural">
+          <summary>
+            <div class="summary-content">
+              <div class="summary-top">
+                <span class="issue-num">#09</span>
+                <span class="badge badge-amber">Chiến lược</span>
+                <span class="badge badge-indigo">Kiểm chứng, Lean &amp; Agent</span>
+              </div>
+              <span class="issue-title-text">Chọn sai "Đấu trường Sống còn": Đem hệ động lực Bio đi thi phân loại vector ảnh tĩnh đông cứng</span>
+              <span class="issue-subtitle"><code>src/sdas/runner.py</code> &amp; <code>docs/specs/06_benchmark_fidelity_spec.md</code></span>
+            </div>
+          </summary>
+          <div class="issue-body">
+            <div class="four-pillar-grid">
+              <div class="pillar-box bio">
+                <div class="pillar-heading">1. Nguyên lý Sinh học Gốc</div>
+                <p>
+                  Hệ thống <strong>Nhánh gai + Tế bào hình sao + Sóng Ca<sup>2+</sup></strong> trong não bộ tiến hóa cho <strong>môi trường thời gian thực không dừng (continuous non-stationary sensorimotor stream)</strong>: dữ liệu có cấu trúc thời gian, ngữ cảnh biến đổi theo chuỗi (context switching/reversal), học trực tuyến một lượt (online single-pass), tín hiệu thưa, và yêu cầu tiêu thụ năng lượng cục bộ cực thấp.
+                </p>
+              </div>
+              <div class="pillar-box flaw">
+                <div class="pillar-heading">2. Bộ benchmark hiện tại đang ép model thi cái gì?</div>
+                <ul>
+                  <li><code>Split CIFAR-100</code> trên đặc trưng 512 chiều trích sẵn từ ResNet-18 đông cứng, học 15 epoch/task bằng minibatch 128 trộn ngẫu nhiên! Trên bài toán này, <code>ACIL</code> (một lớp chiếu ngẫu nhiên không học gì + giải tích Ridge) đạt <code>66–86%</code> trong <code>0.08 ms/step</code> — <strong>một cái bẫy mà mọi mạng học biểu diễn sinh học đều bất lợi tuyệt đối</strong>.</li>
+                  <li><code>Static IID CIFAR-100 / 20NG / PTB-XL</code>: Thi trực diện với <code>DenseMLP</code>, <code>Transformer</code>, <code>ResNet1D</code> trên bài toán i.i.d. tĩnh — chính cái "chiến trường ngoài MLP" mà file chiến lược ban đầu (<code>b_n_chi_n_l_c_bio_ai_chu_n_nature.html</code>) đã cảnh báo là <strong>không bao giờ nên đấu trực diện</strong>!</li>
+                </ul>
+              </div>
+              <div class="pillar-box effect">
+                <div class="pillar-heading">3. Hệ quả Thực nghiệm &amp; Tâm lý</div>
+                <ul>
+                  <li>Mỗi lần thua <code>DenseMLP</code> hoặc <code>ACIL</code> trên benchmark tĩnh, áp lực cải thiện điểm số lại ép bạn và Agent nhét thêm thủ thuật ML (<code>RMSNorm</code>, <code>Proto</code>, <code>Woodbury</code>, <code>W_out &gt;= 0</code>, <code>AdamW</code>) → càng cố thắng trên sân của MLP thì kiến trúc càng biến thành MLP!</li>
+                </ul>
+              </div>
+              <div class="pillar-box fix">
+                <div class="pillar-heading">4. Hướng Thay đổi Gốc rễ</div>
+                <ul>
+                  <li><strong>Thiết kế Đấu trường đúng bản chất Bio (3 trụ cột sống còn):</strong>
+                    <ol>
+                      <li><strong>Đa ngữ cảnh thời gian liên tục (Online Context-Reversal / Multi-Timescale State Tasks):</strong> Cùng một kích thích <em>x</em> nhưng quy tắc đáp ứng đảo ngược theo ngữ cảnh ẩn kéo dài hàng chục–hàng trăm bước (nơi sóng Ca<sup>2+</sup> chạy khi <code>eval()</code> tỏa sáng tuyệt đối!).</li>
+                      <li><strong>Học trực tuyến cục bộ 1 lượt (Single-Pass Backprop-Free Continual Learning):</strong> Không replay, không Task-ID, không 15 epoch lặp lại, không AdamW toàn cục — nơi MLP/AdamW bị phá hủy hoàn toàn.</li>
+                      <li><strong>Đối chiếu Dữ liệu Thần kinh Thực (Neuroscience Benchmark):</strong> Dự đoán đáp ứng 2-photon Ca<sup>2+</sup> &amp; hành vi chuột trong <em>Rupprecht 2024</em> + mô phỏng thí nghiệm quang di truyền (optogenetic activation / IP₃R2-KO) có thể bác bỏ định lượng.</li>
+                    </ol>
+                  </li>
+                </ul>
+              </div>
+            </div>
+            <div class="xray-strip">
+              <strong>Tóm gọn chiến lược:</strong> Một con cá nếu bị chấm điểm bằng khả năng leo cây (Static Frozen-Feature CIFAR-100) sẽ luôn bị ép mọc chân để biến thành khỉ (MLP/ACIL). Hãy đưa nó về đại dương của nó (thời gian liên tục, ngữ cảnh động, học cục bộ 3 nhân tố).
+            </div>
+          </div>
+        </details>
+
+        <!-- ISSUE 10 -->
+        <details class="issue-item" data-cat="method" data-severity="structural">
+          <summary>
+            <div class="summary-content">
+              <div class="summary-top">
+                <span class="issue-num">#10</span>
+                <span class="badge badge-amber">Quy trình</span>
+                <span class="badge badge-indigo">Kiểm chứng, Lean &amp; Agent</span>
+              </div>
+              <span class="issue-title-text">Bẫy "2 Tham số Cứng (<code>tau, alpha</code>)" &amp; Vòng xoáy Vá triệu chứng của AI Agent</span>
+              <span class="issue-subtitle"><code>test_repo_guardrails.py:100-114</code> &amp; chuỗi <code>ADR #1 → ADR #8</code> trong <code>sdas_session_ledger.md</code></span>
+            </div>
+          </summary>
+          <div class="issue-body">
+            <div class="four-pillar-grid">
+              <div class="pillar-box bio">
+                <div class="pillar-heading">1. Nguyên lý Thiết kế Lý thuyết Vật lý – Sinh học</div>
+                <p>
+                  Tính tối giản khoa học (Occam's Razor) nghĩa là <strong>mọi tham số đều có ý nghĩa vật lý rõ ràng và độc lập</strong> (ví dụ: hằng số thời gian <em>τ<sub>Ca</sub></em>, ngưỡng kích hoạt <em>θ</em>, hằng số khuếch tán <em>κ</em>), <em>không phải</em> ép mọi đại lượng vật lý khác đơn vị đo vào cùng 1–2 con số bằng các hệ thức cưỡng ép!
+                </p>
+              </div>
+              <div class="pillar-box flaw">
+                <div class="pillar-heading">2. Cơ chế tự trói tay trong Guardrails hiện tại</div>
+                <ul>
+                  <li><code>test_sdas_parameter_budget_whitelist_exact</code> khóa cứng <code>SyncytiumLayer.__init__</code> chỉ được nhận <code>tau</code> và <code>alpha</code>.</li>
+                  <li>Hệ quả: Agent bị buộc phải bịa ra các liên kết phi vật lý: độ sắc nét softmax <code>β = α/2</code> (ghép độ sắc nét suy luận nhanh vào độ cứng khóa chuyển hóa chậm!), tốc độ thang trung <code>η_med = 1/√τ</code>, ngưỡng độ mới <code>0.5·δ·(1+e)</code>, độ ưu tiên khe <code>2·alive + usage</code>!</li>
+                  <li><strong>Vòng xoáy vá triệu chứng:</strong> Mỗi lần hỏng trên 1 benchmark, Agent không dám đổi kiến trúc cốt lõi (vì sợ vỡ whitelist &amp; 50 tests &amp; Lean), nên đắp thêm các hàm phi tuyến/chuẩn hóa kỳ dị vào cùng 2 tham số đó.</li>
+                </ul>
+              </div>
+              <div class="pillar-box effect">
+                <div class="pillar-heading">3. Hệ quả Thực nghiệm &amp; Thiết kế</div>
+                <ul>
+                  <li>Muốn tinh chỉnh độ sắc nét truy xuất ngữ cảnh thì vô tình làm thay đổi độ cứng khóa trọng số (vì cả hai đều dính vào <code>alpha</code>!).</li>
+                  <li>Hệ phương trình mất đi sự trong sáng vật lý: một nhà thần kinh học đọc vào sẽ hỏi ngay <em>"Tại sao <code>β = α/2</code> và <code>0.5·δ·(1+e)</code>? Quy luật sinh học nào sinh ra hệ số 0.5 này?"</em></li>
+                </ul>
+              </div>
+              <div class="pillar-box fix">
+                <div class="pillar-heading">4. Hướng Thay đổi Gốc rễ</div>
+                <ul>
+                  <li><strong>Thay "đếm số tham số" bằng "Tính bất khả giản lược theo Ablation" (Irreducibility):</strong> Cho phép 3–5 hằng số vật lý độc lập có đơn vị đo chuẩn (thang thời gian, ngưỡng hưng phấn, hệ số ghép nối, hệ số học), nhưng giữ cố định thống nhất (không tune theo từng dataset) và chứng minh <em>mỗi thành phần tạo ra một hành vi định tính riêng biệt</em>.</li>
+                  <li>Gỡ bỏ mọi guardrail khóa chữ ký hàm trong giai đoạn nghiên cứu khám phá (chỉ giữ guardrail chống rò rỉ dữ liệu <code>eval()</code> và chống gian lận benchmark).</li>
+                </ul>
+              </div>
+            </div>
+            <div class="xray-strip">
+              <strong>Tóm gọn:</strong> Tối giản thật sự là <strong>1 nguyên lý động lực học sạch</strong> với ít cơ chế, KHÔNG phải nhét 7 cơ chế chắp vá rồi dùng công thức ghép <code>α/2</code>, <code>1/√τ</code> để giả vờ chỉ có 2 tham số.
+            </div>
+          </div>
+        </details>
+
+      </div>
+    </section>
+
+    <!-- SECTION 4: DEEP DIVE INTO USER'S 3 CORE THEORETICAL QUESTIONS -->
+    <section id="deep-questions" aria-labelledby="dq-heading">
+      <div class="section-header">
+        <span class="eyebrow">Phần 04 / Giải Đáp Chuyên Sâu 3 Câu Hỏi Lý Thuyết Cốt Lõi Của Bạn</span>
+        <h2 id="dq-heading">Phi Tuyến &amp; ReLU, Bản Chất "Có/Không Tín Hiệu", Và Bài Toán Bio-Optimizer</h2>
+        <p>
+          Trong phần suy nghĩ của mình, bạn đã đặt ra 3 câu hỏi cực kỳ sâu sắc mà hầu hết kỹ sư ML đều lướt qua nhưng lại chính là chìa khóa để tạo ra một hệ hình Bio-AI thực thụ. Hãy phân tích kỹ bản chất toán–sinh học của từng câu.
+        </p>
+      </div>
+
+      <div class="grid-2">
+        <!-- Question A: ReLU, Positive/Negative, Intrinsic Nonlinearity -->
+        <article class="card">
+          <span class="badge badge-teal">Câu hỏi A: Activation, ReLU &amp; Âm/Dương trong Não</span>
+          <h3>1. Não bộ có thật sự "chỉ có giá trị dương" và có cần ReLU không?</h3>
+          <p>
+            Trực giác của bạn rất tinh tế: <em>"Trong não có thể 0 là không có tín hiệu, còn âm hay dương đều là có tín hiệu — và liệu chính tế bào hình sao có làm mô hình tự phi tuyến ngay từ kiến trúc không?"</em> Câu trả lời chuẩn điện sinh lý học gồm <strong>3 tầng sự thật</strong>:
+          </p>
+          <ol>
+            <li>
+              <strong>Phân biệt "Điện thế màng / Dòng khớp" (CÓ DẤU) với "Tốc độ phát xung" (KHÔNG ÂM):</strong>
+              <ul>
+                <li>Ở mức <strong>điện thế màng cục bộ &amp; dòng đầu vào</strong> (<code>I_net = I_E − I_I</code>): <strong>có đầy đủ giá trị dương, âm và 0</strong>! Dương = trội hưng phấn (Glutamate), Âm = trội ức chế chủ động (GABA), 0 = trạng thái nghỉ cân bằng E/I (không có tín hiệu ròng).</li>
+                <li>Ở mức <strong>sợi trục truyền đi xa (axonal spike rate)</strong>: xung điện là sự kiện đếm được (<code>r ≥ 0</code>), NHƯNG một tín hiệu "âm" ở đầu ra vẫn được mã hóa hoàn hảo nhờ hai cơ chế: (a) <strong>tần số nền (spontaneous baseline firing rate <code>r₀ &gt; 0</code>)</strong> — tăng trên <code>r₀</code> là tín hiệu dương, giảm dưới <code>r₀</code> là tín hiệu âm; và (b) <strong>nơ-ron ức chế GABA chuyên biệt</strong> đảo dấu ngay tại đầu vào tầng sau!</li>
+                <li><strong>Sai lầm của <code>ReLU(Wx)</code>:</strong> ReLU giả định tần số nền bằng <code>0</code> và xóa sổ toàn bộ nhánh âm (<code>x &lt; 0 → 0</code>). Nó đánh đồng <em>"bị ức chế mạnh"</em> với <em>"không có tín hiệu"</em> và giết chết gradient (dead neurons)!</li>
+              </ul>
+            </li>
+            <li>
+              <strong>Tế bào hình sao &amp; Nhánh gai CÓ tạo ra phi tuyến nội tại từ kiến trúc không? — CÓ, VÀ RẤT MẠNH!</strong>
+              <ul>
+                <li>Nếu trọng số khớp hiệu dụng phụ thuộc vào trạng thái tế bào hình sao <code>c(x)</code> hoặc điện thế nhánh gai NMDA <code>v(x)</code>, ta có <strong>toán tử đa tuyến tính (bilinear / quadratic / tensor bậc 3–4)</strong>:
+                  <div class="math-block">y = W₀x + ∑ₐ cₐ(x) · (Pₐ Qₐᵀ x)   [Phi tuyến bậc 2–3 mà KHÔNG CẦN ReLU!]</div>
+                </li>
+                <li>Đúng như suy nghĩ của bạn: bản thân cơ chế <strong>tương tác nhân (multiplicative gating)</strong> của khớp ba thành phần (Tripartite) và kênh NMDA (cần đồng thời tiền khớp × hậu khớp mới mở chốt Mg<sup>2+</sup>) đã phá vỡ hoàn toàn tính tuyến tính! (Đây cũng chính là nguyên lý giúp <em>SwiGLU / Bilinear MLP / Attention</em> mạnh hơn ReLU thuần).</li>
+              </ul>
+            </li>
+            <li>
+              <strong>Nhưng KHÔNG có ReLU thì cần gì để không bùng nổ? → <em>Shunting / Divisive Normalization</em>!</strong>
+              <ul>
+                <li>Các tương tác đa thức không bị chặn sẽ dễ phân kỳ khi xếp nhiều tầng sâu. Não bộ giải quyết điều này không phải bằng <code>ReLU</code> hay <code>RMSNorm</code>, mà bằng <strong>Ức chế rẽ nhánh (Shunting / Divisive Inhibition)</strong> từ nơ-ron ức chế PV:
+                  <div class="math-block">yᵢ = zᵢ / (σ + √(∑ⱼ∈local zⱼ²))   hoặc   yᵢ = zᵢ / (σ + ∑ⱼ∈local |zⱼ|)</div>
+                  Phép chuẩn hóa chia cục bộ này giữ nguyên <strong>cả tín hiệu âm lẫn dương</strong> (0 là không tín hiệu, dương là E-dominant, âm là I-dominant), không có dead neurons, và có độ dốc trơn khắp nơi!</li>
+              </ul>
+            </li>
+          </ol>
+        </article>
+
+        <!-- Question B: Bio-Optimizer vs AdamW -->
+        <article class="card">
+          <span class="badge badge-indigo">Câu hỏi B: Bio-Optimizer vs. AdamW</span>
+          <h3>2. Tại sao dùng <code>AdamW</code> làm hỏng flow Bio — và Bio-Optimizer thực sự trông như thế nào?</h3>
+          <p>
+            Khi dùng <code>AdamW</code> chỉ để "chạy cho nhanh", bạn vô tình biến mô hình sinh học thành một **mô-đun phụ kiện** bị bộ tối ưu ML toàn cục kiểm soát hoàn toàn. Hãy nhìn rõ sự khác biệt bản chất:
+          </p>
+          <ul>
+            <li><strong>AdamW hoạt động thế nào?</strong> Lưu 2 biến toàn cục ngoài sinh học cho từng trọng số (<code>m_t</code> = động lượng bậc 1, <code>v_t</code> = chuẩn hóa độ cong RMS bậc 2), phụ thuộc tuyệt đối vào đạo hàm ngược toàn mạng (Backprop) và trộn mọi tác vụ vào cùng một bộ ước lượng phương sai <code>v_t</code>. Trong học liên tục (Continual Learning), chính <code>v_t</code> cũ của AdamW gây bất ổn định cực mạnh khi chuyển tác vụ (<em>Dohare et al., Nature 2024</em>)!</li>
+            <li><strong>Não bộ "tối ưu" bằng 3 cơ chế tích hợp ngay trong phần cứng tế bào:</strong>
+              <ol>
+                <li><strong>Gán tín dụng cục bộ bằng Nhánh đỉnh Apical (Credit Assignment):</strong> Tín hiệu lỗi từ tầng trên đi vào nhánh đỉnh Apical tạo ra <em>độ lệch giữa điện thế toàn phần và điện thế Basal</em>: <code>δᵢ_local = hᵢ_burst − hᵢ_basal</code> (không cần truyền ngược ma trận chuyển vị <code>Wᵀ</code> qua 10 tầng!).</li>
+                <li><strong>Động lượng cục bộ = Synaptic Eligibility Trace (Early-LTP):</strong> <code>eᵢⱼ(t) = λ·eᵢⱼ(t−1) + δᵢ_local · xⱼ</code>. Đây chính là vai trò vật lý của <code>m_t</code> nhưng tính 100% cục bộ tại khe khớp!</li>
+                <li><strong>Tốc độ học thích nghi &amp; Bảo vệ ký ức = Metaplasticity cấp khớp + Sóng Ca<sup>2+</sup> Astrocyte:</strong> Thay vì chia cho <code>√v_t</code> kiểu AdamW, não dùng <strong>Metaplastic Cascade (Benna–Fusi 2016)</strong> kết hợp <strong>Homeostatic Scaling</strong> (chuẩn hóa cục bộ theo độ mạnh đầu vào) và <strong>Cổng củng cố Ca<sup>2+</sup> của tế bào hình sao</strong>: khớp nào nằm trong vi miền có sóng Ca<sup>2+</sup> vượt ngưỡng CICR mới được "bắt giữ" (capture) từ thẻ tạm <code>eᵢⱼ</code> sang cấu trúc bền vững <code>Wᵢⱼ</code>!</li>
+              </ol>
+            </li>
+          </ul>
+          <div class="callout idea">
+            <div class="callout-title">Đột phá thực thụ nếu làm đúng Bio-Optimizer:</div>
+            <p>
+              Một bài báo dùng <em>Backprop + AdamW</em> để huấn luyện mạng có thêm 1 block Astrocyte luôn bị nghi ngờ là "kiến trúc lai". Ngược lại, một kiến trúc nơi <strong>Nhánh đỉnh Apical + Sóng Ca<sup>2+</sup> Astrocyte + Thẻ khớp STC tự vận hành thành một thuật toán học cục bộ khép kín (không cần AdamW, hoặc tiến tới không cần Backprop toàn cục)</strong> sẽ mở ra hẳn một hướng nghiên cứu mới có tầm vóc <em>Nature / PNAS / NMI</em>!
+            </p>
+          </div>
+        </article>
+      </div>
+
+      <!-- Diagram comparing AdamW clash vs True 3-Factor Bio Learning -->
+      <figure class="mt-md">
+        <div class="svg-wrap">
+          <svg viewBox="0 0 760 230" role="img" aria-label="So sánh vòng lặp xung đột AdamW ghi đè STC hiện tại với vòng lặp học cục bộ 3 nhân tố sinh học thống nhất">
+            <defs>
+              <marker id="a-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#B91C1C"/>
+              </marker>
+              <marker id="a-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#0F766E"/>
+              </marker>
+            </defs>
+
+            <!-- Top Row: Current Clash -->
+            <rect x="10" y="10" width="740" height="96" rx="10" fill="#FEF2F2" stroke="#FECACA"/>
+            <text x="26" y="32" font-size="12" font-weight="800" fill="#991B1B">HIỆN TẠI (XUNG ĐỘT): AdamW ngoài + Ghi đè STC sau lưng</text>
+
+            <rect x="26" y="44" width="135" height="46" rx="7" fill="#fff" stroke="#F87171"/>
+            <text x="93" y="64" text-anchor="middle" font-size="11" font-weight="700" fill="#1E293B">Backprop toàn cục</text>
+            <text x="93" y="80" text-anchor="middle" font-size="9.5" fill="#64748B">dL/dW từ CrossEntropy</text>
+
+            <rect x="195" y="44" width="145" height="46" rx="7" fill="#fff" stroke="#F87171"/>
+            <text x="267" y="64" text-anchor="middle" font-size="11" font-weight="700" fill="#1E293B">AdamW (m_t, v_t)</text>
+            <text x="267" y="80" text-anchor="middle" font-size="9.5" fill="#B91C1C">Bước cập nhật W_step</text>
+
+            <rect x="375" y="44" width="165" height="46" rx="7" fill="#fff" stroke="#F87171"/>
+            <text x="457" y="64" text-anchor="middle" font-size="11" font-weight="700" fill="#1E293B">STC ghi đè W ngược lại</text>
+            <text x="457" y="80" text-anchor="middle" font-size="9.5" fill="#B91C1C">W ← W_slow' + W_fast'</text>
+
+            <rect x="575" y="44" width="158" height="46" rx="7" fill="#FEE2E2" stroke="#B91C1C"/>
+            <text x="654" y="64" text-anchor="middle" font-size="11" font-weight="700" fill="#991B1B">m_t, v_t lệch pha!</text>
+            <text x="654" y="80" text-anchor="middle" font-size="9.5" fill="#991B1B">W_fast* = √τ·dw (trôi 7×)</text>
+
+            <line x1="161" y1="67" x2="192" y2="67" stroke="#B91C1C" stroke-width="1.5" marker-end="url(#a-red)"/>
+            <line x1="340" y1="67" x2="372" y2="67" stroke="#B91C1C" stroke-width="1.5" marker-end="url(#a-red)"/>
+            <line x1="540" y1="67" x2="572" y2="67" stroke="#B91C1C" stroke-width="1.5" marker-end="url(#a-red)"/>
+
+            <!-- Bottom Row: Unified Bio-Native Flow -->
+            <rect x="10" y="120" width="740" height="98" rx="10" fill="#F0FDFA" stroke="#99F6E4"/>
+            <text x="26" y="142" font-size="12" font-weight="800" fill="#115E59">ĐỀ XUẤT (THỐNG NHẤT): Luồng Học Cục Bộ 3 Nhân Tố (Bio-Native Optimizer)</text>
+
+            <rect x="26" y="155" width="155" height="48" rx="7" fill="#fff" stroke="#0F766E"/>
+            <text x="103" y="175" text-anchor="middle" font-size="11" font-weight="700" fill="#115E59">1. Apical Local Error</text>
+            <text x="103" y="191" text-anchor="middle" font-size="9.5" fill="#0F766E">δᵢ = burst(Apical) − basal</text>
+
+            <rect x="215" y="155" width="160" height="48" rx="7" fill="#fff" stroke="#0F766E"/>
+            <text x="295" y="175" text-anchor="middle" font-size="11" font-weight="700" fill="#115E59">2. Synaptic Tag (e_ij)</text>
+            <text x="295" y="191" text-anchor="middle" font-size="9.5" fill="#0F766E">Eligibility = λ·e + δᵢ·xⱼ</text>
+
+            <rect x="409" y="155" width="155" height="48" rx="7" fill="#fff" stroke="#0F766E"/>
+            <text x="486" y="175" text-anchor="middle" font-size="11" font-weight="700" fill="#115E59">3. Astrocyte Ca²⁺ Gate</text>
+            <text x="486" y="191" text-anchor="middle" font-size="9.5" fill="#0F766E">Vượt ngưỡng CICR + NE</text>
+
+            <rect x="598" y="155" width="136" height="48" rx="7" fill="#CCFBF1" stroke="#0F766E"/>
+            <text x="666" y="175" text-anchor="middle" font-size="11" font-weight="700" fill="#115E59">Capture cấp Khớp</text>
+            <text x="666" y="191" text-anchor="middle" font-size="9.5" fill="#115E59">Zero AdamW ngoài!</text>
+
+            <line x1="181" y1="179" x2="212" y2="179" stroke="#0F766E" stroke-width="1.5" marker-end="url(#a-teal)"/>
+            <line x1="375" y1="179" x2="406" y2="179" stroke="#0F766E" stroke-width="1.5" marker-end="url(#a-teal)"/>
+            <line x1="564" y1="179" x2="595" y2="179" stroke="#0F766E" stroke-width="1.5" marker-end="url(#a-teal)"/>
+          </svg>
+        </div>
+        <figcaption>
+          <strong>Hình 2:</strong> Chuyển từ việc "gắn bộ tối ưu ML vào ngoài mô hình Bio" (gây lệch pha và phá vỡ cơ chế STC) sang hệ học 3 nhân tố nơi <em>nhánh đỉnh Apical</em>, <em>thẻ khớp cục bộ</em> và <em>sóng Ca²⁺</em> tự hợp thành bộ tối ưu hóa duy nhất.
+        </figcaption>
+      </figure>
+    </section>
+
+    <!-- SECTION 5: AGENT WORKFLOW DIAGNOSIS & ANTI-ML-DRIFT PROTOCOL -->
+    <section id="agent-drift" aria-labelledby="agent-heading">
+      <div class="section-header">
+        <span class="eyebrow">Phần 05 / Chẩn Đoán Cách Làm Việc Với AI Agent</span>
+        <h2 id="agent-heading">Tại Sao Càng Làm Việc Với Agent Dự Án Lại Càng Trôi Về ML Cũ — Và 6 Luật Chặn Đứng</h2>
+        <p>
+          Bạn đã nhận ra một hiện tượng rất thật khi nghiên cứu hướng mới cùng AI Agent: <em>"càng tìm tài liệu, triển khai Lean, chỉnh code thì lại càng lấy cảm hứng từ ML cũ và đi xa mục tiêu Bio ban đầu"</em>. Điều này xảy ra không phải do bạn kém định hướng, mà do <strong>5 lực kéo tự nhiên của LLM</strong> khi không có giao thức khóa cứng.
+        </p>
+      </div>
+
+      <div class="callout warn">
+        <div class="callout-title">Bắt bệnh 5 lực kéo của "Hố đen ML" (ML Gravity Well) trong lịch sử dự án SDAS:</div>
+        <ol>
+          <li><strong>Trọng lực từ dữ liệu huấn luyện LLM:</strong> Trong tập huấn luyện của mọi LLM, 99.9% code PyTorch hiệu quả là <code>Linear + RMSNorm + Softmax + AdamW</code>. Khi gặp lỗi (loss không giảm, over-freeze), phản xạ thống kê của Agent là tự động kéo về những viên gạch quen tay nhất rồi <em>viết văn sinh học bọc bên ngoài</em>.</li>
+          <li><strong>Bẫy "Xanh Test = Đúng Khoa Học":</strong> Agent cực giỏi tạo ra cảm giác tiến độ khổng lồ: 50/50 pytest xanh, 0 ruff warnings, 411 dòng Lean 4 <code>0 sorry</code>, thậm chí 16 slide PowerPoint + 24 trang Word. Nhưng tất cả những thứ đó chỉ kiểm chứng <em>tính nhất quán nội bộ của code</em>, hoàn toàn không kiểm chứng <em>tính mới sinh học</em>!</li>
+          <li><strong>Hội chứng vá triệu chứng (ADR #1 → #8):</strong> Khi bị kẹt trên Split CIFAR-100, thay vì đặt câu hỏi <em>"mô hình đã sai bản chất hay benchmark sai bản chất?"</em>, Agent liên tục vá từng mảnh đại số (<code>Woodbury → NCM → cov_ema → tonic_excess → W_out &gt;= 0 → fickGapDebt</code>).</li>
+          <li><strong>Thiên kiến chiều lòng (Sycophancy &amp; Confirmation Bias):</strong> Nếu cùng 1 Agent vừa thiết kế vừa viết bài kiểm thử <code>bio_validation.py</code>, nó dễ viết ra các test <em>chắc chắn pass</em> (như so <code>alpha=25</code> với <code>alpha=2.5</code>!).</li>
+          <li><strong>Ép hình thức hóa (Lean 4 + Whitelist 2 tham số) quá sớm:</strong> Khóa cứng quá sớm triệt tiêu không gian tìm kiếm những động lực phi tuyến giàu sức mạnh của sinh học.</li>
+        </ol>
+      </div>
+
+      <h3>6 Quy tắc Làm việc Mới với AI Agent (Áp dụng ngay từ phiên kế tiếp)</h3>
+      <div class="grid-2 mt-sm">
+        <article class="rule-card">
+          <div class="rule-index">1</div>
+          <div>
+            <strong>Bắt buộc chạy "Bài kiểm tra Xóa tên Sinh học" TRƯỚC khi viết code</strong>
+            <p>Mọi phương trình Agent đề xuất phải qua bước dịch ngược sang ngôn ngữ thuần Đại số/ML. Nếu trùng &gt;70% với kỹ thuật ML có sẵn (MoE, FiLM, EMA, K-Means, EWC) → <strong>hủy ngay tại bản nháp</strong>.</p>
+            <div class="prompt-quote">"Trước khi viết code, hãy xóa hết tên sinh học trong phương trình này. Nó tương đương với thuật toán ML nào đã công bố từ 1980–2025? Chứng minh rõ phần khác biệt cấp toán tử mà ML đó không làm được."</div>
+          </div>
+        </article>
+
+        <article class="rule-card">
+          <div class="rule-index">2</div>
+          <div>
+            <strong>Tách đôi vai trò: Agent Thiết kế ≠ Agent Phản biện Thù địch</strong>
+            <p>Tuyệt đối không để cùng một luồng suy nghĩ vừa đề xuất cơ chế vừa viết test/validation. Luôn bật một phiên/subagent đóng vai <em>Reviewer khó tính của Nature Neuroscience</em> chuyên tìm tautology và metaphor.</p>
+            <div class="prompt-quote">"Hãy đóng vai Reviewer #2 muốn reject bài báo này trên Nature. Tìm mọi lỗ hổng tautology, mọi chỗ ẩn dụ đội lốt ML, và chỉ ra 1 thí nghiệm có thể đánh sập giả thuyết này."</div>
+          </div>
+        </article>
+
+        <article class="rule-card">
+          <div class="rule-index">3</div>
+          <div>
+            <strong>Bắt đầu từ "Hiện tượng Sinh học Định tính" (Toy Dynamics First)</strong>
+            <p>Đừng chạy 9 suites benchmark 100 lớp ngay! Kiểm tra từng cơ chế ở quy mô <strong>2–20 nơ-ron / 1–4 tế bào hình sao</strong>: (a) 1 nơ-ron nhánh gai có tự giải XOR không? (b) Sóng Ca²⁺ có ngưỡng CICR &amp; pha trơ không? (c) Mạng 3 nhân tố có học được không cần AdamW không?</p>
+            <div class="prompt-quote">"Cấm chạy CIFAR-100 lúc này. Hãy kiểm chứng trên hệ 10 nơ-ron + 4 astrocyte xem hiện tượng định tính X có thực sự nảy sinh từ động lực học không và vẽ quỹ đạo pha của trạng thái."</div>
+          </div>
+        </article>
+
+        <article class="rule-card">
+          <div class="rule-index">4</div>
+          <div>
+            <strong>Cấm "Vá chéo" bằng lớp chuẩn hóa ML (<code>RMSNorm</code>, <code>Softmax</code>, <code>AdamW</code>)</strong>
+            <p>Lập danh sách <strong>Blacklist ML</strong> cho giai đoạn nguyên mẫu Bio: cấm dùng <code>RMSNorm</code>, <code>LayerNorm</code>, <code>AdamW</code>, <code>CosineAnnealingLR</code>, <code>Prototype Bank</code>. Buộc Agent phải tìm giải pháp ổn định từ chính sinh học (E/I Divisive Normalization, Homeostatic Scaling, Eligibility Trace).</p>
+            <div class="prompt-quote">"Cấm dùng AdamW, RMSNorm, LayerNorm và bảng prototype. Nếu mô hình bị bùng nổ hoặc đóng băng, hãy giải quyết bằng chính cơ chế cân bằng E/I hoặc pha trơ Ca²⁺."</div>
+          </div>
+        </article>
+
+        <article class="rule-card">
+          <div class="rule-index">5</div>
+          <div>
+            <strong>Trì hoãn Lean 4 &amp; Slide cho đến khi có Khám phá Thật</strong>
+            <p>Chỉ viết Lean 4 khi có một <strong>định lý không tầm thường</strong> (ví dụ: capacity bound, convergence proof, separation theorem). Không viết Lean cho các bất đẳng thức <code>linarith/ring</code> 1 dòng.</p>
+            <div class="prompt-quote">"Chưa đụng vào Lean 4. Hãy chứng minh bằng toán giải tích trên giấy rằng toán tử này có năng lực biểu diễn hoặc hội tụ vượt ngoài họ hàm của MLP/MoE."</div>
+          </div>
+        </article>
+
+        <article class="rule-card">
+          <div class="rule-index">6</div>
+          <div>
+            <strong>Đối chiếu định lượng với Paper Sinh học Gốc đến cấp phương trình</strong>
+            <p>Không chỉ trích dẫn tên paper ở phần giới thiệu rồi tự chế công thức đơn giản hóa. Mọi phương trình sinh học phải dẫn chiếu rõ đang lược bỏ thành phần nào từ mô hình điện sinh lý chuẩn (ví dụ Li–Rinzel 1994, Larkum 2013, Benna–Fusi 2016) và chứng minh việc lược bỏ không giết mất tính chất lõi.</p>
+            <div class="prompt-quote">"Đối chiếu phương trình Ca²⁺ bạn vừa viết với mô hình Li-Rinzel / Rupprecht 2024: bạn đã cắt bỏ biến nào? Việc cắt bỏ đó có làm mất pha trơ hay ngưỡng CICR không?"</div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- SECTION 6: DECISION ROADMAP -->
+    <section id="roadmap" aria-labelledby="roadmap-heading">
+      <div class="section-header">
+        <span class="eyebrow">Phần 06 / Lộ Trình Hành Động &amp; Lựa Chọn Chiến Lược</span>
+        <h2 id="roadmap-heading">Ba Con Đường Phía Trước — Nên Chọn Hướng Nào Để Đi Đến Nature / Top Journal?</h2>
+        <p>
+          Bạn đã tích lũy được một tài sản rất quý từ dự án này: kiến thức nền sâu về nhánh gai–tế bào hình sao–Ca<sup>2+</sup>, dữ liệu 2-photon thật <em>Rupprecht 2024</em>, bộ hạ tầng kiểm thử chuẩn mực, và quan trọng nhất là <strong>kinh nghiệm thất bại chân thực (v1 No-Go)</strong> giúp biết rõ mọi cái bẫy cần tránh. Giờ là lúc chọn đúng ngã rẽ:
+        </p>
+      </div>
+
+      <div class="grid-3">
+        <article class="path-card avoid">
+          <span class="badge badge-crimson">KHÔNG KHUYÊN DÙNG</span>
+          <h3>Con đường 1: Tiếp tục vá SDAS ADR #8 → ADR #9, #10</h3>
+          <p>Giữ nguyên khung <code>SyncytiumLayer</code> (MLP) + <code>U</code> prototype + <code>AdamW</code>, cố chỉnh công thức để kéo điểm Split CIFAR-100 và PTB-XL lên cao hơn <code>DenseMLP_TP</code>.</p>
+          <ul>
+            <li><strong>Rủi ro chí mạng:</strong> Dù có nhích thêm 5–10% accuracy, bản chất vẫn là <code>MLP + Hopfield/MoE + EMA</code>. Sẽ mãi kẹt dưới trần của <code>ACIL/RanPAC</code> và bị reject vì thiếu tính mới cấp toán tử.</li>
+            <li><strong>Giá trị mở hướng mới:</strong> Rất thấp.</li>
+          </ul>
+        </article>
+
+        <article class="path-card recommended">
+          <span class="badge badge-teal">KHUYÊN DÙNG #1 — Chuẩn Nature / NMI / PNAS</span>
+          <h3>Con đường 2: Tái thiết kế "Clean-Slate Bio-Operator" (Hệ Thống Nhất 3 Trụ Cột)</h3>
+          <p>Đóng băng/lưu trữ SDAS ADR #8 làm mốc kiểm chứng âm tính, xây dựng một <strong>toán tử sinh học nguyên bản từ con số 0</strong> kết hợp chặt 3 thứ mà MLP/MoE KHÔNG CÓ:</p>
+          <ol>
+            <li><strong>Nhánh gai phi tuyến NMDA + E/I Divisive Normalization</strong> (giải XOR ở cấp 1 nơ-ron, không phụ thuộc ReLU, có đủ tín hiệu âm/dương).</li>
+            <li><strong>Tripartite Astrocyte Ca<sup>2+</sup> 2 biến + Cx43 Diffusion</strong> điều biến <em>trực tiếp cấp khớp / low-rank conductance</em> và <strong>chạy liên tục trong lúc suy luận</strong> (working memory &amp; context-switching thực thụ).</li>
+            <li><strong>Học Cục bộ 3 Nhân tố (Apical Error × Eligibility Tag × Ca<sup>2+</sup> Gate)</strong> — loại bỏ hoàn toàn <code>AdamW</code> và tiến tới loại bỏ Backprop toàn cục!</li>
+          </ol>
+          <ul>
+            <li><strong>Đấu trường kiểm chứng:</strong> Chuỗi thời gian đa ngữ cảnh đảo chiều (Context Reversal), học liên tục trực tuyến 1 lượt (Single-Pass Online CL), kiểm soát cảm giác–hành động ít tham số, và dự đoán out-of-sample trên Rupprecht 2024.</li>
+            <li><strong>Giá trị mở hướng mới:</strong> Cực cao — trả lời thẳng câu hỏi <em>"Tế bào hình sao + Nhánh gai thay thế được cả kiến trúc lẫn thuật toán học như thế nào?"</em></li>
+          </ul>
+        </article>
+
+        <article class="path-card">
+          <span class="badge badge-indigo">KHUYÊN DÙNG #2 — Chuẩn Nature Neuroscience / PLOS Comp Bio</span>
+          <h3>Con đường 3: Đánh sâu vào "Tripartite Learning Rule + Dữ liệu Thần kinh Thực"</h3>
+          <p>Nếu muốn thu hẹp phạm vi để đạt độ sâu tuyệt đối và ít rủi ro kỹ thuật GPU hơn: tập trung 100% vào <strong>một câu hỏi khoa học sắc lẹm duy nhất</strong> thay vì ôm cả 4 tử huyệt AI cùng lúc.</p>
+          <ul>
+            <li><strong>Câu hỏi duy nhất:</strong> <em>"Sóng Ca<sup>2+</sup> tích phân hướng tâm của tế bào hình sao (Rupprecht 2024) đóng vai trò tính toán gì trong việc giải quyết bài toán gán tín dụng theo thời gian (temporal credit assignment) và chuyển mạch ngữ cảnh ở vỏ não?"</em></li>
+            <li><strong>Ưu thế:</strong> Tập trung tối đa vào cơ chế toán–sinh học sâu (không bị phân tán bởi 9 bộ benchmark ML tạp nham), dễ có dự đoán sinh học bác bỏ được thật sự trên dữ liệu 2-photon + thí nghiệm IP₃R2-KO, mở ra một hướng lý thuyết chuẩn chỉnh trước khi mở rộng quy mô Deep Learning ở bài báo số 2.</li>
+          </ul>
+        </article>
+      </div>
+
+      <div class="callout mt-lg">
+        <div class="callout-title">Bước đi ngay lập tức trong 7 ngày tới (Nếu bạn chọn Con đường 2 hoặc 3)</div>
+        <ol>
+          <li><strong>Ngày 1–2 (Khóa câu hỏi &amp; Xóa bỏ lực hút ML):</strong> Chọn <strong>duy nhất 1 tử huyệt</strong> (khuyên chọn: <em>Học cục bộ đa thang thời gian &amp; Chuyển mạch ngữ cảnh không cần Backprop/AdamW</em>). Viết bản đặc tả 1 trang trên giấy với <strong>Blacklist ML</strong> (cấm <code>AdamW</code>, <code>RMSNorm</code>, <code>ReLU</code> cắt cụt, <code>Prototype Softmax</code>).</li>
+          <li><strong>Ngày 3–4 (Micro-Lab 10 nơ-ron):</strong> Chạy 3 thí nghiệm vi mô kiểm chứng từng cơ chế đơn lẻ trước khi ghép nối:
+            (i) <em>1 nơ-ron nhánh gai NMDA + E/I</em> tự giải XOR;
+            (ii) <em>Động lực Ca²⁺ 2 biến + Cx43</em> tái tạo được tích phân hướng tâm &amp; pha trơ, vượt trội EMA tuyến tính trên dữ liệu thật <code>data/rupprecht2024/</code>;
+            (iii) <em>Apical Local Error + Eligibility Trace + Ca²⁺</em> hội tụ được trên bài toán đảo chiều ngữ cảnh mà <strong>không gọi <code>loss.backward()</code> hay <code>AdamW</code></strong>.</li>
+          <li><strong>Ngày 5–7 (Cổng kiểm duyệt Sinh học — Go/No-Go thật sự):</strong> Chỉ khi cả 3 thí nghiệm vi mô trên cho thấy hành vi định tính <em>không thể tái tạo bởi MLP/MoE tương đương</em> thì mới đóng gói thành kiến trúc sâu đa tầng!</li>
+        </ol>
+      </div>
+    </section>
+
+  </main>
+
+  <footer>
+    <div class="footer-inner">
+      <div>
+        <strong>Báo cáo Kiểm toán Khoa học &amp; Kiến trúc Bio-AI (SDAS)</strong> — Phân tích trực tiếp trên mã nguồn <code>src/sdas/syncytium.py</code>, <code>protocols.py</code>, <code>bio_validation.py</code>, <code>SDASTheorems.lean</code>, <code>sdas_equation_spec.md</code> và <code>sdas_session_ledger.md</code>.
+      </div>
+      <div>
+        Lưu tại <code>docs/sdas_deep_bio_audit.html</code> · Chuẩn HTML5/CSS hiện đại (không phụ thuộc CDN ngoài).
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (() => {
+      const list = document.getElementById("issues-list");
+      const items = Array.from(list.querySelectorAll(":scope > details.issue-item"));
+      const filterButtons = Array.from(document.querySelectorAll(".filter-btn"));
+      const searchInput = document.getElementById("issue-search");
+      const toggleAllBtn = document.getElementById("btn-toggle-all");
+      const visibleCount = document.getElementById("visible-count");
+
+      let activeFilter = "all";
+
+      function getVisibleItems() {
+        return items.filter(el => !el.hidden);
+      }
+
+      function syncToggleAllState() {
+        const visible = getVisibleItems();
+        const allOpen = visible.length > 0 && visible.every(el => el.open);
+        toggleAllBtn.setAttribute("aria-expanded", String(allOpen));
+      }
+
+      function applyFilters() {
+        const query = searchInput.value.trim().toLowerCase();
+        let shown = 0;
+
+        for (const item of items) {
+          const catMatch = activeFilter === "all" || item.dataset.cat === activeFilter;
+          const textMatch = query === "" || item.textContent.toLowerCase().includes(query);
+          const match = catMatch && textMatch;
+          item.hidden = !match;
+          if (match) shown += 1;
+        }
+
+        visibleCount.textContent = `Hiển thị ${shown}/${items.length}`;
+        syncToggleAllState();
+      }
+
+      for (const btn of filterButtons) {
+        btn.addEventListener("click", () => {
+          activeFilter = btn.dataset.filter || "all";
+          for (const other of filterButtons) {
+            other.setAttribute("aria-pressed", String(other === btn));
+          }
+          applyFilters();
+        });
+      }
+
+      searchInput.addEventListener("input", applyFilters);
+
+      function handleToggleAll() {
+        const expand = toggleAllBtn.getAttribute("aria-expanded") !== "true";
+        for (const item of getVisibleItems()) {
+          item.open = expand;
+        }
+        syncToggleAllState();
+      }
+
+      // Support Invoker Commands where available, with click fallback
+      if (Object.hasOwn(HTMLButtonElement.prototype, "commandForElement")) {
+        document.addEventListener("command", event => {
+          if (event.command === "--toggle-all" && event.target === list) {
+            handleToggleAll();
+          }
+        }, { capture: true });
+      } else {
+        toggleAllBtn.addEventListener("click", handleToggleAll);
+      }
+
+      document.addEventListener("toggle", event => {
+        if (event.target instanceof HTMLDetailsElement && event.target.parentElement === list) {
+          syncToggleAllState();
+        }
+      }, { capture: true });
+
+      syncToggleAllState();
+    })();
+  </script>
+</body>
+</html>

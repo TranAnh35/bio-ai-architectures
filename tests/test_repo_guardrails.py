@@ -1,31 +1,136 @@
-"""Executable repository guardrails for SDAS (Superposed Dendrite-Astrocyte Syncytium).
+"""Unified Mechanical Repository, Git-First Hygiene & Anti-ML-Drift Guardrails for TDAN.
 
 Mechanically enforces:
-- No versioned duplicate modules (*_v2.py, *_v3.py, ...) under src/.
-- Lean 4 formal proofs under formal/mgdan/ have 0 sorry, 0 admit, 0 custom axioms, and full import coverage.
-- Memory footprint profiling counts auxiliary register_buffer states.
-- 4-axis Pareto & diagnostic metrics contract exists (speed reported as speed_ratio, not hard fail).
-- Frozen `SyncytiumLayer.__init__` parameter whitelist (2 physical params: tau, alpha).
-- Zero host-device sync (.item/.tolist/.cpu/.numpy), zero .data, zero Python loops in hot paths.
-- Zero raw-input x_hat shortcut & bit-exact eval() invariance when targets passed.
-- Context hygiene: GEMINI.md <= 2000 bytes, zero file:/// URLs in docs, clean import boundaries.
+1. Git-First Hygiene:
+   - Single active architecture package in `src/` (`src/tdan/` only — no frozen zombie folders).
+   - Zero versioned or zombie naming (`_v2`, `v2`, `V2`, `_new`, `_old`, `_legacy`, `_backup`, `_tmp`)
+     across BOTH directories and files in `src/`, `tests/`, `docs/`, `scripts/`, `formal/` AND on
+     Python class/function definitions inside `src/`.
+2. Context & Spec Hygiene:
+   - `GEMINI.md <= 2000 bytes`; `AGENTS.md` contains all 6 Anti-ML-Drift & Git-First rules.
+   - Zero local `file:///` URLs in any Markdown file.
+   - `docs/tdan_master_spec.md` has complete `De-Biologization Matrix` (no empty/TODO cells),
+     `Biological Provenance & Reduction Table` (DOI + Fidelity Grade L1/L2/L3), and all 8 Task Gates.
+3. AST Static ML Blacklist Linter on `src/tdan/` (excluding `src/tdan/baselines/`):
+   - Forbids `Adam`, `AdamW`, `RMSprop`, `CosineAnnealingLR`, `OneCycleLR`, `RMSNorm`, `LayerNorm`,
+     `BatchNorm*`, `GroupNorm`, `MultiheadAttention`, `ReLU`/`relu`, `cross_entropy`, `.backward()`,
+     host-device sync (`.item/.tolist/.cpu/.numpy`), and deprecated `.data`.
+4. Anti-Tautology Contract:
+   - Verifies biological validation metrics MUST NOT report false advantage on white-noise or
+     FFT phase-shuffled surrogates (explicitly catching the historical `exp(-25x) < 0.5` bug).
+5. Late-Stage Non-Trivial Lean Guard:
+   - Does NOT require `formal/tdan/` before Task 6; once created, enforces `0 sorry`, `0 admit`,
+     `0 custom axiom`, and rejects trivial 1-2 line `ring`/`linarith` theorems.
 """
 
 from __future__ import annotations
 
 import ast
-import inspect
+import importlib
 import re
-import textwrap
 from pathlib import Path
+from typing import Callable, List
 
 import torch
 
-from src.sdas import diagnostics, protocols
-from src.sdas.baselines_cl import AGEM
-from src.sdas.syncytium import SDASNet, SyncytiumLayer
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
+ACTIVE_ARCH_PKG = "tdan"
+SPEC_PATH = REPO_ROOT / "docs" / "tdan_master_spec.md"
+TDAN_SRC = REPO_ROOT / "src" / ACTIVE_ARCH_PKG
+TDAN_FORMAL = REPO_ROOT / "formal" / ACTIVE_ARCH_PKG
+
+VERSIONED_OR_ZOMBIE_NAME_RE = re.compile(
+    r"(?:(?:^|[_\-])v\d+(?:$|[_\-.])|(?:^|[_\-])(?:new|old|legacy|backup|tmp|copy|archive|frozen)(?:$|[_\-.]))",
+    flags=re.IGNORECASE,
+)
+
+VERSIONED_SYMBOL_RE = re.compile(r"(?:_v\d+|V\d+)$")
+
+FORBIDDEN_ML_SYMBOLS = {
+    "Adam",
+    "AdamW",
+    "RMSprop",
+    "CosineAnnealingLR",
+    "OneCycleLR",
+    "RMSNorm",
+    "LayerNorm",
+    "BatchNorm1d",
+    "BatchNorm2d",
+    "GroupNorm",
+    "MultiheadAttention",
+    "ReLU",
+    "relu",
+    "cross_entropy",
+}
+
+FORBIDDEN_CORE_METHODS = {
+    "backward",
+    "item",
+    "tolist",
+    "cpu",
+    "numpy",
+}
+
+
+def lint_tdan_source(source: str, filename: str = "<memory>") -> List[str]:
+    """Static AST linter enforcing the ML Blacklist, Zero-Sync & Clean Naming rules on `src/tdan/`."""
+    tree = ast.parse(source, filename=filename)
+    violations: List[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if VERSIONED_SYMBOL_RE.search(node.name):
+                violations.append(f"{filename}:{node.lineno}: versioned symbol name '{node.name}' is forbidden")
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in FORBIDDEN_ML_SYMBOLS:
+                    violations.append(f"{filename}:{node.lineno}: forbidden ML import '{alias.name}'")
+        elif isinstance(node, ast.Attribute):
+            if node.attr in FORBIDDEN_ML_SYMBOLS:
+                violations.append(f"{filename}:{node.lineno}: forbidden ML symbol '.{node.attr}'")
+            if node.attr == "data":
+                violations.append(f"{filename}:{node.lineno}: deprecated '.data' tensor access")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_ML_SYMBOLS:
+                violations.append(f"{filename}:{node.lineno}: forbidden ML call '{node.func.id}()'")
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in FORBIDDEN_CORE_METHODS:
+                violations.append(f"{filename}:{node.lineno}: forbidden call '.{node.func.attr}()'")
+
+    return violations
+
+
+def phase_shuffle_1d(signal: torch.Tensor, seed: int = 0) -> torch.Tensor:
+    """Create a phase-randomized surrogate preserving power spectrum while destroying nonlinear dynamics."""
+    gen = torch.Generator(device=signal.device).manual_seed(seed)
+    n = signal.shape[0]
+    fft_vals = torch.fft.rfft(signal, dim=0)
+    phases = torch.rand(fft_vals.shape, generator=gen, device=signal.device, dtype=signal.dtype) * (2.0 * torch.pi)
+    phases[0] = 0.0
+    if n % 2 == 0:
+        phases[-1] = 0.0
+    rotated = fft_vals.abs() * torch.exp(1j * phases)
+    return torch.fft.irfft(rotated, n=n, dim=0)
+
+
+def check_bio_metric_anti_tautology(
+    score_fn: Callable[[torch.Tensor], float],
+    max_allowed_null_score: float = 0.05,
+    n_trials: int = 5,
+) -> tuple[bool, float]:
+    """Verify a biological validation score does NOT falsely claim positive advantage on null data."""
+    scores: List[float] = []
+    for seed in range(n_trials):
+        gen = torch.Generator().manual_seed(1000 + seed)
+        white_noise = torch.randn((240, 16), generator=gen)
+        scores.append(float(score_fn(white_noise)))
+        ar = torch.zeros((240, 16))
+        for t in range(1, 240):
+            ar[t] = 0.85 * ar[t - 1] + 0.15 * white_noise[t]
+        shuf = phase_shuffle_1d(ar, seed=2000 + seed)
+        scores.append(float(score_fn(shuf)))
+
+    mean_null = sum(scores) / len(scores)
+    return (mean_null <= max_allowed_null_score), mean_null
 
 
 def _strip_lean_comments(source: str) -> str:
@@ -33,169 +138,100 @@ def _strip_lean_comments(source: str) -> str:
     return re.sub(r"--.*?$", "", no_block, flags=re.MULTILINE)
 
 
-def test_no_versioned_duplicate_modules_in_src() -> None:
+def lint_lean_non_trivial(source: str, filename: str = "<lean>") -> List[str]:
+    """Verify Lean 4 files have 0 sorry/admit/axiom and reject trivial 1-2 line ring/linarith theorems."""
+    cleaned = _strip_lean_comments(source)
+    violations: List[str] = []
+
+    if re.search(r"\b(sorry|admit)\b", cleaned):
+        violations.append(f"{filename}: contains forbidden sorry/admit")
+    if re.search(r"^\s*axiom\b", cleaned, flags=re.MULTILINE):
+        violations.append(f"{filename}: contains forbidden custom axiom")
+
+    trivial_tactics = {"ring", "linarith", "nlinarith", "norm_num", "rfl", "simp"}
+    thm_pattern = re.compile(
+        r"theorem\s+([A-Za-z0-9_']+).*?:=\s*by\b(.*?)(?=\n(?:theorem|lemma|def|structure|end\b)|\Z)",
+        flags=re.DOTALL,
+    )
+    for match in thm_pattern.finditer(cleaned):
+        name = match.group(1)
+        body_lines = [ln.strip().lstrip("·").strip() for ln in match.group(2).splitlines() if ln.strip()]
+        if len(body_lines) <= 2 and body_lines and all(ln.split()[0] in trivial_tactics for ln in body_lines):
+            violations.append(f"{filename}: theorem '{name}' is trivial ({body_lines}); reserve Lean 4 for deep theorems")
+
+    return violations
+
+
+def _extract_markdown_table_rows(md_text: str, section_heading: str) -> List[List[str]]:
+    idx = md_text.find(section_heading)
+    assert idx != -1, f"Missing required section '{section_heading}'"
+    sub = md_text[idx + len(section_heading) :]
+    next_sec = re.search(r"\n##\s+", sub)
+    if next_sec:
+        sub = sub[: next_sec.start()]
+
+    rows: List[List[str]] = []
+    for line in sub.splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        cells = [c.strip() for c in re.split(r"(?<!\\)\|", s.strip("|"))]
+        if all(re.fullmatch(r":?-+:?", c) for c in cells):
+            continue
+        rows.append(cells)
+    return rows
+
+
+def test_no_versioned_or_zombie_names_repo_wide() -> None:
+    """Forbid *_v2 / v2 / _new / _old / _legacy / _backup / _tmp on ALL directories & files."""
+    checked_roots = [REPO_ROOT / d for d in ("src", "tests", "docs", "scripts", "formal")]
+    offenders: List[str] = []
+    for root in checked_roots:
+        if not root.is_dir():
+            continue
+        for p in sorted(root.rglob("*")):
+            if any(part in {"__pycache__", ".lake"} for part in p.parts):
+                continue
+            if VERSIONED_OR_ZOMBIE_NAME_RE.search(p.name):
+                offenders.append(str(p.relative_to(REPO_ROOT)))
+    assert not offenders, f"Versioned or zombie file/directory names forbidden (use Git instead): {offenders}"
+
+
+def test_single_active_architecture_in_src() -> None:
+    """Enforce single active architecture in `src/` (retired architectures live in Git history, not frozen folders)."""
     src_dir = REPO_ROOT / "src"
     assert src_dir.is_dir()
-    offenders = [
-        str(p.relative_to(REPO_ROOT))
-        for p in src_dir.rglob("*.py")
-        if "__pycache__" not in p.parts and re.search(r"_v\d+\.py$", p.name, flags=re.IGNORECASE)
-    ]
-    assert not offenders, f"Versioned duplicate modules found in src/: {offenders}"
+    top_packages = sorted(
+        p.name for p in src_dir.iterdir() if p.is_dir() and p.name != "__pycache__" and not p.name.startswith(".")
+    )
+    assert top_packages == [ACTIVE_ARCH_PKG], (
+        f"Expected single active architecture ['{ACTIVE_ARCH_PKG}'] in src/, found {top_packages}. "
+        "Retire obsolete architectures via Git instead of leaving frozen folders."
+    )
 
 
-def test_lean4_sdas_theorems_zero_sorry_zero_axioms_and_imported() -> None:
-    formal_root = REPO_ROOT / "formal" / "sdas"
-    lakefile = (formal_root / "lakefile.toml").read_text(encoding="utf-8")
-    assert 'name = "mathlib"' in lakefile
+def test_agents_gemini_and_docs_hygiene() -> None:
+    gemini_path = REPO_ROOT / "GEMINI.md"
+    agents_path = REPO_ROOT / "AGENTS.md"
+    assert gemini_path.is_file()
+    assert agents_path.is_file()
+    assert gemini_path.stat().st_size <= 2000, f"GEMINI.md exceeds 2000-byte cap: {gemini_path.stat().st_size}"
 
-    root_lean = formal_root / "SDAS.lean"
-    mod_dir = formal_root / "SDAS"
-    lean_files = [root_lean] + sorted(mod_dir.glob("*.lean"))
-    assert (mod_dir / "Basic.lean").is_file()
-    assert (mod_dir / "SDASTheorems.lean").is_file()
-
-    for lf in lean_files:
-        cleaned = _strip_lean_comments(lf.read_text(encoding="utf-8"))
-        rel = str(lf.relative_to(REPO_ROOT))
-        assert not re.search(r"\b(sorry|admit)\b", cleaned), f"Lean sorry/admit found in {rel}"
-        assert not re.search(r"^\s*axiom\b", cleaned, flags=re.MULTILINE), f"Custom axiom found in {rel}"
-
-    root_text = _strip_lean_comments(root_lean.read_text(encoding="utf-8"))
-    for lf in sorted(mod_dir.glob("*.lean")):
-        assert f"import SDAS.{lf.stem}" in root_text, f"SDAS.{lf.stem} missing from SDAS.lean"
-
-
-def test_auxiliary_buffers_included_in_memory_footprint() -> None:
-    net = SDASNet(d_in=32, d_model=32, d_out=8, num_layers=2, num_astrocytes=8)
-    opt = torch.optim.SGD(net.parameters(), lr=1e-2)
-    mem = diagnostics.compute_total_memory_kb(net, opt)
-    assert mem["buffers_kb"] > 0.0
-    assert abs(mem["total_kb"] - (mem["weights_kb"] + mem["buffers_kb"] + mem["opt_and_grad_kb"])) < 1e-6
-
-
-def test_pareto_and_diagnostics_contract() -> None:
-    for fn_name in (
-        "compute_dormant_ratio",
-        "compute_effective_rank",
-        "compute_total_memory_kb",
-        "compute_ci95",
-        "welch_t_test_pvalue",
-        "audit_benchmark_run",
-        "evaluate_gates",
+    agents_txt = agents_path.read_text(encoding="utf-8")
+    for required in (
+        "Single Active Architecture",
+        "De-Biologization",
+        "Anti-Tautology",
+        "Micro-Lab",
+        "ML Blacklist",
+        "Lean 4",
+        "Provenance",
+        "src/tdan/",
     ):
-        assert callable(getattr(diagnostics, fn_name, None))
+        assert required in agents_txt, f"AGENTS.md missing required protocol term: '{required}'"
 
-    proto_src = (REPO_ROOT / "src" / "sdas" / "protocols.py").read_text(encoding="utf-8")
-    for k in ("ms_per_step", "total_mem_kb", "eff_synops", "dormant_ratio", "effective_rank", "audit_stamp"):
-        assert k in proto_src
-
-
-def test_always_loaded_rules_size_budget() -> None:
-    gemini_md = REPO_ROOT / "GEMINI.md"
-    assert gemini_md.is_file()
-    assert gemini_md.stat().st_size <= 2000
-
-
-def test_sdas_parameter_budget_whitelist_exact() -> None:
-    expected = {
-        "self",
-        "d_in",
-        "d_out",
-        "num_astrocytes",
-        "is_output",
-        "tau",
-        "alpha",
-        "use_modulation",
-        "use_interlaminar",
-    }
-    actual = set(inspect.signature(SyncytiumLayer.__init__).parameters.keys())
-    assert actual == expected, f"SyncytiumLayer.__init__ drifted from frozen whitelist: {actual ^ expected}"
-
-
-def test_sdas_hot_path_zero_sync_zero_legacy_zero_loops() -> None:
-    forbidden_syncs = {"item", "tolist", "cpu", "numpy"}
-    for fn in (
-        SyncytiumLayer.forward,
-        SyncytiumLayer.post_backward_gate,
-        SyncytiumLayer.post_step_update,
-        SDASNet.forward,
-        SDASNet.compute_task_loss,
-        protocols._train_step,
-        AGEM.post_backward_gate,
-    ):
-        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
-        sync_calls = [
-            (node.lineno, node.func.attr)
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in forbidden_syncs
-        ]
-        assert not sync_calls, f"Forbidden host-device sync in {fn.__qualname__}: {sync_calls}"
-        if fn in (SyncytiumLayer.forward, SyncytiumLayer.post_backward_gate, SyncytiumLayer.post_step_update):
-            for_loops = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.For)]
-            assert not for_loops, f"Unvectorized Python for-loop in {fn.__qualname__}: {for_loops}"
-
-    src_path = REPO_ROOT / "src" / "sdas" / "syncytium.py"
-    tree = ast.parse(src_path.read_text(encoding="utf-8"))
-    legacy_hits = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr == "data"]
-    assert not legacy_hits, f"Deprecated .data access in src/sdas/syncytium.py at lines {legacy_hits}"
-
-
-def test_sdas_zero_shortcut_and_eval_invariance() -> None:
-    torch.manual_seed(11)
-    net = SDASNet(d_in=16, d_model=24, d_out=6, num_layers=2, num_astrocytes=4)
-    for mod in net.modules():
-        assert not hasattr(mod, "G_gram"), "SDASNet must not contain Ridge G_gram shortcut"
-
-    net.train()
-    _ = net.compute_task_loss(net(torch.randn(5, 16)), torch.tensor([0, 1, 2, 3, 4]))
-    assert net._has_proto is True
-
-    net.eval()
-    x = torch.randn(5, 16)
-    fake_y = torch.tensor([0, 1, 2, 3, 4])
-    u0 = [layer.U.clone() for layer in net.layers]
-    a0 = [layer.a.clone() for layer in net.layers]
-    p0, pc0, cov0 = net.proto.clone(), net.proto_count.clone(), net.cov_ema.clone()
-    with torch.no_grad():
-        assert torch.equal(net(x), net(x, targets=fake_y))
-    for layer, u_prev, a_prev in zip(net.layers, u0, a0):
-        assert torch.equal(layer.U, u_prev) and torch.equal(layer.a, a_prev)
-    assert torch.equal(net.proto, p0) and torch.equal(net.proto_count, pc0) and torch.equal(net.cov_ema, cov0)
-
-    with torch.no_grad():
-        net.layers[0].W.zero_()
-        assert torch.equal(net(x), torch.zeros(5, 6))
-
-
-def test_architecture_import_boundaries() -> None:
-    pkg = REPO_ROOT / "src" / "sdas"
-
-    def _imported_modules(py_file: Path) -> set[str]:
-        tree = ast.parse(py_file.read_text(encoding="utf-8"))
-        mods: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                mods.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                mods.add(node.module)
-        return mods
-
-    sync_imports = _imported_modules(pkg / "syncytium.py")
-    for forbidden in ("datasets", "protocols", "runner"):
-        assert not any(forbidden in m for m in sync_imports)
-
-    for base_file in sorted(pkg.glob("baselines_*.py")):
-        b_imports = _imported_modules(base_file)
-        for forbidden in ("syncytium", "runner"):
-            assert not any(forbidden in m for m in b_imports)
-
-
-def test_docs_hygiene_no_file_urls_or_ci_traps() -> None:
     md_paths = (
-        [REPO_ROOT / "README.md", REPO_ROOT / "formal" / "sdas" / "README.md"]
+        [REPO_ROOT / "README.md", gemini_path, agents_path]
         + sorted((REPO_ROOT / "docs").rglob("*.md"))
         + sorted((REPO_ROOT / ".agents" / "skills").rglob("*.md"))
     )
@@ -207,11 +243,116 @@ def test_docs_hygiene_no_file_urls_or_ci_traps() -> None:
         assert "research/<candidate>/gate_decisions.md" not in txt
 
 
-def test_evaluate_gates_reports_speed_ratio_without_hard_speed_fail() -> None:
-    res_slow = diagnostics.evaluate_gates(0.70, 0.70, 20.0, 2.0, {"astro": 0.05})
-    assert res_slow["gate1_pass"] is True and res_slow["gate2_pass"] is True
-    assert res_slow["failures"] == []
-    assert abs(float(res_slow["speed_ratio"]) - 10.0) < 1e-6
+def test_tdan_master_spec_debiologization_provenance_and_gates() -> None:
+    assert SPEC_PATH.is_file(), "Missing TDAN master specification docs/tdan_master_spec.md"
+    txt = SPEC_PATH.read_text(encoding="utf-8")
 
-    res_low_acc = diagnostics.evaluate_gates(0.65, 0.70, 1.0, 2.0, {"astro": 0.05})
-    assert res_low_acc["gate1_pass"] is False
+    # 1. De-Biologization Matrix (Principle 1)
+    debio_rows = _extract_markdown_table_rows(txt, "## 2. De-Biologization Matrix")
+    assert len(debio_rows) >= 6, "De-Biologization Matrix must have header + >= 5 operator rows"
+    for row in debio_rows[1:]:
+        assert len(row) == 4
+        for cell in row:
+            assert cell and not re.search(r"\b(TODO|TBD)\b", cell, flags=re.IGNORECASE)
+
+    # 2. Biological Provenance & Reduction Table (Principle 6)
+    prov_rows = _extract_markdown_table_rows(txt, "## 3. Biological Provenance & Reduction Table")
+    assert len(prov_rows) >= 5, "Provenance Table must have header + >= 4 biological operators"
+    for row in prov_rows[1:]:
+        assert len(row) == 6
+        assert "10." in row[1], f"Missing DOI in Biological Provenance row: {row[0]}"
+        assert re.search(r"\bL[123]\b", row[5]), f"Missing Fidelity Grade (L1/L2/L3) in row: {row[0]}"
+
+    # 3. All 8 tasks (Task 0 .. Task 7) have explicit Go/No-Go Gate criteria
+    for task_num in range(8):
+        assert f"### Task {task_num} —" in txt, f"Missing Task {task_num} section in master spec"
+        assert f"Gate {task_num}" in txt, f"Missing Gate {task_num} acceptance criteria in master spec"
+
+
+def test_ml_blacklist_ast_linter_self_test_and_tdan_scan() -> None:
+    bad_snippets = [
+        "import torch\nopt = torch.optim.AdamW(params, lr=1e-3)\n",
+        "from torch.nn import LayerNorm\nn = LayerNorm(16)\n",
+        "import torch.nn.functional as F\ny = F.relu(x)\n",
+        "loss.backward()\n",
+        "val = tensor.item()\n",
+        "w.data.copy_(z)\n",
+        "class AstrocyteV2:\n    pass\n",
+        "def update_ca_v3(x):\n    return x\n",
+    ]
+    for idx, bad in enumerate(bad_snippets):
+        errs = lint_tdan_source(bad, filename=f"bad_{idx}.py")
+        assert errs, f"AST linter failed to catch violation in bad_{idx}.py"
+
+    clean_bio = (
+        "import torch\n"
+        "def ei_divisive_norm(v: torch.Tensor, sigma: float = 1e-2) -> torch.Tensor:\n"
+        "    denom = sigma + torch.sqrt((v * v).mean(dim=-1, keepdim=True) + 1e-8)\n"
+        "    return v / denom\n"
+    )
+    assert lint_tdan_source(clean_bio, filename="clean_bio.py") == []
+
+    assert TDAN_SRC.is_dir(), "Active package src/tdan/ must exist"
+    all_violations: List[str] = []
+    for py_file in sorted(TDAN_SRC.rglob("*.py")):
+        if "__pycache__" in py_file.parts or "baselines" in py_file.parts:
+            continue
+        rel = str(py_file.relative_to(REPO_ROOT))
+        all_violations.extend(lint_tdan_source(py_file.read_text(encoding="utf-8"), filename=rel))
+    assert not all_violations, "ML Blacklist / Naming violations in src/tdan/:\n" + "\n".join(all_violations)
+
+
+def test_anti_tautology_contract_catches_tautology_and_accepts_honest_metric() -> None:
+    def tautological_metric(traces: torch.Tensor) -> float:
+        e_mag = traces.abs().mean(dim=0)
+        e_tilde = torch.clamp(e_mag - e_mag.mean(), min=0.0)
+        locked_intact = (torch.exp(-25.0 * e_tilde) < 0.5).float().mean().item()
+        locked_ko = (torch.exp(-2.5 * e_tilde) < 0.5).float().mean().item()
+        return locked_intact - locked_ko
+
+    passed_bad, null_score_bad = check_bio_metric_anti_tautology(tautological_metric)
+    assert not passed_bad, f"Anti-tautology guard failed to reject tautology (null_score={null_score_bad:.3f})"
+
+    def honest_oos_gain(traces: torch.Tensor) -> float:
+        y_true = traces[1:, 0]
+        y_pred_bio = 0.5 * traces[:-1, 0] + 0.5 * traces[:-1, 1]
+        y_pred_base = 0.85 * traces[:-1, 0]
+        mse_bio = float(((y_true - y_pred_bio) ** 2).mean().item())
+        mse_base = float(((y_true - y_pred_base) ** 2).mean().item())
+        var_y = float(((y_true - y_true.mean()) ** 2).mean().item()) + 1e-8
+        return (1.0 - mse_bio / var_y) - (1.0 - mse_base / var_y)
+
+    passed_good, null_score_good = check_bio_metric_anti_tautology(honest_oos_gain)
+    assert passed_good, f"Honest OOS gain wrongly flagged as tautological (null_score={null_score_good:.3f})"
+
+    bio_val = TDAN_SRC / "bio_validation.py"
+    if bio_val.is_file():
+        mod = importlib.import_module("src.tdan.bio_validation")
+        assert hasattr(mod, "evaluate_out_of_sample_gain"), "bio_validation must expose evaluate_out_of_sample_gain"
+        ok, null_val = check_bio_metric_anti_tautology(mod.evaluate_out_of_sample_gain)
+        assert ok, f"src/tdan/bio_validation.py FAILED anti-tautology check (null_gain={null_val:.4f})"
+
+
+def test_late_stage_lean_anti_triviality_guard() -> None:
+    trivial_lean = "theorem TrivialAdd (a b : ℝ) : a + b = b + a := by\n  ring\n"
+    assert lint_lean_non_trivial(trivial_lean, "Trivial.lean")
+
+    sorry_lean = "theorem DeepThm (x : ℝ) : x = x := by\n  sorry\n"
+    assert lint_lean_non_trivial(sorry_lean, "Sorry.lean")
+
+    deep_lean = (
+        "theorem DeepEnergyDecay (c : ℝ) (hc : 0 < c) : c ^ 2 > 0 := by\n"
+        "  have h1 : 0 < c * c := mul_pos hc hc\n"
+        "  have h2 : c ^ 2 = c * c := sq c\n"
+        "  rw [h2]\n"
+        "  exact h1\n"
+    )
+    assert lint_lean_non_trivial(deep_lean, "Deep.lean") == []
+
+    if TDAN_FORMAL.is_dir():
+        errs: List[str] = []
+        for lf in sorted(TDAN_FORMAL.rglob("*.lean")):
+            if ".lake" in lf.parts:
+                continue
+            errs.extend(lint_lean_non_trivial(lf.read_text(encoding="utf-8"), str(lf.relative_to(REPO_ROOT))))
+        assert not errs, "Lean 4 TDAN anti-triviality/hygiene errors:\n" + "\n".join(errs)

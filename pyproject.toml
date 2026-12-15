@@ -1,7 +1,7 @@
 [project]
 name = "bio-ai-research"
 version = "0.1.0"
-description = "Bio-AI architectures research workspace (MGDAN) — Lean-4-first, anti-metaphor, Pareto-4 evaluation"
+description = "Bio-AI architectures research workspace — TDAN (Tripartite Dendrite-Astrocyte Network)"
 requires-python = ">=3.11"
 dependencies = [
     "torch>=2.14",

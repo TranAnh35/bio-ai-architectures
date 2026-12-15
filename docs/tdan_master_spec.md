@@ -1,0 +1,237 @@
+# Đặc Tả Triển Khai Kiến Trúc TDAN (`src/tdan/`)
+**Tripartite Dendrite–Astrocyte Network với Động Lực Ca²⁺ Hưng Phấn & Học Cục Bộ 3 Nhân Tố**
+
+> **Trạng thái:** `TASK 0 — SPEC & GUARDRAILS FROZEN (READY FOR TASK 1 MICRO-LAB)`  
+> **Quản lý phiên bản:** Kiến trúc sạch duy nhất trong `src/tdan/`. Mọi nghiên cứu/kiến trúc trước đó (`MGDAN`, `SDAS`) được lưu trong lịch sử Git/GitHub, không giữ thư mục đóng băng trong working tree và tuyệt đối không đặt hậu tố phiên bản (`_v2`, `_new`, `_old`) cho file/thư mục/class.  
+> **Quy ước chống trôi:** Mọi task phải tuân thủ 6 nguyên tắc trong `AGENTS.md` và vượt qua **Go/No-Go Gate** cứng trước khi mở khóa task tiếp theo. **Cấm sửa tiêu chí Pass/Fail sau khi đã chạy thực nghiệm.**
+
+---
+
+## 1. Tuyên Ngôn Kiến Trúc & Ranh Giới Tuyệt Đối Với MLP / MoE
+
+### 1.1 Mục tiêu Khoa học (Đánh đúng 1 cụm tử huyệt liên kết)
+Thay vì đánh dàn trải trên các benchmark ảnh tĩnh đông cứng (nơi MLP + `AdamW` hoặc `ACIL` Ridge thống trị do Hardware Lottery), **TDAN (`src/tdan/`)** tập trung giải quyết bài toán nền tảng mà **cả MLP, MoE lẫn Backprop+AdamW đều bế tắc về cấu trúc**:
+
+> **Làm thế nào một mạng sinh học nhỏ gọn thực hiện được (1) tính toán phi tuyến bậc cao ngay trong từng nơ-ron, (2) tích hợp và chuyển mạch ngữ cảnh đa thang thời gian liên tục ngay cả khi suy luận (`eval()`), và (3) học trực tuyến cục bộ có độ trễ phần thưởng / chống quên mà KHÔNG CẦN `AdamW` hay Backpropagation toàn cục?**
+
+### 1.2 Ba Trụ Cột Toán Tử Cốt Lõi (Không thể giản lược về MLP/MoE)
+
+#### Trụ cột 1 — Nơ-ron Nhánh Gai NMDA + Cân bằng E/I Divisive Normalization (Zero ReLU, Có đủ tín hiệu Âm/Dương)
+Mỗi nơ-ron hình tháp $i \in \{1, \dots, H\}$ sở hữu **$K$ nhánh gai Basal độc lập** kết nối thưa vào các cụm đầu vào $\mathcal{B}_{ik}$ (mặt nạ giải phẫu cố định hoặc tái nối bởi MEGF10) và **1 khoang đỉnh Apical** riêng biệt:
+
+1. **Tích hợp cục bộ & Phi tuyến NMDA cấp nhánh gai (Bậc 2–3 nội tại):**
+   $$a_{ik}(t) = \sum_{j \in \mathcal{B}_{ik}} W^{\text{eff}}_{ikj}(t)\, x_j(t), \qquad d_{ik}(t) = a_{ik}(t) \cdot \sigma\!\big(\beta_d (|a_{ik}(t)| - \theta_d)\big) \quad \text{hoặc} \quad d_{ik}(t) = \big(w^{(1)\top}_{ik} x_{\mathcal{B}_{ik}}\big)\cdot \sigma\!\big(\beta_d\, w^{(2)\top}_{ik} x_{\mathcal{B}_{ik}}\big)$$
+   *(Tương tác nhân NMDA mở chốt Mg²⁺ nội tại ngay trên nhánh cho phép **1 nơ-ron đơn lẻ giải được hàm XOR**, và bảo toàn hoàn toàn dấu âm/dương thay vì cắt cụt bằng `ReLU`.)*
+2. **Tích hợp thân tế bào (Basal Soma) & Ức chế chia cục bộ E/I (Shunting / Divisive Normalization, *Carandini & Heeger 2012*):**
+   $$v_i^{\text{basal}}(t) = \sum_{k=1}^{K} d_{ik}(t), \qquad r_i^{\text{basal}}(t) = \frac{v_i^{\text{basal}}(t)}{\sigma_0 + \sqrt{\frac{1}{|N(i)|}\sum_{j \in N(i)} \big(v_j^{\text{basal}}(t)\big)^2}}$$
+   *(Trạng thái `0` = cân bằng E/I im lặng; `> 0` = trội hưng phấn Glutamate; `< 0` = trội ức chế GABA; không chết nơ-ron, không cần `RMSNorm`/`LayerNorm`.)*
+3. **Khoang đỉnh Apical (Phân tách Suy luận vs. Dạy học / Ngữ cảnh top-down):**
+   $$v_i^{\text{soma}}(t) = v_i^{\text{basal}}(t) + \lambda_{\text{ap}} \, u_i^{\text{apical}}(t)$$
+   Trong đó $u_i^{\text{apical}}(t)$ mang phản hồi top-down có trễ thời gian ($t-1 \to t$) khi suy luận, và mang tín hiệu mục tiêu/lỗi cục bộ từ tầng trên trong pha học (nudged/burst phase).
+
+#### Trụ cột 2 — Tế Bào Hình Sao Ca²⁺ 2 Biến Hưng Phấn + Khuếch Tán Connexin-43 + Điều Biến Cấp Khớp (Chạy CẢ LÚC `eval()`)
+Đặt $A$ tế bào hình sao trên đồ thị không gian thưa (lưới 1D vòng hoặc 2D torus, mỗi nút nối 2–4 láng giềng qua ma trận Laplacian thưa $L_{\text{Cx43}}$). Mỗi tế bào hình sao $a$ bao phủ một lãnh thổ các **nhánh gai/khớp thần kinh** $\mathcal{T}_a$:
+
+1. **Tích phân vi miền (Microdomain Glutamate Sensing):**
+   $$I_a^{\text{micro}}(t) = \frac{1}{|\mathcal{T}_a|} \sum_{(i,k) \in \mathcal{T}_a} |d_{ik}(t)|$$
+2. **Hệ động lực Ca²⁺ 2 biến giản lược từ Li–Rinzel (1994) & Rupprecht (2024):**
+   $$c_a(t+1) = \text{clip}_{\ge 0}\!\left(c_a(t) + \Delta t \left[ -v_{\text{serca}} \frac{c_a(t)^2}{K_s^2 + c_a(t)^2} + \big(1 - r_a(t)\big)\cdot \sigma\!\Big(g_{\text{cicr}}\big(I_a^{\text{micro}}(t) + \kappa_{\text{NE}}\,\text{surp}(t) - \theta_{\text{cicr}}\big)\Big) - \kappa_{\text{gap}} (L_{\text{Cx43}}\, c(t))_a \right]\right)$$
+   $$r_a(t+1) = r_a(t) + \frac{\Delta t}{\tau_{\text{ref}}}\big(c_a(t) - r_a(t)\big)$$
+   - **Đặc tính bắt buộc (chứng minh trong Micro-Lab 2):** (i) Lọc nhiễu dưới ngưỡng $\theta_{\text{cicr}}$ nhờ bơm Hill SERCA, (ii) Bùng nổ CICR khi tích lũy đủ, (iii) Biến bất hoạt $r_a$ tạo **pha trơ** tự kéo sóng về nền chống khóa cứng, (iv) Sóng lan sang láng giềng qua $L_{\text{Cx43}}$ với vận tốc hữu hạn, (v) **Chạy liên tục trong cả `train()` và `eval()` với $\text{surp}(t)$ không dùng nhãn!**
+3. **Điều biến Cấp Khớp Ba Thành Phần (Tripartite Conductance Modulation — KHÔNG phải FiLM/MoE mức nơ-ron):**
+   $$W^{\text{eff}}_{ikj}(t) = W^{\text{struct}}_{ikj} + \psi\big(c_{a(i,k)}(t)\big) \cdot W^{\text{mod}}_{ikj}$$
+   Trong đó $\psi(c) = \tanh(\alpha_c \cdot \max(0, c - c_{\text{base}}))$ (hoặc dạng 2 chiều có cả D-serine dương và Adenosine âm). Mỗi tế bào hình sao điều biến trực tiếp **độ dẫn nhánh/khớp** bên trong lãnh thổ $\mathcal{T}_a$, tạo **tương tác bậc 3–4** thực thụ theo thời gian thực.
+
+#### Trụ cột 3 — Quy Tắc Học Cục Bộ 3 Nhân Tố (Bio-Native Optimizer — ZERO `AdamW`, ZERO Global Backprop)
+Kiến trúc và thuật toán tối ưu hóa hợp nhất thành 1 hệ phương trình duy nhất:
+
+1. **Sai số cục bộ tại khoang Apical (Dendritic Credit Assignment, *Sacramento 2018; Payeur Nat. Neurosci. 2021*):**
+   $$\delta_i^{\text{local}}(t) = r_i^{\text{soma}}(t) - r_i^{\text{basal}}(t)$$
+   (Ở tầng cuối, $u^{\text{apical}}$ nhận tín hiệu sai lệch mục tiêu trực tiếp $y - \hat{y}$; ở các tầng ẩn, $u^{\text{apical},(l)} = B^{(l)} \delta^{\text{local},(l+1)}$ qua đường phản hồi đỉnh cục bộ — **zero `loss.backward()`!**)
+2. **Thẻ Khớp Thần Kinh Cục Bộ (Early-LTP Eligibility Trace, cấp khớp $(i,k,j)$):**
+   $$e_{ikj}(t) = (1 - \lambda_e)\, e_{ikj}(t-1) + \delta_i^{\text{local}}(t) \cdot \frac{\partial d_{ik}}{\partial a_{ik}}(t) \cdot x_j(t)$$
+3. **Củng Cố Có Cổng Ca²⁺ + Metaplasticity 2 Chiều + Homeostatic Scaling (Late-LTP Capture):**
+   $$\Delta W^{\text{struct}}_{ikj}(t) = \eta_w \cdot \Phi_{\text{cap}}\!\big(c_{a(i,k)}(t)\big) \cdot \frac{e_{ikj}(t)}{1 + \gamma_m \big(W^{\text{struct}}_{ikj}\big)^2} - \eta_{\text{homeo}} \big(\|W^{\text{struct}}_{ik}\|_2^2 - \rho_0\big) W^{\text{struct}}_{ikj}$$
+   - Khớp yếu trong lãnh thổ có thể được tinh lọc và mọc lại bằng **MEGF10 Synaptic Rewiring** trên chính ma trận thưa $W^{\text{struct}}$ (Task 5).
+   - **Không tồn tại `AdamW` hay bất kỳ momentum buffer bên ngoài nào mâu thuẫn với trạng thái khớp!**
+
+---
+
+## 2. De-Biologization Matrix (Bắt buộc — Kiểm máy bởi `test_repo_guardrails.py`)
+
+| Tên Bio | Công thức thuần Toán (đã xóa tên Bio) | ML Analog gần nhất | Chứng minh khác biệt cấp toán tử (Delta) |
+| :--- | :--- | :--- | :--- |
+| Nhánh gai NMDA (Basal Subunits) | Tổng $K$ tiểu khối thưa tích nhân $d_{ik} = (w^{(1)\top}_{ik} x_{\mathcal{B}_{ik}})\sigma(\beta_d w^{(2)\top}_{ik} x_{\mathcal{B}_{ik}})$ trên cùng 1 đơn vị đầu ra | Bilinear/SwiGLU cục bộ có cấu trúc thưa 2 tầng nội tại | 1 đơn vị đơn lẻ tách được hàm phi tuyến không tách tuyến tính (XOR) mà nơ-ron điểm $Wx$ bất khả thi; kết nối thưa theo cụm cho phép điều biến riêng từng nhánh thay vì toàn bộ nơ-ron. |
+| Cân bằng E/I Divisive Normalization | $r_i = v_i / (\sigma_0 + \sqrt{\frac{1}{\|N(i)\|}\sum_{j \in N(i)} v_j^2})$ trên vùng lân cận cục bộ $N(i)$ | Local Response Normalization có dấu (không cắt ReLU) | Bảo toàn đầy đủ dấu âm/dương (`0` = im lặng, `<0` = ức chế chủ động, `>0` = hưng phấn), triệt tiêu 100% dead neurons mà không cần `RMSNorm`/`LayerNorm` toàn cục. |
+| Hệ Ca²⁺ 2 biến + Cx43 Diffusion | Hệ ODE rời rạc 2 biến $(c, r)$ có bơm Hill $-c^2/(K^2+c^2)$, hồi phục trơ $r$, và khuếch tán Laplacian thưa $-\kappa L c$ | Không có tương đương trong MLP/MoE; gần hệ FitzHugh–Nagumo / reaction–diffusion trên đồ thị | Có 3 tính chất phi tầm thường mà EMA/RNN tuyến tính không có: lọc nhiễu dưới ngưỡng, bùng nổ CICR có pha trơ chống bão hòa, và lan truyền trạng thái thời gian thực ngay trong `eval()` không dùng nhãn. |
+| Điều biến Tripartite Cấp Khớp | $W_{\text{eff}}(t) = W_{\text{struct}} + \psi(c_{a(i,k)}(t)) W_{\text{mod}}$ | Fast-weight / Dynamic Low-Rank Conductance cục bộ điều khiển bởi trường khuếch tán | Khác hẳn Soft-MoE và FiLM: không chọn/nhân mặt nạ mức nơ-ron mà biến đổi trực tiếp không gian trọng số cục bộ của từng nhánh gai theo trạng thái động lực $c_a(t)$ (tương tác bậc 3–4). |
+| Học Cục Bộ 3 Nhân Tố + Metaplasticity | Eligibility trace $e_{ikj}$ cập nhật theo chênh lệch pha Apical–Basal $\delta_i$, capture có cổng $\Phi(c_a)$ chia cho $1+\gamma_m W^2$ + chuẩn hóa L2 nhánh | Eligibility-trace local learning + weight-magnitude metaplasticity (Zero Backprop, Zero AdamW) | Hợp nhất kiến trúc và bộ tối ưu làm 1: loại bỏ weight-transport, update-locking và xung đột trạng thái `m_t/v_t` của `AdamW`; giải được bài toán trễ phần thưởng theo thời gian. |
+| Tái cấu trúc MEGF10 | Cắt tỉa khớp $W_{ikj}$ có tích độ lớn × hoạt động thấp nhất trong lãnh thổ $a$ và tái sinh kết nối mới trên nhánh gai | Sparse structural rewiring có điều phối lãnh thổ | Tác động trực tiếp lên tô-pô khớp thần kinh $W$ để duy trì độ dẻo dài hạn (khác hoàn toàn LFU xóa dòng prototype trong SDAS trước đây). |
+
+---
+
+## 3. Biological Provenance & Reduction Table (Bắt buộc — Kiểm máy bởi `test_repo_guardrails.py`)
+
+| Toán tử | Paper gốc (DOI) | Phương trình / Cơ chế gốc | Biến sinh hóa đã lược bỏ | Chứng minh không mất tính chất lõi | Fidelity Grade |
+| :--- | :--- | :--- | :--- | :--- | :---: |
+| Nhánh gai NMDA Basal | Gidon et al., *Science* 2020 (`10.1126/science.aax6239`); Chavlis & Poirazi, *Nat. Comm.* 2025 (`10.1038/s41467-025-56297-9`) | Phương trình cáp đa khoang Hodgkin–Huxley với độ dẫn NMDA phụ thuộc điện thế $g_{\text{NMDA}}(V)$ chặn Mg²⁺ | Dòng ion Na⁺/K⁺ chi tiết, hình thái học 3D trục nhánh gai | Giữ nguyên phép nhân phụ thuộc điện thế $a \cdot \sigma(\beta(\|a\|-\theta))$ giúp 1 nơ-ron đơn lẻ vẫn giải được XOR (kiểm chứng ở Task 1). | **L2** |
+| E/I Divisive Normalization | Carandini & Heeger, *Nat. Rev. Neurosci.* 2012 (`10.1038/nrn3136`); Cornford et al., *ICLR* 2021 (`10.48550/arXiv.2010.02460`) | Chuẩn hóa chia bởi quần thể interneuron ức chế PV và phân tách cột Dale 80% E / 20% I | Chi tiết động học kênh GABA_A/GABA_B từng mili-giây | Giữ nguyên bất biến tỷ lệ cục bộ, phân biệt ức chế chủ động với im lặng và ổn định biên độ đa tầng không cần `RMSNorm`. | **L2** |
+| Sóng Ca²⁺ 2 biến + SERCA + Cx43 | Li & Rinzel, *J. Theor. Biol.* 1994 (`10.1006/jtbi.1994.1041`); Rupprecht et al., *Nat. Neurosci.* 2024 (`10.1038/s41593-024-01612-8`) | Hệ Li–Rinzel $(c, h, \text{IP}_3)$ với bơm Hill SERCA, bất hoạt kênh IP₃R2 và khuếch tán $\text{IP}_3$/Ca²⁺ qua Cx43 | Phương trình động học từng tiểu đơn vị thụ thể IP₃R và trao đổi Ca²⁺ ty thể | Giữ nguyên 2 biến ghép nối $(c, r)$ + bơm Hill + Laplacian Cx43 nên bảo toàn đầy đủ ngưỡng CICR, pha trơ, tích phân hướng tâm; kiểm chứng out-of-sample trên dữ liệu 2-photon thật ở Task 2. | **L1** *(sau khi pass Task 2)* |
+| Học cục bộ Apical + 3 Nhân tố STC | Larkum, *TINS* 2013 (`10.1016/j.tins.2012.11.006`); Frey & Morris, *Nature* 1997 (`10.1038/385533a0`); Payeur et al., *Nat. Neurosci.* 2021 (`10.1038/s41593-021-00857-x`); Benna & Fusi, *Nat. Neurosci.* 2016 (`10.1038/nn.4401`) | Burst-dependent apical error propagation kết hợp Synaptic Tagging & Capture + chuỗi trạng thái metaplastic | Tổng hợp protein PRP nội bào, vận chuyển mRNA theo trục nhánh gai | Giữ nguyên cấu trúc 3 nhân tố (Apical error × Pre·Post tag × Ca²⁺ capture) và cơ chế metaplasticity 2 chiều không khóa cứng đơn điệu (kiểm chứng ở Task 3). | **L2** |
+| Cắt tỉa khớp MEGF10 | Chung et al., *Nature* 2013 (`10.1038/nature12776`) | Thực bào khớp yếu qua thụ thể MEGF10/MERTK của tế bào hình sao | Con đường tín hiệu nội bào thực bào lysosome | Giữ nguyên quy luật chọn lọc cắt tỉa khớp ít hoạt động theo lãnh thổ và tái sinh kết nối thưa trên chính ma trận $W$ (Task 5). | **L2** |
+
+---
+
+## 4. Vai Trò Đúng Của Toán Giải Tích, Hệ Động Lực & Lean 4
+
+- **Giai đoạn Task 0 → Task 5 (Khám phá & Kiểm chứng Động lực):**
+  - Dùng **Toán giải tích + Phân tích Hệ Động lực** (điểm cân bằng, ma trận Jacobian, đường pha $(c, r)$, năng lượng khuếch tán, cosine alignment với gradient thực) + **Differential Reference Test `float64`** (`atol <= 1e-8`) + **Falsification Micro-Lab** để trả lời câu hỏi *"thêm thành phần mới có thật sự tạo ra lợi thế định tính/định lượng hay không?"*.
+  - **Cấm viết Lean 4 trong Task 0–5** để tránh bị kéo về công thức tuyến tính tầm thường dễ chứng minh `by ring/linarith`.
+- **Giai đoạn Task 6 (Chứng nhận Hình thức — Late-Stage Certification Only):**
+  - Chỉ mở `formal/tdan/` sau khi **Tasks 1–5 đều PASS Go/No-Go Gate**.
+  - Giới hạn tối đa **2–3 định lý sâu không tầm thường** (`0 sorry`, `0 admit`, `0 custom axiom`), vượt qua bộ lọc **Anti-Triviality** trong `tests/test_repo_guardrails.py`.
+
+---
+
+## 5. Danh Mục Chi Tiết 8 Tasks — Triển Khai, Kiểm Thử & Tiêu Chí Đảm Bảo (Go/No-Go Gates)
+
+> **Quy tắc chuyển Task:** Chỉ chuyển sang Task $k+1$ khi **100% test của Task $k$ PASS**, **Tiêu chí Đảm bảo đạt đầy đủ**, và **đã qua 1 lượt Phản biện Thù địch (Reviewer #2)**.
+
+---
+
+### Task 0 — Hạ Tầng Chống Trôi ML, Dọn Sạch Repo & Bộ Khung `src/tdan/`
+- **Trạng thái:** `HOÀN TẤT`
+- **Các file triển khai:**
+  - `GEMINI.md` (≤ 2000 bytes), `AGENTS.md` (6 nguyên tắc chống trôi ML + luật quản lý Git-first + vai trò Lean 4).
+  - `docs/tdan_master_spec.md` (file này) & `src/tdan/__init__.py`.
+  - `tests/test_repo_guardrails.py` (chặn tên có hậu tố phiên bản trên cả folder lẫn file, ép 1 kiến trúc duy nhất trong `src/`, AST ML Blacklist linter trên `src/tdan/`, kiểm máy De-Biologization & Provenance tables, Anti-Tautology contract, Anti-Trivial Lean guard).
+- **Test kiểm chứng:**
+  - `pytest tests/test_repo_guardrails.py -v`
+  - `ruff check src/tdan tests scripts`
+- **Kết quả đảm bảo (Gate 0):**
+  - 100% guardrails PASS, 0 lỗi ruff, `GEMINI.md <= 2000 bytes`, `src/` chỉ chứa duy nhất `tdan`, AST linter tự kiểm chứng chặn được `AdamW`/`RMSNorm`/`ReLU`/`.backward()` và chặn được tautology.
+
+---
+
+### Task 1 — Micro-Lab 1: Nơ-ron Nhánh Gai NMDA + E/I Divisive Normalization
+- **Mục tiêu:** Chứng minh 1 nơ-ron nhánh gai thực sự vượt năng lực biểu diễn của nơ-ron điểm MLP, và cơ chế E/I Divisive Normalization thay thế hoàn toàn `RMSNorm + ReLU` mà không gây chết nơ-ron hay bùng nổ biên độ ở mạng sâu.
+- **Các file triển khai:**
+  - `src/tdan/dendrite.py`: `DendriticNMDAUnit`, `EIDivisiveNorm`, `DendriticLayer` (tách biệt rõ khoang Basal và khoang Apical; tuân thủ phân tách Dale E/I hoặc dòng có dấu).
+  - `tests/test_tdan_dendrite.py`
+- **Các bài test bắt buộc:**
+  1. `test_dendrite_float64_differential`: So khớp 1–1 `DendriticLayer` với công thức toán thuần `float64` (`atol=1e-9`).
+  2. `test_single_neuron_xor_separation`: Huấn luyện **đúng 1 nơ-ron đầu ra** `DendriticNMDAUnit(K=4)` trên bài toán XOR (và XOR có nhiễu 2D) qua 5 seeds, đối chiếu trực tiếp với 1 nơ-ron điểm tuyến tính đơn điệu.
+  3. `test_ei_divisive_signed_signal_and_zero_dead_units`: Kiểm tra phân biệt rõ 3 trạng thái (`x=0 → r=0`, `x>0 → r>0`, `x<0 → r<0`), chứng minh tỷ lệ dormant/dead neuron = `0.0%` và độ lớn tín hiệu ổn định qua **6 tầng sâu** (`0.2 <= norm_ratio <= 5.0` ở mọi tầng).
+  4. `test_apical_basal_compartment_separation`: Chứng minh thay đổi đầu vào Apical thay đổi `v_soma` mà **không làm biến đổi `v_basal`**.
+- **Kết quả đảm bảo (Gate 1 — GO/NO-GO):**
+  - 1 nơ-ron nhánh gai NMDA đạt **100% accuracy trên XOR ở 5/5 seeds** (trong khi 1 nơ-ron điểm bị chặn lý thuyết ở `≤ 75%`).
+  - Mạng 6 tầng E/I Divisive có **0% dead neurons**, hữu hạn hoàn toàn, không dùng `RMSNorm`, `LayerNorm`, hay `ReLU` cắt cụt.
+  - **Falsification Trigger (NO-GO):** Nếu 1 nơ-ron nhánh gai không giải được XOR ổn định 5/5 seeds, hoặc mạng 6 tầng bị nổ/triệt tiêu biên độ → **DỪNG, sửa phương trình nhánh gai/Divisive Norm trước khi sang Task 2**.
+
+---
+
+### Task 2 — Micro-Lab 2: Hệ Động Lực Ca²⁺ 2 Biến (CICR + Pha Trơ + Cx43) & Kiểm Chứng Thật Rupprecht 2024
+- **Mục tiêu:** Xây dựng hệ động lực Ca²⁺ hưng phấn thực thụ (chạy cả lúc `eval()` không nhãn) và thay thế hoàn toàn phép kiểm chứng tautology trước đây bằng phép đối chiếu định lượng không tầm thường trên 14 bản ghi 2-photon thật *Rupprecht et al. (2024)*.
+- **Các file triển khai:**
+  - `src/tdan/astrocyte_ca.py`: `ExcitableAstrocyteSyncytium` (đồ thị Cx43 Laplacian thưa, động lực 2 biến `(c, r)` với bơm Hill SERCA + CICR + pha trơ, hàm `step(micro_input, surprise=0.0)` chạy cả trong `eval()`).
+  - `src/tdan/bio_validation.py`: Kiểm chứng dự đoán out-of-sample trên `data/rupprecht2024/` — lấy tín hiệu ngoại vi (peripheral microdomains) làm đầu vào dự đoán đáp ứng hướng tâm ở thân/lõi (centripetal soma integration), so sánh trực tiếp với 3 đối chứng: **(1) Linear EMA bậc 1**, **(2) White noise input**, **(3) Phase-shuffled surrogate**.
+  - `tests/test_tdan_astrocyte_ca.py`
+- **Các bài test bắt buộc:**
+  1. `test_ca2_float64_differential`: Khớp 1–1 phương trình rời rạc `(c, r)` ở `float64` (`atol=1e-9`).
+  2. `test_ca2_four_excitable_properties`:
+     - *Subthreshold noise filtering:* Kích thích dưới ngưỡng $\theta_{\text{cicr}}$ bị bơm SERCA dập tắt (`max(c) < 0.15`).
+     - *Suprathreshold CICR burst:* Kích thích vượt ngưỡng tạo đỉnh bùng nổ rõ rệt (`peak(c) > 0.6`).
+     - *Refractory recovery:* Ngay cả khi giữ kích thích hằng số liên tục, biến trơ $r$ kéo $c$ giảm xuống ít nhất `30%` so với đỉnh (chứng minh **không khóa cứng vĩnh viễn**!).
+     - *Finite-speed Cx43 propagation:* Kích thích duy nhất 1 nút `a=0` làm sóng lan sang láng giềng `a=1` sớm hơn `a=2` (`t_peak[0] < t_peak[1] < t_peak[2]`).
+  3. `test_ca2_alive_during_eval_without_labels`: Đặt `model.eval()`, đưa chuỗi thời gian không nhãn → xác nhận `c` biến thiên thật theo ngữ cảnh và quay về nền khi dừng kích thích.
+  4. `test_anti_tautology_white_noise_and_phase_shuffle`: Chạy `bio_validation` trên white noise và phase-shuffled surrogate → **bắt buộc** điểm vượt trội so với EMA phải `<= 0.05` (không báo tín hiệu giả).
+  5. `test_rupprecht2024_out_of_sample_beats_linear_ema` *(chạy khi có `data/rupprecht2024/*.tif`)*: Out-of-sample $R^2$ / Pearson $r$ trên 14 bản ghi thật (không rò rỉ tương lai).
+- **Kết quả đảm bảo (Gate 2 — GO/NO-GO):**
+  - Đạt **4/4 tính chất hưng phấn** và chạy ổn định qua `10,000` bước liên tục không NaN/Inf.
+  - **Anti-Tautology PASS 100%** (tự động bị kiểm bởi `test_repo_guardrails.py`).
+  - Trên dữ liệu thật *Rupprecht 2024* (`n=14`): hệ Ca²⁺ 2 biến đạt **out-of-sample $R^2$ (hoặc Pearson $r$) cao hơn có ý nghĩa thống kê (`p < 0.05`, paired test) so với Linear EMA bậc 1** ở chế độ tích phân hướng tâm.
+  - **Falsification Trigger (NO-GO):** Nếu hệ 2 biến không dự đoán dữ liệu 2-photon thật tốt hơn Linear EMA → phải rà soát lại phương trình SERCA/CICR/pha trơ trước khi tích hợp vào mạng AI.
+
+---
+
+### Task 3 — Micro-Lab 3: Quy Tắc Học Cục Bộ 3 Nhân Tố (Zero `AdamW`, Zero Global Backprop)
+- **Mục tiêu:** Chứng minh mạng 2–3 tầng học hội tụ hoàn toàn bằng **Apical Local Error × Synaptic Eligibility Trace × Ca²⁺ Capture + Metaplasticity 2 chiều**, không gọi `loss.backward()`, không dùng `AdamW`, không over-freeze và không khuếch đại nhiễu `√τ×`.
+- **Các file triển khai:**
+  - `src/tdan/plasticity.py`: `ThreeFactorSynapticPlasticity` (Apical local error, Eligibility Trace `e_ikj`, Capture có cổng Ca²⁺, Metaplasticity chia $1 + \gamma_m W^2$, Homeostatic Scaling).
+  - `tests/test_tdan_plasticity.py`
+- **Các bài test bắt buộc:**
+  1. `test_zero_autograd_zero_adamw_learning`: Chạy toàn bộ vòng học trong `with torch.no_grad():` — xác nhận autograd **không được gọi lần nào** và loss giảm mạnh, accuracy hội tụ trên bài toán phân lớp phi tuyến 2–3 tầng.
+  2. `test_local_update_alignment_with_true_gradient`: So sánh hướng cập nhật cục bộ $\Delta W_{\text{3-factor}}$ với đạo hàm ngược giải tích $-\nabla_W \mathcal{L}$ trên mạng 2 tầng → xác nhận **cosine similarity trung bình dương (`> 0.35`)**.
+  3. `test_no_noise_amplification_under_gate_zero`: Khi cổng Ca²⁺ đóng ($\Phi_{\text{cap}} = 0$), `||W_struct(t+100) - W_struct(t)|| == 0` tuyệt đối.
+  4. `test_bidirectional_metaplasticity_no_overfreeze`: Học tuần tự 10 phân phối liên tiếp → task #10 đạt `>= 90%` hiệu năng của task #1.
+- **Kết quả đảm bảo (Gate 3 — GO/NO-GO):**
+  - Học 100% trong `torch.no_grad()`, đạt **≥ 95% accuracy** trên bài toán phi tuyến tổng hợp 2–3 tầng qua **5/5 seeds**.
+  - Cosine alignment **`> 0.35`**, zero drift khi gate đóng, zero over-freeze qua 10 tác vụ liên tiếp.
+  - **Falsification Trigger (NO-GO):** Nếu mạng 3 tầng học cục bộ không hội tụ hoặc alignment `<= 0` → phải xử lý bài toán *weight alignment* ở đường phản hồi Apical (Kolen–Pollack / local reciprocal plasticity trên $B^{(l)}$) trước khi sang Task 4.
+
+---
+
+### Task 4 — Tích Hợp Toán Tử Thống Nhất TDAN & Đấu Trường Sống Còn Đúng Bản Chất Bio
+- **Mục tiêu:** Hợp nhất Trụ cột 1 + 2 + 3 thành mạng đa tầng `TDANNet` (`src/tdan/network.py`) có điều biến **Tripartite Cấp Khớp** ($W^{\text{eff}} = W^{\text{struct}} + \psi(c_a) W^{\text{mod}}$) và kiểm chứng trên **3 đấu trường sống còn đúng bản chất sinh học** kèm **Anti-Metaphor Ablation** nghiêm ngặt ngay lập tức.
+- **Các file triển khai:**
+  - `src/tdan/network.py`: `TDANLayer`, `TDANNet` (`memory_audit()` gồm toàn bộ aux states `c, r, e_trace, W_mod`, `flops_per_sample()`, `effective_synops()`).
+  - `src/tdan/benchmarks.py`: 3 đấu trường chuẩn Bio:
+    1. **Suite B1 — Multi-Timescale Context Reversal:** Cùng kích thích $x(t)$, quy tắc ánh xạ $f_A(x)$ vs $f_B(x)$ đảo ngược theo ngữ cảnh ẩn kéo dài $T \in [20, 100]$ bước (test **Ca²⁺ chạy lúc `eval()`** + Tripartite modulation).
+    2. **Suite B2 — Delayed Cue–Reward Credit Assignment (T-Maze / Delayed Match-to-Sample):** Nhãn/phần thưởng trễ $T \in [10, 40]$ bước (test **Eligibility Trace × Ca²⁺ tích phân hướng tâm**).
+    3. **Suite B3 — Single-Pass Boundary-Free Online Continual Learning:** 1 lượt duy nhất, không trộn batch toàn cục, không Task-ID, không replay.
+  - `src/tdan/baselines/`: Đối chứng ngang tham số & FLOPs (`DenseMLP`, `SoftMoE`, `GRU` nhỏ).
+  - `tests/test_tdan_network.py`
+- **Anti-Metaphor Ablation Matrix bắt buộc tại Task 4 (≥ 5 seeds, ngang tham số ≤ 5%):**
+  - `TDAN_Full` vs `TDAN_wo_Dendrite` (nơ-ron điểm) vs `TDAN_wo_ExcitableCa` (Linear EMA) vs `TDAN_wo_TripartiteSynapse` (FiLM mức nơ-ron) vs `TDAN_wo_EvalCa` (tắt `c(t)` khi `eval()`) vs `DenseMLP` vs `SoftMoE`.
+- **Kết quả đảm bảo (Gate 4 — CỔNG QUYẾT ĐỊNH SỐNG CÒN):**
+  - **MỌI biến thể Ablation bắt buộc THUA `TDAN_Full` (`p < 0.05`, Welch t-test, ≥ 5 seeds)** trên ít nhất 1 trong 3 suite B1/B2/B3 tương ứng với chức năng sinh học của nó.
+  - Trên **B1** và **B2**: `TDAN_Full` vượt `DenseMLP` và `SoftMoE` tối thiểu **`+15%` accuracy** (hoặc ngang `GRU` với **ít hơn ≥ 50% tổng VRAM/SynOps** và **không cần BPTT**).
+  - Trên **B3**: `TDAN_Full` (zero Backprop, zero `AdamW`) thắng `DenseMLP` & `SoftMoE` (`p < 0.01`) với **forgetting giảm ≥ 30%**.
+  - **Falsification Trigger (NO-GO):** Nếu `TDAN_wo_TripartiteSynapse` (FiLM) hoặc `TDAN_wo_ExcitableCa` (EMA) ngang/thắng `TDAN_Full` → **DỪNG NGAY, quay lại sửa phương trình lõi**.
+
+---
+
+### Task 5 — Cắt Tỉa Khớp MEGF10 Thực Thụ & Mở Rộng Dữ Liệu Thực + Pareto 4 Trục
+- **Mục tiêu:** Cài đặt cắt tỉa & tái sinh khớp thưa MEGF10 trực tiếp trên ma trận $W^{\text{struct}}$ chống mất độ dẻo dài hạn (*Dohare et al., Nature 2024*) và kiểm chứng trên dữ liệu thực tuần tự / không dừng với báo cáo **4 trục Pareto**.
+- **Các file triển khai:**
+  - `src/tdan/megf10_rewiring.py` & `tests/test_tdan_megf10.py`
+  - `scripts/run_tdan_suite.py`: Runner ghi `run_manifest.json` và bảng Pareto 4 trục (Metric + Macro-F1, Wall-clock `ms/step`, Total VRAM KB gồm aux states, Effective SynOps / Sparsity, Dormant Ratio, Effective Rank).
+- **Đấu trường Dữ liệu Thực:**
+  1. **Streaming Clinical ECG (`PTB-XL 12-Lead`, zero patient leakage):** Chuỗi thời gian thực, đo Macro-F1.
+  2. **Long-Horizon Loss of Plasticity (200+ Non-Stationary Regimes):** Đối chiếu `CBP` (*Dohare, Nature 2024*) & `DenseMLP`.
+  3. **Memory Break-Even Audit:** Tổng bộ nhớ (trọng số thưa + `W_mod` + `e_trace` + trạng thái astrocyte) phấn đấu $\le 1.2\times$ DenseMLP hoặc minh bạch đường biên Pareto.
+- **Kết quả đảm bảo (Gate 5 — GO/NO-GO):**
+  - 5 seeds độc lập, đủ 4 trục Pareto; `plasticity_drop <= 2%` qua 200 chế độ không dừng, `dormant_ratio < 5%`; vượt `DenseMLP` về **Macro-F1** trên `PTB-XL` streaming (`p < 0.05`).
+
+---
+
+### Task 6 — Chứng Minh Lý Thuyết Sâu & Kiểm Máy Lean 4 (`formal/tdan/` — Late-Stage Only)
+- **Điều kiện mở khóa:** **CHỈ BẮT ĐẦU KHI GATES 1–5 ĐỀU PASS 100%.**
+- **Mục tiêu:** Chứng minh kiểm máy bằng Lean 4 + Mathlib (`0 sorry`, `0 admit`, `0 custom axiom`) đúng **3 định lý sâu không tầm thường**:
+  1. `TDAN_Expressivity_Separation`: Tách biệt biểu diễn giữa 1 đơn vị nhánh gai NMDA (giải XOR phân cụm với $O(K)$ tham số) vs mọi nơ-ron điểm tuyến tính đơn điệu.
+  2. `TDAN_Ca2_Diffusion_Dissipation_and_Invariance`: Bảo toàn miền không âm $c \ge 0$, tiêu tán năng lượng $E(c) = \frac{1}{2}\|c\|_2^2$ dưới đồng thời bơm Hill SERCA + Laplacian $L_{\text{Cx43}} \succeq 0$, và điểm cân bằng pha trơ chống khóa cứng vĩnh viễn.
+  3. `TDAN_Local_3Factor_Lyapunov_Descent`: Điều kiện đủ góc căn chỉnh Apical + metaplasticity dương đảm bảo giảm chặt hàm mất mát cục bộ không cần Backprop, và bất biến tuyệt đối tại $\Phi_{\text{cap}} = 0$.
+- **Kết quả đảm bảo (Gate 6):** `lake --dir formal/tdan build` PASS, `0 sorry/admit/axiom`, vượt qua bộ lọc Anti-Triviality.
+
+---
+
+### Task 7 — Dự Đoán Sinh Học Hai Chiều (In-Silico Knockouts) & Phản Biện Đối Kháng Chuẩn Nature
+- **Triển khai:**
+  1. **4 Thí nghiệm can thiệp *in-silico* bác bỏ được trong phòng thí nghiệm ướt:** IP₃R2-KO, Carbenoxolone (chặn Cx43), APV (chặn NMDA nhánh gai), và điều biến Norepinephrine ($\kappa_{\text{NE}}$) đối chiếu dữ liệu thực *Rupprecht 2024* (`n=14`).
+  2. **Vòng Phản biện Thù địch (Adversarial Review — 4 câu hỏi chí mạng Nature).**
+- **Kết quả đảm bảo (Gate 7 — SUBMISSION READY):** 7/7 nguyên tắc `GEMINI.md`, 6/6 nguyên tắc `AGENTS.md`, CI xanh 100%, 4 dự đoán sinh học bác bỏ được rõ ràng.
+
+---
+
+## 6. Bảng Tóm Tắt Tiến Độ (Master Tracker)
+
+| Task | Tên hạng mục | File code / test chính | Tiêu chí PASS cốt lõi | Trạng thái |
+| :---: | :--- | :--- | :--- | :---: |
+| **0** | Guardrails Chống Trôi ML & Bộ khung `src/tdan/` | `GEMINI.md`, `AGENTS.md`, `tests/test_repo_guardrails.py` | 100% guardrails + AST blacklist + Git-first hygiene PASS | **HOÀN TẤT** |
+| **1** | Micro-Lab 1: Nhánh gai NMDA + E/I Divisive | `src/tdan/dendrite.py`, `tests/test_tdan_dendrite.py` | 1 nơ-ron XOR 100% (5/5 seeds); 6 tầng 0% dead units | Chưa chạy |
+| **2** | Micro-Lab 2: Ca²⁺ 2 biến + Cx43 + Rupprecht 2024 | `src/tdan/astrocyte_ca.py`, `src/tdan/bio_validation.py` | 4 tính chất hưng phấn; chạy khi `eval()`; Anti-Tautology PASS; out-of-sample $R^2 >$ EMA (`p<0.05`) | Chưa chạy |
+| **3** | Micro-Lab 3: Học Cục Bộ 3 Nhân Tố (Zero AdamW/BP) | `src/tdan/plasticity.py`, `tests/test_tdan_plasticity.py` | Học 100% trong `no_grad()`; cosine alignment `> 0.35`; zero over-freeze 10 tasks | Chưa chạy |
+| **4** | Tích hợp TDAN + 3 Đấu trường Bio + Ablation | `src/tdan/network.py`, `src/tdan/benchmarks.py` | `Full` thắng MỌI ablation (`p<0.05`, ≥5 seeds) & thắng MLP/SoftMoE trên B1/B2/B3 | Chưa chạy |
+| **5** | MEGF10 Rewiring + Dữ liệu Thực + Pareto 4 trục | `src/tdan/megf10_rewiring.py`, `scripts/run_tdan_suite.py` | `plasticity_drop <= 2%` (200T); thắng Macro-F1 PTB-XL; bảng Pareto 4 trục đầy đủ | Chưa chạy |
+| **6** | Chứng nhận Hình thức Lean 4 (3 định lý sâu) | `formal/tdan/` | `lake build` PASS, `0 sorry/axiom`, vượt Anti-Triviality | Khóa đến sau Gate 5 |
+| **7** | 4 Can thiệp In-Silico + Adversarial Review | `docs/tdan_validation_report.md` | 4 dự đoán bác bỏ được + PASS Adversarial Review | Khóa đến sau Gate 6 |

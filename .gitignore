@@ -37,3 +37,4 @@ Thumbs.db
 .idea/
 *.swp
 .commandcode/
+node_modules/

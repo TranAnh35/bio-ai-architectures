@@ -28,18 +28,24 @@ def _run(cmd: list[str], cwd: Path = REPO_ROOT) -> int:
 
 def run_local_gate(include_lean: bool = False) -> int:
     if include_lean:
-        lake = shutil.which("lake") or str(Path.home() / ".elan" / "bin" / "lake.exe")
-        if _run([lake, "--dir", "formal/sdas", "build"]) != 0:
-            return 1
+        formal_dir = REPO_ROOT / "formal" / "tdan"
+        if formal_dir.is_dir():
+            lake = shutil.which("lake") or str(Path.home() / ".elan" / "bin" / "lake.exe")
+            if _run([lake, "--dir", "formal/tdan", "build"]) != 0:
+                return 1
+        else:
+            print("[info] formal/tdan not created yet (scheduled for Task 6); skipping Lean build.")
+
+    lint_targets = ["src/tdan", "tests", "scripts"]
 
     ruff = shutil.which("ruff")
     if ruff is not None:
-        if _run([ruff, "check", "src/sdas", "tests", "scripts"]) != 0:
+        if _run([ruff, "check", *lint_targets]) != 0:
             return 1
     else:
         chk = subprocess.run([sys.executable, "-m", "ruff", "--version"], capture_output=True)
         if chk.returncode == 0:
-            if _run([sys.executable, "-m", "ruff", "check", "src/sdas", "tests", "scripts"]) != 0:
+            if _run([sys.executable, "-m", "ruff", "check", *lint_targets]) != 0:
                 return 1
         else:
             print("[warn] ruff not installed locally; install via `pip install ruff` for exact local lint parity.")
