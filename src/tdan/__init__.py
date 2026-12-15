@@ -2,4 +2,11 @@
 
 from __future__ import annotations
 
-__all__: list[str] = []
+from .dendrite import BasalState, DendriticLayer, DendriticNMDAUnit, EIDivisiveNorm
+
+__all__ = [
+    "BasalState",
+    "DendriticLayer",
+    "DendriticNMDAUnit",
+    "EIDivisiveNorm",
+]
