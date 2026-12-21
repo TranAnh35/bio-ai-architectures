@@ -110,7 +110,7 @@ def _build_b1_tdan(ablation: str, seed: int) -> TDANNet:
         gamma_meta=0.14,
         eta_homeo=0.01,
         lambda_mod_decay=0.008,
-        lambda_kp=0.10,
+        lambda_kp=0.03,
         c_cap=0.02,
         struct_protect=0.92,
         tonic_background=0.21,
@@ -129,7 +129,7 @@ def _build_b1_tdan(ablation: str, seed: int) -> TDANNet:
     with torch.no_grad():
         for lyr in net.layers:
             if lyr.dendrite.b_branch is not None:
-                lyr.dendrite.b_branch.copy_((torch.rand(lyr.dendrite.b_branch.shape, generator=gi) * 2.0 - 1.0) * 0.45)
+                lyr.dendrite.b_branch.copy_((torch.rand(lyr.dendrite.b_branch.shape, generator=gi) * 2.0 - 1.0) * 0.25)
     return net
 
 
@@ -164,7 +164,7 @@ def run_suite_b1_single_seed(seed: int) -> Dict[str, Dict[str, float]]:
 
         if is_tdan:
             # Online 3-factor local training (ZERO BPTT, ZERO AdamW, `use_ca_gating=True`!)
-            for _ in range(34):
+            for _ in range(38):
                 # Phase A (noise jitter + biological NE training arousal -> Phi_cap > 0 while psi == 0!)
                 model.reset_state(batch_size=bsz)
                 for _ in range(14):
