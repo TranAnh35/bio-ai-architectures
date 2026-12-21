@@ -4,6 +4,12 @@ from __future__ import annotations
 
 from .astrocyte_ca import AstrocyteState, ExcitableAstrocyteSyncytium, build_cx43_laplacian
 from .dendrite import BasalState, DendriticLayer, DendriticNMDAUnit, EIDivisiveNorm
+from .plasticity import (
+    LayerPlasticityTrace,
+    ThreeFactorSynapticPlasticity,
+    capture_gate,
+    sparse_apical_feedback,
+)
 
 __all__ = [
     "AstrocyteState",
@@ -12,5 +18,9 @@ __all__ = [
     "DendriticNMDAUnit",
     "EIDivisiveNorm",
     "ExcitableAstrocyteSyncytium",
+    "LayerPlasticityTrace",
+    "ThreeFactorSynapticPlasticity",
     "build_cx43_laplacian",
+    "capture_gate",
+    "sparse_apical_feedback",
 ]
