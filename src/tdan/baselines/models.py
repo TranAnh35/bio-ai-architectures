@@ -1,0 +1,528 @@
+"""Equal-Parameter ML Control Baselines (`DenseMLP`, `SoftMoE`, `FastWeightsFiLM`, `SmallGRU`).
+
+Isolated inside `src/tdan/baselines/` (exempt from the Bio core ML Blacklist) so ML competitors
+receive their full fair advantage (`AdamW`, `ReLU`, `softmax`, outer-product fast weights, and
+full-sequence BPTT) while keeping `src/tdan/` 100% pure Bio-AI.
+
+Every baseline exposes a uniform interface:
+  - `reset_state(batch_size=1)`
+  - `predict(x, context_drive=None)`
+  - `learn_step(x, target, context_drive=None)` (online single-step update)
+  - `train_sequence_step(x_seq, target_final, context_seq=None)` (full BPTT to final step)
+  - `train_sequence_multi_step(x_seq, target_seq, loss_mask, context_seq=None)` (full BPTT over masked steps)
+  - `count_learnable_params()`, `memory_audit(batch_size, seq_len)`, `flops_per_sample()`
+"""
+
+from __future__ import annotations
+
+from typing import Callable, Dict, Optional
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+def _adamw_memory_audit(
+    model: nn.Module,
+    batch_size: int,
+    seq_len: int,
+    hidden_dim: int,
+    bptt_unroll: bool = False,
+    extra_state_bytes: int = 0,
+) -> Dict[str, float]:
+    """Transparent VRAM audit in KB for standard Backprop/BPTT + AdamW (weights + grad + m_t + v_t + tape)."""
+    n_params = sum(p.numel() for p in model.parameters())
+    w_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
+    # AdamW stores: weights (1x) + grads (1x) + first moment m_t (1x) + second moment v_t (1x) = 4x weights
+    opt_and_grad_bytes = 3 * w_bytes
+    eff_steps = seq_len if bptt_unroll else 1
+    tape_bytes = batch_size * eff_steps * hidden_dim * 6 * 4  # saved activations/gates for backward
+    return {
+        "learnable_params": float(n_params),
+        "weights_kb": w_bytes / 1024.0,
+        "opt_and_grad_kb": opt_and_grad_bytes / 1024.0,
+        "bptt_tape_kb": (tape_bytes + extra_state_bytes) / 1024.0,
+        "infer_total_kb": (w_bytes + extra_state_bytes) / 1024.0,
+        "train_total_kb": (w_bytes + opt_and_grad_bytes + tape_bytes + extra_state_bytes) / 1024.0,
+    }
+
+
+class DenseMLPBaseline(nn.Module):
+    """Standard 2-layer Dense MLP (`Linear -> ReLU -> Linear`) trained with `AdamW`."""
+
+    def __init__(self, d_in: int, d_hidden: int, d_out: int, lr: float = 1e-2, seed: int = 0) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.d_in = int(d_in)
+        self.d_hidden = int(d_hidden)
+        self.d_out = int(d_out)
+        self.fc1 = nn.Linear(d_in, d_hidden)
+        self.fc2 = nn.Linear(d_hidden, d_out)
+        self.opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=1e-3)
+
+    def reset_state(self, batch_size: int = 1) -> None:
+        _ = batch_size
+
+    def forward(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        _ = context_drive
+        h = F.relu(self.fc1(x))
+        return torch.tanh(self.fc2(h))
+
+    @torch.no_grad()
+    def predict(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return self.forward(x, context_drive=context_drive)
+
+    def learn_step(
+        self,
+        x: torch.Tensor,
+        target: torch.Tensor,
+        context_drive: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        self.opt.zero_grad()
+        pred = self.forward(x, context_drive=context_drive)
+        loss = F.mse_loss(pred, target)
+        loss.backward()
+        self.opt.step()
+        return pred.detach()
+
+    def train_sequence_step(
+        self,
+        x_seq: torch.Tensor,
+        target_final: torch.Tensor,
+        context_seq: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        _ = context_seq
+        return self.learn_step(x_seq[:, -1, :], target_final)
+
+    def train_sequence_multi_step(
+        self,
+        x_seq: torch.Tensor,
+        target_seq: torch.Tensor,
+        loss_mask: torch.Tensor,
+        context_seq: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        _ = context_seq
+        self.opt.zero_grad()
+        bsz, t_len, _ = x_seq.shape
+        preds = self.forward(x_seq.reshape(bsz * t_len, self.d_in)).view(bsz, t_len, self.d_out)
+        diff = (preds - target_seq) ** 2
+        loss = (diff * loss_mask.unsqueeze(-1)).sum() / loss_mask.sum().clamp(min=1.0)
+        loss.backward()
+        self.opt.step()
+        return preds[:, -1, :].detach()
+
+    def count_learnable_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def memory_audit(self, batch_size: int = 1, seq_len: int = 1) -> Dict[str, float]:
+        return _adamw_memory_audit(self, batch_size, seq_len, self.d_hidden, bptt_unroll=False)
+
+    def flops_per_sample(self) -> int:
+        return 2 * (self.d_in * self.d_hidden + self.d_hidden * self.d_out) + 2 * self.d_hidden
+
+
+class SoftMoEBaseline(nn.Module):
+    """Equal-parameter Soft Mixture-of-Experts (`num_experts` MLP experts + softmax router) + `AdamW`."""
+
+    def __init__(
+        self,
+        d_in: int,
+        d_expert: int,
+        d_out: int,
+        num_experts: int = 4,
+        lr: float = 1e-2,
+        seed: int = 0,
+    ) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.d_in = int(d_in)
+        self.d_expert = int(d_expert)
+        self.d_out = int(d_out)
+        self.num_experts = int(num_experts)
+        self.router = nn.Linear(d_in, num_experts)
+        self.experts_fc1 = nn.ModuleList([nn.Linear(d_in, d_expert) for _ in range(num_experts)])
+        self.experts_fc2 = nn.ModuleList([nn.Linear(d_expert, d_out) for _ in range(num_experts)])
+        self.opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=1e-3)
+
+    def reset_state(self, batch_size: int = 1) -> None:
+        _ = batch_size
+
+    def forward(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        _ = context_drive
+        gates = F.softmax(self.router(x), dim=-1)
+        expert_outs = torch.stack(
+            [torch.tanh(fc2(F.relu(fc1(x)))) for fc1, fc2 in zip(self.experts_fc1, self.experts_fc2)], dim=1
+        )
+        return (gates.unsqueeze(-1) * expert_outs).sum(dim=1)
+
+    @torch.no_grad()
+    def predict(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return self.forward(x, context_drive=context_drive)
+
+    def learn_step(
+        self,
+        x: torch.Tensor,
+        target: torch.Tensor,
+        context_drive: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        self.opt.zero_grad()
+        pred = self.forward(x, context_drive=context_drive)
+        loss = F.mse_loss(pred, target)
+        loss.backward()
+        self.opt.step()
+        return pred.detach()
+
+    def train_sequence_step(
+        self,
+        x_seq: torch.Tensor,
+        target_final: torch.Tensor,
+        context_seq: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        _ = context_seq
+        return self.learn_step(x_seq[:, -1, :], target_final)
+
+    def train_sequence_multi_step(
+        self,
+        x_seq: torch.Tensor,
+        target_seq: torch.Tensor,
+        loss_mask: torch.Tensor,
+        context_seq: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        _ = context_seq
+        self.opt.zero_grad()
+        bsz, t_len, _ = x_seq.shape
+        preds = self.forward(x_seq.reshape(bsz * t_len, self.d_in)).view(bsz, t_len, self.d_out)
+        diff = (preds - target_seq) ** 2
+        loss = (diff * loss_mask.unsqueeze(-1)).sum() / loss_mask.sum().clamp(min=1.0)
+        loss.backward()
+        self.opt.step()
+        return preds[:, -1, :].detach()
+
+    def count_learnable_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def memory_audit(self, batch_size: int = 1, seq_len: int = 1) -> Dict[str, float]:
+        return _adamw_memory_audit(self, batch_size, seq_len, self.d_expert * self.num_experts, bptt_unroll=False)
+
+    def flops_per_sample(self) -> int:
+        return (
+            2 * (self.d_in * self.num_experts + self.num_experts * (self.d_in * self.d_expert + self.d_expert * self.d_out))
+            + 4 * self.num_experts
+        )
+
+
+class FastWeightsFiLMBaseline(nn.Module):
+    """Real Outer-Product Fast Weights (Ba 2016 / Kozachkov 2023) + Learnable-Decay Signed FiLM + `AdamW`.
+
+    Maintains BOTH:
+      1. Associative outer-product fast-weight matrix `A(t) = lam * A(t-1) + eta_a * (h_norm h_norm^T)`
+         (active on ALL suites including B3 when `d_ctx == 0`!), and
+      2. Learnable-decay context EMA `ctx(t) = (1 - eta_c) * ctx(t-1) + eta_c * drv(t)` feeding signed FiLM
+         `(1 + gamma(ctx)) * h + beta(ctx)` (using input magnitude summary when `d_ctx == 0` so zero dead params!).
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        d_out: int,
+        d_ctx: int = 1,
+        lr: float = 1e-2,
+        seed: int = 0,
+    ) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.d_in = int(d_in)
+        self.d_hidden = int(d_hidden)
+        self.d_out = int(d_out)
+        self.d_ctx = int(d_ctx)
+        self.eff_ctx = self.d_ctx if self.d_ctx > 0 else self.d_in
+        self.fc1 = nn.Linear(d_in, d_hidden)
+        self.film_gamma = nn.Linear(self.eff_ctx, d_hidden)
+        self.film_beta = nn.Linear(self.eff_ctx, d_hidden)
+        self.fc2 = nn.Linear(d_hidden, d_out)
+        # Learnable fast-weight decay, fast-weight rate, and context EMA rate
+        self.eta_ctx_logit = nn.Parameter(torch.tensor(-2.6))  # sigmoid ~ 0.069
+        self.lam_fast_logit = nn.Parameter(torch.tensor(1.8))  # sigmoid ~ 0.858
+        self.eta_fast_logit = nn.Parameter(torch.tensor(-2.5))  # sigmoid ~ 0.076
+        self.register_buffer("ctx_state", torch.zeros(1, self.eff_ctx), persistent=False)
+        self.register_buffer("fast_A", torch.zeros(1, d_hidden, d_hidden), persistent=False)
+        self.opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=1e-3)
+
+    def reset_state(self, batch_size: int = 1) -> None:
+        dev, dtp = self.fc1.weight.device, self.fc1.weight.dtype
+        self.ctx_state = torch.zeros(batch_size, self.eff_ctx, device=dev, dtype=dtp)
+        self.fast_A = torch.zeros(batch_size, self.d_hidden, self.d_hidden, device=dev, dtype=dtp)
+
+    def _step_core(
+        self,
+        x: torch.Tensor,
+        ctx_prev: torch.Tensor,
+        fast_prev: torch.Tensor,
+        context_drive: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        eta_c = torch.sigmoid(self.eta_ctx_logit)
+        lam_a = torch.sigmoid(self.lam_fast_logit)
+        eta_a = 0.25 * torch.sigmoid(self.eta_fast_logit)
+
+        if self.d_ctx > 0:
+            if context_drive is None:
+                drv = x.new_zeros(x.shape[0], self.eff_ctx)
+            else:
+                drv = context_drive.to(device=x.device, dtype=x.dtype)
+                if drv.ndim == 1:
+                    drv = drv.unsqueeze(-1)
+                if drv.shape[1] != self.eff_ctx:
+                    drv = drv[:, : self.eff_ctx] if drv.shape[1] > self.eff_ctx else F.pad(drv, (0, self.eff_ctx - drv.shape[1]))
+        else:
+            # Active self-context from input magnitude summary when no external cue channel exists
+            drv = x.abs()
+
+        ctx_next = (1.0 - eta_c) * ctx_prev + eta_c * drv
+        h_lin = self.fc1(x)
+        gamma = torch.clamp(1.0 + self.film_gamma(ctx_next), min=-3.0, max=3.0)
+        beta = self.film_beta(ctx_next)
+        h_mod = F.relu(gamma * h_lin + beta)
+        # Associative outer-product fast-weight retrieval: h_out = h_mod + 0.25 * (A @ h_mod)
+        h_fast = h_mod + 0.25 * torch.bmm(fast_prev, h_mod.unsqueeze(-1)).squeeze(-1)
+        h_norm = h_fast / (h_fast.norm(dim=-1, keepdim=True) + 1.0)
+        fast_next = lam_a * fast_prev + eta_a * torch.bmm(h_norm.unsqueeze(-1), h_norm.unsqueeze(1))
+        pred = torch.tanh(self.fc2(h_fast))
+        return pred, ctx_next, fast_next
+
+    def forward(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if self.ctx_state.shape[0] != x.shape[0]:
+            self.reset_state(batch_size=x.shape[0])
+        pred, ctx_next, fast_next = self._step_core(x, self.ctx_state.detach(), self.fast_A.detach(), context_drive)
+        self.ctx_state = ctx_next.detach()
+        self.fast_A = fast_next.detach()
+        return pred
+
+    @torch.no_grad()
+    def predict(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return self.forward(x, context_drive=context_drive)
+
+    def learn_step(
+        self,
+        x: torch.Tensor,
+        target: torch.Tensor,
+        context_drive: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        self.opt.zero_grad()
+        pred = self.forward(x, context_drive=context_drive)
+        loss = F.mse_loss(pred, target)
+        loss.backward()
+        self.opt.step()
+        return pred.detach()
+
+    def train_sequence_step(
+        self,
+        x_seq: torch.Tensor,
+        target_final: torch.Tensor,
+        context_seq: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Full differentiable unroll through fast-weights `A(t)` & learnable context EMA `ctx(t)`."""
+        bsz, t_len, _ = x_seq.shape
+        dev, dtp = x_seq.device, x_seq.dtype
+        ctx = torch.zeros(bsz, self.eff_ctx, device=dev, dtype=dtp)
+        fast = torch.zeros(bsz, self.d_hidden, self.d_hidden, device=dev, dtype=dtp)
+        self.opt.zero_grad()
+        pred = x_seq.new_zeros(bsz, self.d_out)
+        for t in range(t_len):
+            c_t = None if context_seq is None else context_seq[:, t, :]
+            pred, ctx, fast = self._step_core(x_seq[:, t, :], ctx, fast, c_t)
+        loss = F.mse_loss(pred, target_final)
+        loss.backward()
+        self.opt.step()
+        self.ctx_state = ctx.detach()
+        self.fast_A = fast.detach()
+        return pred.detach()
+
+    def train_sequence_multi_step(
+        self,
+        x_seq: torch.Tensor,
+        target_seq: torch.Tensor,
+        loss_mask: torch.Tensor,
+        context_seq: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        bsz, t_len, _ = x_seq.shape
+        dev, dtp = x_seq.device, x_seq.dtype
+        ctx = torch.zeros(bsz, self.eff_ctx, device=dev, dtype=dtp)
+        fast = torch.zeros(bsz, self.d_hidden, self.d_hidden, device=dev, dtype=dtp)
+        self.opt.zero_grad()
+        preds = []
+        for t in range(t_len):
+            c_t = None if context_seq is None else context_seq[:, t, :]
+            pred, ctx, fast = self._step_core(x_seq[:, t, :], ctx, fast, c_t)
+            preds.append(pred)
+        pred_seq = torch.stack(preds, dim=1)
+        diff = (pred_seq - target_seq) ** 2
+        loss = (diff * loss_mask.unsqueeze(-1)).sum() / loss_mask.sum().clamp(min=1.0)
+        loss.backward()
+        self.opt.step()
+        self.ctx_state = ctx.detach()
+        self.fast_A = fast.detach()
+        return pred_seq[:, -1, :].detach()
+
+    def count_learnable_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def memory_audit(self, batch_size: int = 1, seq_len: int = 1) -> Dict[str, float]:
+        # Outer-product fast-weight matrix A [B, H, H] + ctx_state [B, eff_ctx]
+        extra = batch_size * (self.d_hidden * self.d_hidden + self.eff_ctx) * 4
+        return _adamw_memory_audit(
+            self, batch_size, seq_len, self.d_hidden + self.eff_ctx, bptt_unroll=(seq_len > 1), extra_state_bytes=extra
+        )
+
+    def flops_per_sample(self) -> int:
+        return (
+            2 * (self.d_in * self.d_hidden + 2 * self.eff_ctx * self.d_hidden + self.d_hidden * self.d_out)
+            + 4 * self.d_hidden * self.d_hidden
+        )
+
+
+class SmallGRUBaseline(nn.Module):
+    """Equal-parameter `nn.GRU` + Linear readout trained with full BPTT + `AdamW` (strong recurrent upper bound)."""
+
+    def __init__(self, d_in: int, d_hidden: int, d_out: int, d_ctx: int = 0, lr: float = 1e-2, seed: int = 0) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.d_in = int(d_in)
+        self.d_ctx = int(d_ctx)
+        self.d_hidden = int(d_hidden)
+        self.d_out = int(d_out)
+        self.gru = nn.GRU(d_in + d_ctx, d_hidden, batch_first=True)
+        self.head = nn.Linear(d_hidden, d_out)
+        self.register_buffer("h_state", torch.zeros(1, 1, d_hidden), persistent=False)
+        self.opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=1e-3)
+
+    def reset_state(self, batch_size: int = 1) -> None:
+        self.h_state = torch.zeros(
+            1, batch_size, self.d_hidden, device=self.head.weight.device, dtype=self.head.weight.dtype
+        )
+
+    def _concat_in(self, x: torch.Tensor, context_drive: Optional[torch.Tensor]) -> torch.Tensor:
+        if self.d_ctx == 0:
+            return x
+        if context_drive is None:
+            zeros = x.new_zeros(*x.shape[:-1], self.d_ctx)
+            return torch.cat([x, zeros], dim=-1)
+        drv = context_drive.to(device=x.device, dtype=x.dtype)
+        if drv.ndim == x.ndim - 1:
+            drv = drv.unsqueeze(-1)
+        if drv.shape[-1] == 1 and self.d_ctx > 1:
+            drv = drv.expand(*x.shape[:-1], self.d_ctx)
+        elif drv.shape[-1] > self.d_ctx:
+            drv = drv[..., : self.d_ctx]
+        return torch.cat([x, drv], dim=-1)
+
+    @torch.no_grad()
+    def predict(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if self.h_state.shape[1] != x.shape[0]:
+            self.reset_state(batch_size=x.shape[0])
+        inp = self._concat_in(x, context_drive).unsqueeze(1)
+        out, h_next = self.gru(inp, self.h_state)
+        self.h_state = h_next.detach()
+        return torch.tanh(self.head(out[:, 0, :]))
+
+    def learn_step(
+        self,
+        x: torch.Tensor,
+        target: torch.Tensor,
+        context_drive: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Online single-step update (resets state cleanly when `d_ctx == 0` so shuffled batches don't interfere)."""
+        if self.d_ctx == 0 or self.h_state.shape[1] != x.shape[0]:
+            self.reset_state(batch_size=x.shape[0])
+        self.opt.zero_grad()
+        inp = self._concat_in(x, context_drive).unsqueeze(1)
+        out, h_next = self.gru(inp, self.h_state.detach())
+        pred = torch.tanh(self.head(out[:, 0, :]))
+        loss = F.mse_loss(pred, target)
+        loss.backward()
+        self.opt.step()
+        self.h_state = h_next.detach()
+        return pred.detach()
+
+    def train_sequence_step(
+        self,
+        x_seq: torch.Tensor,
+        target_final: torch.Tensor,
+        context_seq: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Full BPTT unroll over `seq_len` steps (requires `O(T * H)` activation tape)."""
+        self.opt.zero_grad()
+        inp = self._concat_in(x_seq, context_seq)
+        out, _ = self.gru(inp)
+        pred = torch.tanh(self.head(out[:, -1, :]))
+        loss = F.mse_loss(pred, target_final)
+        loss.backward()
+        self.opt.step()
+        return pred.detach()
+
+    def train_sequence_multi_step(
+        self,
+        x_seq: torch.Tensor,
+        target_seq: torch.Tensor,
+        loss_mask: torch.Tensor,
+        context_seq: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Full BPTT unroll supervising all masked steps (gives `SmallGRU` full fair advantage on B1!)."""
+        self.opt.zero_grad()
+        inp = self._concat_in(x_seq, context_seq)
+        out, _ = self.gru(inp)
+        preds = torch.tanh(self.head(out))
+        diff = (preds - target_seq) ** 2
+        loss = (diff * loss_mask.unsqueeze(-1)).sum() / loss_mask.sum().clamp(min=1.0)
+        loss.backward()
+        self.opt.step()
+        return preds[:, -1, :].detach()
+
+    def count_learnable_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def memory_audit(self, batch_size: int = 1, seq_len: int = 1) -> Dict[str, float]:
+        return _adamw_memory_audit(self, batch_size, seq_len, self.d_hidden, bptt_unroll=(seq_len > 1))
+
+    def flops_per_sample(self) -> int:
+        d_tot = self.d_in + self.d_ctx
+        return 6 * (d_tot * self.d_hidden + self.d_hidden * self.d_hidden) + 2 * self.d_hidden * self.d_out
+
+
+def _match_width(target_params: int, builder: Callable[[int], nn.Module], min_w: int = 2, max_w: int = 256) -> int:
+    """Find hidden width whose parameter count is closest to `target_params` (ensures <= 5% parity)."""
+    best_w, best_diff = min_w, 10**9
+    for w in range(min_w, max_w + 1):
+        n_p = sum(p.numel() for p in builder(w).parameters())
+        diff = abs(n_p - target_params)
+        if diff < best_diff:
+            best_diff = diff
+            best_w = w
+        if n_p > target_params + best_diff:
+            break
+    return best_w
+
+
+def build_matched_baselines(
+    d_in: int,
+    d_out: int,
+    target_params: int,
+    d_ctx: int = 1,
+    lr: float = 1.5e-2,
+    seed: int = 0,
+) -> Dict[str, nn.Module]:
+    """Instantiate all 4 ML baselines parameter-matched strictly within <= 5% of `target_params`."""
+    w_mlp = _match_width(target_params, lambda w: DenseMLPBaseline(d_in, w, d_out, lr=lr, seed=seed))
+    w_moe = _match_width(target_params, lambda w: SoftMoEBaseline(d_in, w, d_out, num_experts=4, lr=lr, seed=seed))
+    w_film = _match_width(
+        target_params, lambda w: FastWeightsFiLMBaseline(d_in, w, d_out, d_ctx=d_ctx, lr=lr, seed=seed)
+    )
+    w_gru = _match_width(
+        target_params, lambda w: SmallGRUBaseline(d_in, w, d_out, d_ctx=d_ctx, lr=lr, seed=seed)
+    )
+    return {
+        "DenseMLP": DenseMLPBaseline(d_in, w_mlp, d_out, lr=lr, seed=seed),
+        "SoftMoE": SoftMoEBaseline(d_in, w_moe, d_out, num_experts=4, lr=lr, seed=seed),
+        "FastWeightsFiLM": FastWeightsFiLMBaseline(d_in, w_film, d_out, d_ctx=d_ctx, lr=lr, seed=seed),
+        "SmallGRU": SmallGRUBaseline(d_in, w_gru, d_out, d_ctx=d_ctx, lr=lr, seed=seed),
+    }

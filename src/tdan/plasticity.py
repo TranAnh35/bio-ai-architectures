@@ -105,6 +105,7 @@ class ThreeFactorSynapticPlasticity(nn.Module):
         lambda_kp: float = 0.05,
         c_cap: float = 0.25,
         apical_gain: float = 1.0,
+        struct_protect: float = 0.0,
         feedback_seed: int = 1234,
     ) -> None:
         super().__init__()
@@ -122,6 +123,8 @@ class ThreeFactorSynapticPlasticity(nn.Module):
             raise ValueError(f"apical_gain must be > 0, got {apical_gain}")
         if not (0.0 <= c_cap < 1.0):
             raise ValueError(f"c_cap must be in [0, 1), got {c_cap}")
+        if not (0.0 <= struct_protect <= 1.0):
+            raise ValueError(f"struct_protect must be in [0, 1], got {struct_protect}")
 
         self.num_layers = len(layers)
         self.lr_struct = float(lr_struct)
@@ -134,6 +137,7 @@ class ThreeFactorSynapticPlasticity(nn.Module):
         self.lambda_kp = float(lambda_kp)
         self.c_cap = float(c_cap)
         self.apical_gain = float(apical_gain)
+        self.struct_protect = float(struct_protect)
 
         # Independent compact sparse apical feedback weights B^(l) & B_mod^(l) mirroring W^(l+1) / W_mod^(l+1)
         # (100% ZERO weight transport: initialized from independent RNG, never read W^(l+1) or W_mod^(l+1)!)
@@ -382,8 +386,13 @@ class ThreeFactorSynapticPlasticity(nn.Module):
         self,
         layers: Sequence[DendriticLayer],
         ca_states: Optional[Sequence[Optional[torch.Tensor]]] = None,
+        psi_states: Optional[Sequence[Optional[torch.Tensor]]] = None,
     ) -> List[torch.Tensor]:
-        """Consolidate traces into `(W_struct, W_mod, biases, B, B_mod)` strictly inside Ca2+ gate `Phi_cap(c_a)`."""
+        """Consolidate traces into `(W_struct, W_mod, biases, B, B_mod)` strictly inside Ca2+ gate `Phi_cap(c_a)`.
+
+        When `struct_protect > 0` and `psi_states` are provided, astrocyte gliotransmission endogenously
+        stabilizes `W_struct` by `(1 - struct_protect * psi)` while `W_mod` adapts rapidly (zero task-ID!).
+        """
         self._validate_layers(layers)
         applied_dw: List[torch.Tensor] = []
         for idx, lyr in enumerate(layers):
@@ -392,6 +401,32 @@ class ThreeFactorSynapticPlasticity(nn.Module):
             g_branch, g_soma = self._align_layer_capture_gate(lyr, ca_l)
             rho_0 = self._rho_for_layer(lyr)
 
+            # Endogenous adenosine/A1R-style stabilization of W_struct during high astrocyte modulation psi
+            if self.struct_protect > 0.0 and psi_states is not None and psi_states[idx] is not None:
+                psi_l = psi_states[idx].to(device=lyr.W.device, dtype=lyr.W.dtype)
+                if psi_l.ndim == 0:
+                    psi_hk = psi_l.view(1, 1, 1).expand(lyr.d_out, lyr.num_branches, 1)
+                elif psi_l.ndim == 3 and tuple(psi_l.shape) == (lyr.d_out, lyr.num_branches, 1):
+                    psi_hk = psi_l
+                elif psi_l.ndim == 2:
+                    psi_mean = psi_l.mean(dim=0)
+                    tile_idx = torch.arange(lyr.d_out * lyr.num_branches, device=lyr.W.device) % psi_mean.shape[0]
+                    psi_hk = psi_mean[tile_idx].view(lyr.d_out, lyr.num_branches, 1)
+                elif psi_l.ndim == 1:
+                    tile_idx = torch.arange(lyr.d_out * lyr.num_branches, device=lyr.W.device) % psi_l.shape[0]
+                    psi_hk = psi_l[tile_idx].view(lyr.d_out, lyr.num_branches, 1)
+                else:
+                    raise ValueError(
+                        f"Expected psi_states[{idx}] shape (), (A,), (B, A), or ({lyr.d_out}, {lyr.num_branches}, 1), "
+                        f"got {tuple(psi_l.shape)}"
+                    )
+                protect_factor = torch.clamp(1.0 - self.struct_protect * psi_hk, min=0.0, max=1.0)
+                g_struct_branch = g_branch * protect_factor
+                g_struct_soma = g_struct_branch.squeeze(-1).mean(dim=-1)
+            else:
+                g_struct_branch = g_branch
+                g_struct_soma = g_soma
+
             w = lyr.W
             e_s = tr.e_struct.to(device=w.device, dtype=w.dtype)
             # 1. Bidirectional metaplastic capture + gated homeostatic branch-norm scaling + KP decay (idx > 0)
@@ -399,7 +434,7 @@ class ThreeFactorSynapticPlasticity(nn.Module):
             branch_norm_sq = (w * w).sum(dim=-1, keepdim=True)
             homeo_term = self.eta_homeo * (branch_norm_sq - rho_0) * w
             kp_term = (self.lambda_kp * w) if idx > 0 else 0.0
-            dw_struct = g_branch * self.lr_struct * (e_s * meta_scale - homeo_term - kp_term)
+            dw_struct = g_struct_branch * self.lr_struct * (e_s * meta_scale - homeo_term - kp_term)
 
             lyr.W.add_(dw_struct)
             if lyr.use_dale_ei:
@@ -420,10 +455,10 @@ class ThreeFactorSynapticPlasticity(nn.Module):
             # 3. Biases (strictly inside Phi_cap -> 0.0 drift when gate is closed)
             if lyr.b_branch is not None and tr.e_b_branch is not None:
                 e_bb = tr.e_b_branch.to(device=lyr.b_branch.device, dtype=lyr.b_branch.dtype)
-                lyr.b_branch.add_(g_branch.squeeze(-1) * (self.lr_struct * e_bb))
+                lyr.b_branch.add_(g_struct_branch.squeeze(-1) * (self.lr_struct * e_bb))
             if lyr.b_soma is not None and tr.e_b_soma is not None:
                 e_bs = tr.e_b_soma.to(device=lyr.b_soma.device, dtype=lyr.b_soma.dtype)
-                lyr.b_soma.add_(g_soma * (self.lr_struct * e_bs))
+                lyr.b_soma.add_(g_struct_soma * (self.lr_struct * e_bs))
 
             # 4. Zero-weight-transport Kolen-Pollack reciprocal alignment on B^(idx - 1) & B_mod^(idx - 1)
             if idx > 0:
@@ -432,7 +467,7 @@ class ThreeFactorSynapticPlasticity(nn.Module):
                 fb_meta = 1.0 / (1.0 + self.gamma_meta * (fb_t * fb_t))
                 fb_norm_sq = (fb_t * fb_t).sum(dim=-1, keepdim=True)
                 fb_homeo = self.eta_homeo * (fb_norm_sq - rho_0) * fb_t
-                dfb = g_branch * self.lr_struct * (e_s * fb_meta - fb_homeo - self.lambda_kp * fb_t)
+                dfb = g_struct_branch * self.lr_struct * (e_s * fb_meta - fb_homeo - self.lambda_kp * fb_t)
                 fb_next = fb_t + dfb
                 if lyr.use_dale_ei:
                     signs = lyr.branch_dale_signs.to(device=w.device, dtype=w.dtype)
@@ -464,5 +499,5 @@ class ThreeFactorSynapticPlasticity(nn.Module):
         layer_inputs, basal_states = self.forward_basal_stack(layers, x, astro_psis=astro_psis)
         _, delta_vs, delta_as = self.compute_apical_local_errors(layers, basal_states, target=target)
         self.update_traces(layers, layer_inputs, basal_states, delta_vs, delta_as)
-        applied_dw = self.consolidate_with_ca(layers, ca_states=ca_states)
+        applied_dw = self.consolidate_with_ca(layers, ca_states=ca_states, psi_states=astro_psis)
         return basal_states[-1].r_basal, applied_dw
