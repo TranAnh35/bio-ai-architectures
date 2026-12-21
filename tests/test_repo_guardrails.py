@@ -99,16 +99,21 @@ def lint_tdan_source(source: str, filename: str = "<memory>") -> List[str]:
     return violations
 
 
-def phase_shuffle_1d(signal: torch.Tensor, seed: int = 0) -> torch.Tensor:
-    """Create a phase-randomized surrogate preserving power spectrum while destroying nonlinear dynamics."""
+def phase_shuffle_1d(signal: torch.Tensor, seed: int = 0, joint: bool = False) -> torch.Tensor:
+    """Create a phase-randomized surrogate preserving power spectrum while destroying nonlinear dynamics.
+
+    When `joint=True`, applies the SAME random FFT phase shift across all spatial channels so linear
+    cross-channel spatial covariance is preserved while nonlinear threshold/CICR dynamics are destroyed.
+    """
     gen = torch.Generator(device=signal.device).manual_seed(seed)
     n = signal.shape[0]
     fft_vals = torch.fft.rfft(signal, dim=0)
-    phases = torch.rand(fft_vals.shape, generator=gen, device=signal.device, dtype=signal.dtype) * (2.0 * torch.pi)
+    phase_shape = (fft_vals.shape[0], 1) if (joint and signal.ndim == 2) else fft_vals.shape
+    phases = torch.rand(phase_shape, generator=gen, device=signal.device, dtype=signal.dtype) * (2.0 * torch.pi)
     phases[0] = 0.0
     if n % 2 == 0:
         phases[-1] = 0.0
-    rotated = fft_vals.abs() * torch.exp(1j * phases)
+    rotated = fft_vals.abs() * torch.exp(1j * (torch.angle(fft_vals) + phases if joint else phases))
     return torch.fft.irfft(rotated, n=n, dim=0)
 
 
@@ -117,17 +122,29 @@ def check_bio_metric_anti_tautology(
     max_allowed_null_score: float = 0.05,
     n_trials: int = 5,
 ) -> tuple[bool, float]:
-    """Verify a biological validation score does NOT falsely claim positive advantage on null data."""
+    """Verify a biological validation score does NOT falsely claim positive advantage on 3 null surrogates:
+    (1) i.i.d. white noise, (2) independent phase-shuffled AR(1), and (3) joint multivariate
+    phase-shuffled spatially correlated AR(1) preserving linear outer-to-inner covariance.
+    """
     scores: List[float] = []
     for seed in range(n_trials):
         gen = torch.Generator().manual_seed(1000 + seed)
         white_noise = torch.randn((240, 16), generator=gen)
         scores.append(float(score_fn(white_noise)))
+
         ar = torch.zeros((240, 16))
         for t in range(1, 240):
             ar[t] = 0.85 * ar[t - 1] + 0.15 * white_noise[t]
-        shuf = phase_shuffle_1d(ar, seed=2000 + seed)
-        scores.append(float(score_fn(shuf)))
+        shuf_ind = phase_shuffle_1d(ar, seed=2000 + seed, joint=False)
+        scores.append(float(score_fn(shuf_ind)))
+
+        # Spatially correlated linear AR(1) -> joint multivariate phase shuffle preserves linear outer->inner R^2
+        common = torch.zeros((240, 1))
+        for t in range(1, 240):
+            common[t] = 0.90 * common[t - 1] + 0.10 * white_noise[t, :1]
+        corr_ar = 0.7 * common.expand(240, 16) + 0.3 * ar
+        shuf_joint = phase_shuffle_1d(corr_ar, seed=3000 + seed, joint=True)
+        scores.append(float(score_fn(shuf_joint)))
 
     mean_null = sum(scores) / len(scores)
     return (mean_null <= max_allowed_null_score), mean_null

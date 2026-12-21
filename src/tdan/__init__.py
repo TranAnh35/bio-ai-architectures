@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from .astrocyte_ca import AstrocyteState, ExcitableAstrocyteSyncytium, build_cx43_laplacian
 from .dendrite import BasalState, DendriticLayer, DendriticNMDAUnit, EIDivisiveNorm
 
 __all__ = [
+    "AstrocyteState",
     "BasalState",
     "DendriticLayer",
     "DendriticNMDAUnit",
     "EIDivisiveNorm",
+    "ExcitableAstrocyteSyncytium",
+    "build_cx43_laplacian",
 ]
