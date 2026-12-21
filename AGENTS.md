@@ -39,9 +39,10 @@ Mọi nguyên tắc được chia rõ 2 lớp: **(A) Ép bằng máy (Lint / AST
    - Mọi module lõi đặt trong `src/tdan/`; các đối thủ ML so sánh đặt riêng trong `src/tdan/baselines/`.
    - Mọi hàm lõi có kiểm thử vi phân `float64` kiểm khớp phương trình từng bước (`atol <= 1e-8`).
    - Không tạo file/folder mang hậu tố phiên bản (`_v2`, `_new`, `_old`).
-4. **Khi gặp thất bại / số xấu (Anti-Hill-Climbing):**
+4. **Khi gặp thất bại / số xấu (Anti-Hill-Climbing & No-Silent-Gate-Weakening):**
    - Báo cáo điểm yếu và quỹ đạo trạng thái hỏng (bùng nổ, bão hòa, mất hạng, dead units) **trước tiên**.
-   - **Cấm** chỉnh vặt hyperparameter hay nới lỏng assertion trong test để ép pass.
+   - **Cấm** chỉnh vặt hyperparameter, sửa ngầm tiêu chí Go/No-Go, hay nới lỏng assertion trong test để ép pass.
+   - Mọi tu chính cổng Go/No-Go do giới hạn dữ liệu hoặc kết quả bác bỏ thực nghiệm **bắt buộc** phải giữ nguyên tiêu chí gốc và ghi thành bản ghi `ADR-XXX` được đánh số rõ ràng trong `docs/tdan_master_spec.md` kèm xác nhận của Reviewer #2 và Nhà nghiên cứu.
    - Chẩn đoán ở cấp phương trình động lực học (xem biến nào bị mất cân bằng).
 5. **Chốt Gate:**
    - Gọi 1 lượt phản biện thù địch (Reviewer #2) kiểm tra toàn bộ code + kết quả của Task hiện tại.

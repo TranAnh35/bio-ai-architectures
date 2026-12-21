@@ -122,11 +122,13 @@ class ExcitableAstrocyteSyncytium(nn.Module):
             or k_serca <= 0.0
             or lambda_leak < 0.0
             or g_cicr <= 0.0
+            or theta_cicr <= 0.0
             or gamma_cicr < 0.0
             or tau_ref <= dt
         ):
             raise ValueError(
-                "Physical constants must satisfy dt,v_serca,k_serca,g_cicr > 0, lambda_leak,gamma_cicr >= 0, tau_ref > dt"
+                "Physical constants must satisfy dt,v_serca,k_serca,g_cicr,theta_cicr > 0, "
+                "lambda_leak,gamma_cicr >= 0, tau_ref > dt"
             )
         if kappa_gap < 0.0:
             raise ValueError(f"kappa_gap must be >= 0, got {kappa_gap}")

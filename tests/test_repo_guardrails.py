@@ -44,12 +44,16 @@ VERSIONED_OR_ZOMBIE_NAME_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-VERSIONED_SYMBOL_RE = re.compile(r"(?:_v\d+|V\d+)$")
+VERSIONED_SYMBOL_RE = re.compile(
+    r"(?:_v\d+|V\d+|_(?:new|old|legacy|backup|tmp|copy|archive|frozen))$",
+    flags=re.IGNORECASE,
+)
 
 FORBIDDEN_ML_SYMBOLS = {
     "Adam",
     "AdamW",
     "RMSprop",
+    "SGD",
     "CosineAnnealingLR",
     "OneCycleLR",
     "RMSNorm",
@@ -58,8 +62,15 @@ FORBIDDEN_ML_SYMBOLS = {
     "BatchNorm2d",
     "GroupNorm",
     "MultiheadAttention",
+    "GRU",
+    "LSTM",
     "ReLU",
     "relu",
+    "GELU",
+    "gelu",
+    "SiLU",
+    "silu",
+    "softmax",
     "cross_entropy",
 }
 
@@ -82,8 +93,9 @@ def lint_tdan_source(source: str, filename: str = "<memory>") -> List[str]:
             if VERSIONED_SYMBOL_RE.search(node.name):
                 violations.append(f"{filename}:{node.lineno}: versioned symbol name '{node.name}' is forbidden")
         elif isinstance(node, ast.ImportFrom):
+            is_autograd = bool(node.module and "autograd" in node.module)
             for alias in node.names:
-                if alias.name in FORBIDDEN_ML_SYMBOLS:
+                if alias.name in FORBIDDEN_ML_SYMBOLS or (is_autograd and alias.name in {"grad", "backward", "Function"}):
                     violations.append(f"{filename}:{node.lineno}: forbidden ML import '{alias.name}'")
         elif isinstance(node, ast.Attribute):
             if node.attr in FORBIDDEN_ML_SYMBOLS:
@@ -95,6 +107,13 @@ def lint_tdan_source(source: str, filename: str = "<memory>") -> List[str]:
                 violations.append(f"{filename}:{node.lineno}: forbidden ML call '{node.func.id}()'")
             elif isinstance(node.func, ast.Attribute) and node.func.attr in FORBIDDEN_CORE_METHODS:
                 violations.append(f"{filename}:{node.lineno}: forbidden call '.{node.func.attr}()'")
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "grad"
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "autograd"
+            ):
+                violations.append(f"{filename}:{node.lineno}: forbidden autograd call 'autograd.grad()'")
 
     return violations
 
@@ -122,32 +141,39 @@ def check_bio_metric_anti_tautology(
     max_allowed_null_score: float = 0.05,
     n_trials: int = 5,
 ) -> tuple[bool, float]:
-    """Verify a biological validation score does NOT falsely claim positive advantage on 3 null surrogates:
+    """Verify a biological validation score does NOT falsely claim positive advantage on ANY of 3 null families:
     (1) i.i.d. white noise, (2) independent phase-shuffled AR(1), and (3) joint multivariate
     phase-shuffled spatially correlated AR(1) preserving linear outer-to-inner covariance.
+    Enforces the cap PER FAMILY so a negative linear-surrogate score can never mask a white-noise false positive.
     """
-    scores: List[float] = []
+    wn_scores: List[float] = []
+    ind_scores: List[float] = []
+    joint_scores: List[float] = []
     for seed in range(n_trials):
         gen = torch.Generator().manual_seed(1000 + seed)
         white_noise = torch.randn((240, 16), generator=gen)
-        scores.append(float(score_fn(white_noise)))
+        wn_scores.append(float(score_fn(white_noise)))
 
         ar = torch.zeros((240, 16))
         for t in range(1, 240):
             ar[t] = 0.85 * ar[t - 1] + 0.15 * white_noise[t]
         shuf_ind = phase_shuffle_1d(ar, seed=2000 + seed, joint=False)
-        scores.append(float(score_fn(shuf_ind)))
+        ind_scores.append(float(score_fn(shuf_ind)))
 
-        # Spatially correlated linear AR(1) -> joint multivariate phase shuffle preserves linear outer->inner R^2
         common = torch.zeros((240, 1))
         for t in range(1, 240):
             common[t] = 0.90 * common[t - 1] + 0.10 * white_noise[t, :1]
         corr_ar = 0.7 * common.expand(240, 16) + 0.3 * ar
         shuf_joint = phase_shuffle_1d(corr_ar, seed=3000 + seed, joint=True)
-        scores.append(float(score_fn(shuf_joint)))
+        joint_scores.append(float(score_fn(shuf_joint)))
 
-    mean_null = sum(scores) / len(scores)
-    return (mean_null <= max_allowed_null_score), mean_null
+    fam_means = (
+        sum(wn_scores) / len(wn_scores),
+        sum(ind_scores) / len(ind_scores),
+        sum(joint_scores) / len(joint_scores),
+    )
+    worst_family_mean = max(fam_means)
+    return (worst_family_mean <= max_allowed_null_score), worst_family_mean
 
 
 def _strip_lean_comments(source: str) -> str:
@@ -332,12 +358,13 @@ def test_anti_tautology_contract_catches_tautology_and_accepts_honest_metric() -
 
     def honest_oos_gain(traces: torch.Tensor) -> float:
         y_true = traces[1:, 0]
-        y_pred_bio = 0.5 * traces[:-1, 0] + 0.5 * traces[:-1, 1]
+        # Nonlinear thresholded predictor vs matched linear AR(1) baseline on the same channel
+        y_pred_bio = 0.85 * torch.tanh(traces[:-1, 0])
         y_pred_base = 0.85 * traces[:-1, 0]
         mse_bio = float(((y_true - y_pred_bio) ** 2).mean().item())
         mse_base = float(((y_true - y_pred_base) ** 2).mean().item())
         var_y = float(((y_true - y_true.mean()) ** 2).mean().item()) + 1e-8
-        return (1.0 - mse_bio / var_y) - (1.0 - mse_base / var_y)
+        return max(0.0, 1.0 - mse_bio / var_y) - max(0.0, 1.0 - mse_base / var_y)
 
     passed_good, null_score_good = check_bio_metric_anti_tautology(honest_oos_gain)
     assert passed_good, f"Honest OOS gain wrongly flagged as tautological (null_score={null_score_good:.3f})"

@@ -3,7 +3,7 @@
 Replaces the historical tautological validation with strictly causal, out-of-sample, equal-DOF
 centripetal astrocyte Ca2+ evaluation on:
   (A) 14 real 2-photon mouse hippocampal astrocyte recordings (`data/rupprecht2024/*.tif`)
-  (B) Controlled excitable Li-Rinzel positive-control benchmark (subthreshold noise +
+  (B) Controlled reduced 2-variable excitable positive-control benchmark (subthreshold noise +
       suprathreshold bursts + refractory recovery, modeling upstream neuronal/NE drive)
   (C) 3 null surrogates (white noise, independent phase-shuffled AR(1), AND joint multivariate
       phase-shuffled AR(1) preserving linear spatial covariance while destroying nonlinear CICR).
@@ -429,9 +429,11 @@ def run_rupprecht2024_centripetal_validation(
     names: List[str] = []
     lags: List[int] = []
     lag_rs: List[float] = []
+    single_rec_mode = len(files) == 1
     for fpath in files:
         mov = load_tiff_stack(fpath)
-        dff = extract_grid_dff(mov, grid_rows=4, grid_cols=4, baseline_end=None)
+        b_end = (mov.shape[0] // 2) if single_rec_mode else None
+        dff = extract_grid_dff(mov, grid_rows=4, grid_cols=4, baseline_end=b_end)
         dffs.append(dff)
         names.append(os.path.basename(fpath))
         lg, lgr = estimate_centripetal_lag(dff)
