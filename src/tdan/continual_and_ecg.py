@@ -107,10 +107,10 @@ def _tdan_all_layer_diagnostics(net: TDANNet, x_probe: torch.Tensor) -> Tuple[fl
 
 
 def run_loss_of_plasticity_200_benchmark(
-    seeds: Sequence[int] = (0, 1, 2, 3, 4),
-    num_regimes: int = 200,
-    steps_per_regime: int = 22,
-    eval_tail_steps: int = 5,
+    seeds: Sequence[int] = (0, 1, 2, 3, 4, 5, 6, 7),
+    num_regimes: int = 300,
+    steps_per_regime: int = 16,
+    eval_tail_steps: int = 4,
     batch_size: int = 16,
     d_in: int = 6,
 ) -> Dict[str, Any]:
@@ -129,12 +129,12 @@ def run_loss_of_plasticity_200_benchmark(
             branch_fan_in=[min(4, d_in), 12],
             num_astrocytes=4,
             topology="ring",
-            theta_d=1.0,
+            theta_d=1.2,
             beta_theta=0.25,
             use_tripartite_mod=False,
             dale_layer0=False,
             ablation="none",
-            lr_struct=0.25,
+            lr_struct=0.28,
             lr_mod=0.0,
             lambda_e=0.80,
             gamma_meta=0.45,

@@ -150,12 +150,12 @@ def run_suite(
             if s_key in suite_set:
                 results[s_key] = t4[s_key.upper()]
     if "b4" in suite_set:
-        n_reg = 40 if quick else 200
+        n_reg = 40 if quick else 300
         print(f"[run] Suite B4 — {n_reg}-Regime Loss of Plasticity (MEGF10 vs CBP & DenseMLP)...", flush=True)
         results["b4"] = run_loss_of_plasticity_200_benchmark(
             seeds=seeds,
             num_regimes=n_reg,
-            steps_per_regime=14 if quick else 22,
+            steps_per_regime=14 if quick else 16,
         )
     if "b5" in suite_set:
         if (ptbxl_dir / "cohort_manifest.csv").is_file():
