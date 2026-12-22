@@ -31,7 +31,7 @@ def run_local_gate(include_lean: bool = False) -> int:
         formal_dir = REPO_ROOT / "formal" / "tdan"
         if formal_dir.is_dir():
             lake = shutil.which("lake") or str(Path.home() / ".elan" / "bin" / "lake.exe")
-            if _run([lake, "--dir", "formal/tdan", "build"]) != 0:
+            if _run([lake, "build"], cwd=formal_dir) != 0:
                 return 1
         else:
             print("[info] formal/tdan not created yet (scheduled for Task 6); skipping Lean build.")
