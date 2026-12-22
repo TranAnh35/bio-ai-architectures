@@ -125,8 +125,8 @@ def test_extended_peer_baselines_parity_and_dserine_decoupled_ablation() -> None
         syn, _, er = _measure_model_health(matched_b[b_nm], x_p, ctx_probe=c_p)
         assert syn > 0 and er > 1.05, f"{b_nm} fell back to placeholder EffRank={er}"
 
-    # Decoupled D-serine (`beta_theta`) vs `W_mod` ablation
-    ab = run_dserine_vs_wmod_ablation(seeds=(0, 1, 2))
+    # Decoupled D-serine (`beta_theta`) vs `W_mod` ablation (full 5 seeds matching AGENTS.md & manifest)
+    ab = run_dserine_vs_wmod_ablation(seeds=(0, 1, 2, 3, 4))
     sb = ab["single_branch_logic_switch"]
     assert sb["DSerine_ON"]["xor_at_rest"] == 1.0 and sb["DSerine_ON"]["or_during_wave"] == 1.0
     assert sb["DSerine_OFF"]["xor_at_rest"] == 1.0 and sb["DSerine_OFF"]["or_during_wave"] < 1.0

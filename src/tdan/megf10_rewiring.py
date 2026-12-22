@@ -313,26 +313,32 @@ class MEGF10SynapticRewiring:
                 k_br_t = global_br_t % k_dim
                 touched_branch_mask[i_out_t, k_br_t] = True
 
-                # 1. Sparse topological rewiring if F < d_in (sequential duplicate-free per selected spine)
-                if f_dim < dend.d_in:
-                    j_new_list: List[torch.Tensor] = []
-                    for pos in range(quota):
-                        io_p = i_out_t[pos]
-                        kb_p = k_br_t[pos]
-                        fs_p = f_slot_t[pos]
+                # 1-2 & 4. On-device sparse rewiring + Dale-safe W/fb init preserving exact per-spine RNG order
+                # (zero per-synapse scalar `.item()` / `float()` host syncs!)
+                w_list: List[torch.Tensor] = []
+                fb_list: List[torch.Tensor] = []
+                j_new_list: List[torch.Tensor] = []
+                fb_t = net.plasticity.feedback_weights[idx - 1] if has_fb else None
+                for pos in range(quota):
+                    io_p = i_out_t[pos]
+                    kb_p = k_br_t[pos]
+                    fs_p = f_slot_t[pos]
+                    if f_dim < dend.d_in:
                         j_new_p = self._select_new_presynaptic_index(
                             existing_row=dend.branch_idx[io_p, kb_p],
                             d_in=dend.d_in,
                             input_activity=st_m.input_activity,
                         )
                         dend.branch_idx[io_p, kb_p, fs_p] = j_new_p
-                        j_new_list.append(j_new_p)
-                    j_new_t = torch.stack(j_new_list, dim=0)
-                else:
-                    j_new_t = dend.branch_idx[i_out_t, k_br_t, f_slot_t]
+                    else:
+                        j_new_p = dend.branch_idx[io_p, kb_p, fs_p]
+                    j_new_list.append(j_new_p)
+                    w_list.append(torch.randn(1, device=dev, dtype=dtp, generator=gen)[0] * regrow_sigma)
+                    if fb_t is not None:
+                        fb_list.append(torch.randn(1, device=dev, dtype=fb_t.dtype, generator=gen)[0] * regrow_sigma)
 
-                # 2. Vectorized structural weight init preserving Dale's Law & E/I inhibitory balance
-                w_draws = torch.randn(quota, device=dev, dtype=dtp, generator=gen) * regrow_sigma
+                j_new_t = torch.stack(j_new_list, dim=0)
+                w_draws = torch.stack(w_list, dim=0)
                 if dend.use_dale_ei:
                     signs_raw = dend.dale_signs[j_new_t.long()]
                     dend.branch_dale_signs[i_out_t, k_br_t, f_slot_t] = signs_raw
@@ -351,19 +357,18 @@ class MEGF10SynapticRewiring:
                     if tr.e_mod is not None:
                         tr.e_mod[i_out_t, k_br_t, f_slot_t] = 0.0
 
-                # 4. Vectorized zero-weight-transport apical feedback resynchronization (for hidden/readout l > 0)
-                if has_fb:
-                    fb = net.plasticity.feedback_weights[idx - 1]
-                    fb_draws = torch.randn(quota, device=dev, dtype=fb.dtype, generator=gen) * regrow_sigma
+                # 4. Vectorized write of zero-weight-transport apical feedback resynchronization (l > 0)
+                if fb_t is not None:
+                    fb_draws = torch.stack(fb_list, dim=0)
                     if dend.use_dale_ei:
-                        signs_fb = dend.dale_signs[j_new_t.long()].to(dtype=fb.dtype)
+                        signs_fb = dend.dale_signs[j_new_t.long()].to(dtype=fb_t.dtype)
                         scales_fb = torch.where(
-                            signs_fb < 0.0, inh_scale_t.to(dtype=fb.dtype), torch.ones_like(signs_fb)
+                            signs_fb < 0.0, inh_scale_t.to(dtype=fb_t.dtype), torch.ones_like(signs_fb)
                         )
                         fb_vals = fb_draws.abs() * signs_fb * scales_fb
                     else:
                         fb_vals = fb_draws
-                    fb[i_out_t, k_br_t, f_slot_t] = fb_vals
+                    fb_t[i_out_t, k_br_t, f_slot_t] = fb_vals
                     if has_fb_mod:
                         net.plasticity.feedback_mod_weights[idx - 1][i_out_t, k_br_t, f_slot_t] = 0.0
 
