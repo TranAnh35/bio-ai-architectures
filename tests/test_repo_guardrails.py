@@ -107,6 +107,19 @@ def lint_tdan_source(source: str, filename: str = "<memory>") -> List[str]:
                 violations.append(f"{filename}:{node.lineno}: forbidden ML call '{node.func.id}()'")
             elif isinstance(node.func, ast.Attribute) and node.func.attr in FORBIDDEN_CORE_METHODS:
                 violations.append(f"{filename}:{node.lineno}: forbidden call '.{node.func.attr}()'")
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "to":
+                # Catch `.to("cpu")` or `.to(device="cpu")` host-sync bypasses
+                for arg in node.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.lower() == "cpu":
+                        violations.append(f"{filename}:{node.lineno}: forbidden host-sync '.to(\"cpu\")'")
+                for kw in node.keywords:
+                    if (
+                        kw.arg == "device"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                        and kw.value.value.lower() == "cpu"
+                    ):
+                        violations.append(f"{filename}:{node.lineno}: forbidden host-sync '.to(device=\"cpu\")'")
             elif (
                 isinstance(node.func, ast.Attribute)
                 and node.func.attr == "grad"
@@ -319,6 +332,8 @@ def test_ml_blacklist_ast_linter_self_test_and_tdan_scan() -> None:
         "import torch.nn.functional as F\ny = F.relu(x)\n",
         "loss.backward()\n",
         "val = tensor.item()\n",
+        "z = tensor.to('cpu')\n",
+        "z = tensor.to(device='cpu', dtype=torch.float64)\n",
         "w.data.copy_(z)\n",
         "class AstrocyteV2:\n    pass\n",
         "def update_ca_v3(x):\n    return x\n",

@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 from .models import (
+    CBPBaseline,
     DenseMLPBaseline,
+    DenseMLPClassifierBaseline,
     FastWeightsFiLMBaseline,
     SmallGRUBaseline,
     SoftMoEBaseline,
     build_matched_baselines,
+    build_matched_ecg_mlp,
+    build_matched_plasticity_baselines,
 )
 
 __all__ = [
+    "CBPBaseline",
     "DenseMLPBaseline",
+    "DenseMLPClassifierBaseline",
     "FastWeightsFiLMBaseline",
     "SmallGRUBaseline",
     "SoftMoEBaseline",
     "build_matched_baselines",
+    "build_matched_ecg_mlp",
+    "build_matched_plasticity_baselines",
 ]

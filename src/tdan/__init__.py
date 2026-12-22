@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .astrocyte_ca import AstrocyteState, ExcitableAstrocyteSyncytium, build_cx43_laplacian
 from .dendrite import BasalState, DendriticLayer, DendriticNMDAUnit, EIDivisiveNorm
+from .megf10_rewiring import LayerMEGF10State, MEGF10SynapticRewiring, dormant_branch_ratio, effective_rank
 from .network import TDANLayer, TDANNet
 from .plasticity import (
     LayerPlasticityTrace,
@@ -19,11 +20,15 @@ __all__ = [
     "DendriticNMDAUnit",
     "EIDivisiveNorm",
     "ExcitableAstrocyteSyncytium",
+    "LayerMEGF10State",
     "LayerPlasticityTrace",
+    "MEGF10SynapticRewiring",
     "TDANLayer",
     "TDANNet",
     "ThreeFactorSynapticPlasticity",
     "build_cx43_laplacian",
     "capture_gate",
+    "dormant_branch_ratio",
+    "effective_rank",
     "sparse_apical_feedback",
 ]

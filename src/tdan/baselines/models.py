@@ -120,6 +120,235 @@ class DenseMLPBaseline(nn.Module):
     def flops_per_sample(self) -> int:
         return 2 * (self.d_in * self.d_hidden + self.d_hidden * self.d_out) + 2 * self.d_hidden
 
+    @torch.no_grad()
+    def hidden_representation(self, x: torch.Tensor) -> torch.Tensor:
+        return F.relu(self.fc1(x))
+
+    @torch.no_grad()
+    def dormant_unit_ratio(self, x: torch.Tensor, threshold: float = 0.01) -> float:
+        h = self.hidden_representation(x)
+        return float((h.abs().mean(dim=0) < threshold).float().mean())
+
+
+class CBPBaseline(nn.Module):
+    """Continual Backpropagation (Dohare et al., Nature 2024) on equal-parameter 2-layer ReLU MLP + AdamW.
+
+    Tracks per-hidden-unit contribution utility:
+        u_i(t) = decay * u_i(t-1) + (1 - decay) * E_b[|h_i|] * (sum_j |W_out[j, i]|) / (sum_k |W_in[i, k]| + eps)
+    and replaces the lowest-utility mature hidden units at rate `replacement_rate`, reinitializing `W_in[i]`,
+    zeroing `W_out[:, i]` and `b[i]`, and resetting AdamW moments (`exp_avg`, `exp_avg_sq`) for replaced units.
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        d_out: int,
+        lr: float = 1e-2,
+        replacement_rate: float = 0.02,
+        decay_rate: float = 0.95,
+        maturity_threshold: int = 20,
+        seed: int = 0,
+    ) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.d_in = int(d_in)
+        self.d_hidden = int(d_hidden)
+        self.d_out = int(d_out)
+        self.replacement_rate = float(replacement_rate)
+        self.decay_rate = float(decay_rate)
+        self.maturity_threshold = int(maturity_threshold)
+        self.fc1 = nn.Linear(d_in, d_hidden)
+        self.fc2 = nn.Linear(d_hidden, d_out)
+        self.opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=1e-3)
+        self.register_buffer("utility", torch.zeros(d_hidden), persistent=False)
+        self.register_buffer("age", torch.zeros(d_hidden), persistent=False)
+        self._accum_replace = 0.0
+        self._gen = torch.Generator(device="cpu").manual_seed(seed + 1009)
+        self.total_replaced = 0
+
+    def reset_state(self, batch_size: int = 1) -> None:
+        _ = batch_size
+
+    def forward(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        _ = context_drive
+        h = F.relu(self.fc1(x))
+        return torch.tanh(self.fc2(h))
+
+    @torch.no_grad()
+    def predict(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return self.forward(x, context_drive=context_drive)
+
+    @torch.no_grad()
+    def hidden_representation(self, x: torch.Tensor) -> torch.Tensor:
+        return F.relu(self.fc1(x))
+
+    @torch.no_grad()
+    def dormant_unit_ratio(self, x: torch.Tensor, threshold: float = 0.01) -> float:
+        h = self.hidden_representation(x)
+        return float((h.abs().mean(dim=0) < threshold).float().mean())
+
+    @torch.no_grad()
+    def _cbp_update_and_replace(self, h: torch.Tensor) -> None:
+        in_norm = self.fc1.weight.abs().sum(dim=1) + 1e-8  # [H]
+        out_norm = self.fc2.weight.abs().sum(dim=0)  # [H]
+        inst_util = h.abs().mean(dim=0) * (out_norm / in_norm)
+        self.utility.mul_(self.decay_rate).add_(inst_util, alpha=1.0 - self.decay_rate)
+        self.age.add_(1.0)
+
+        eligible = self.age >= float(self.maturity_threshold)
+        n_elig = int(eligible.sum().item())
+        if n_elig == 0 or self.replacement_rate <= 0.0:
+            return
+        self._accum_replace += self.replacement_rate * float(n_elig)
+        n_rep = min(n_elig, int(self._accum_replace))
+        if n_rep <= 0:
+            return
+        self._accum_replace -= float(n_rep)
+
+        bias_corr = 1.0 - (self.decay_rate ** self.age.clamp(min=1.0))
+        corr_util = self.utility / bias_corr.clamp(min=1e-6)
+        masked = torch.where(eligible, corr_util, torch.full_like(corr_util, float("inf")))
+        _, sel = torch.topk(masked, k=n_rep, largest=False)
+
+        bound = 1.0 / (float(self.d_in) ** 0.5)
+        for u_idx in sel.tolist():
+            new_w = (torch.rand(self.d_in, generator=self._gen) * 2.0 - 1.0) * bound
+            self.fc1.weight[u_idx].copy_(new_w.to(device=self.fc1.weight.device, dtype=self.fc1.weight.dtype))
+            self.fc1.bias[u_idx].zero_()
+            self.fc2.weight[:, u_idx].zero_()
+            self.age[u_idx] = 0.0
+            self.utility[u_idx] = 0.0
+            # Reset AdamW first & second moments for the replaced unit
+            st1_w = self.opt.state.get(self.fc1.weight)
+            if st1_w and "exp_avg" in st1_w:
+                st1_w["exp_avg"][u_idx].zero_()
+                st1_w["exp_avg_sq"][u_idx].zero_()
+            st1_b = self.opt.state.get(self.fc1.bias)
+            if st1_b and "exp_avg" in st1_b:
+                st1_b["exp_avg"][u_idx].zero_()
+                st1_b["exp_avg_sq"][u_idx].zero_()
+            st2_w = self.opt.state.get(self.fc2.weight)
+            if st2_w and "exp_avg" in st2_w:
+                st2_w["exp_avg"][:, u_idx].zero_()
+                st2_w["exp_avg_sq"][:, u_idx].zero_()
+            self.total_replaced += 1
+
+    def learn_step(
+        self,
+        x: torch.Tensor,
+        target: torch.Tensor,
+        context_drive: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        _ = context_drive
+        self.opt.zero_grad()
+        h = F.relu(self.fc1(x))
+        pred = torch.tanh(self.fc2(h))
+        loss = F.mse_loss(pred, target)
+        loss.backward()
+        self.opt.step()
+        self._cbp_update_and_replace(h.detach())
+        return pred.detach()
+
+    def count_learnable_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def memory_audit(self, batch_size: int = 1, seq_len: int = 1) -> Dict[str, float]:
+        extra = (self.utility.numel() + self.age.numel()) * 4
+        return _adamw_memory_audit(
+            self, batch_size, seq_len, self.d_hidden, bptt_unroll=False, extra_state_bytes=extra
+        )
+
+    def flops_per_sample(self) -> int:
+        return 2 * (self.d_in * self.d_hidden + self.d_hidden * self.d_out) + 4 * self.d_hidden
+
+
+class DenseMLPClassifierBaseline(nn.Module):
+    """Equal-parameter 2-layer ReLU MLP trained with standard `CrossEntropyLoss` + `AdamW` (full ML fairness on ECG)."""
+
+    def __init__(self, d_in: int, d_hidden: int, n_classes: int, lr: float = 5e-3, seed: int = 0) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.d_in = int(d_in)
+        self.d_hidden = int(d_hidden)
+        self.n_classes = int(n_classes)
+        self.fc1 = nn.Linear(d_in, d_hidden)
+        self.fc2 = nn.Linear(d_hidden, n_classes)
+        self.opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=1e-3)
+
+    def reset_state(self, batch_size: int = 1) -> None:
+        _ = batch_size
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(F.relu(self.fc1(x)))
+
+    @torch.no_grad()
+    def predict_logits(self, x: torch.Tensor) -> torch.Tensor:
+        return self.forward(x)
+
+    @torch.no_grad()
+    def hidden_representation(self, x: torch.Tensor) -> torch.Tensor:
+        return F.relu(self.fc1(x))
+
+    @torch.no_grad()
+    def dormant_unit_ratio(self, x: torch.Tensor, threshold: float = 0.01) -> float:
+        h = self.hidden_representation(x)
+        return float((h.abs().mean(dim=0) < threshold).float().mean())
+
+    def learn_step(self, x: torch.Tensor, class_idx: torch.Tensor) -> torch.Tensor:
+        self.opt.zero_grad()
+        logits = self.forward(x)
+        loss = F.cross_entropy(logits, class_idx)
+        loss.backward()
+        self.opt.step()
+        return logits.detach()
+
+    def count_learnable_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def memory_audit(self, batch_size: int = 1, seq_len: int = 1) -> Dict[str, float]:
+        return _adamw_memory_audit(self, batch_size, seq_len, self.d_hidden, bptt_unroll=False)
+
+    def flops_per_sample(self) -> int:
+        return 2 * (self.d_in * self.d_hidden + self.d_hidden * self.n_classes) + 2 * self.d_hidden
+
+
+def build_matched_plasticity_baselines(
+    d_in: int,
+    d_out: int,
+    target_params: int,
+    lr: float = 1e-2,
+    cbp_replacement_rate: float = 0.03,
+    cbp_maturity: int = 20,
+    seed: int = 0,
+) -> Dict[str, nn.Module]:
+    """Instantiate parameter-matched (`<= 5%`) `DenseMLP` and `CBP` (Dohare et al., Nature 2024)."""
+    w_mlp = _match_width(target_params, lambda w: DenseMLPBaseline(d_in, w, d_out, lr=lr, seed=seed))
+    return {
+        "DenseMLP": DenseMLPBaseline(d_in, w_mlp, d_out, lr=lr, seed=seed),
+        "CBP": CBPBaseline(
+            d_in,
+            w_mlp,
+            d_out,
+            lr=lr,
+            replacement_rate=cbp_replacement_rate,
+            maturity_threshold=cbp_maturity,
+            seed=seed,
+        ),
+    }
+
+
+def build_matched_ecg_mlp(
+    d_in: int,
+    n_classes: int,
+    target_params: int,
+    lr: float = 5e-3,
+    seed: int = 0,
+) -> DenseMLPClassifierBaseline:
+    """Instantiate a parameter-matched (`<= 5%`) `DenseMLPClassifierBaseline` (CrossEntropy + AdamW)."""
+    w_mlp = _match_width(target_params, lambda w: DenseMLPClassifierBaseline(d_in, w, n_classes, lr=lr, seed=seed))
+    return DenseMLPClassifierBaseline(d_in, w_mlp, n_classes, lr=lr, seed=seed)
+
 
 class SoftMoEBaseline(nn.Module):
     """Equal-parameter Soft Mixture-of-Experts (`num_experts` MLP experts + softmax router) + `AdamW`."""
