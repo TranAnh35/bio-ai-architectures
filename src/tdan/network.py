@@ -291,9 +291,11 @@ class TDANLayer(nn.Module):
         total_branches = d_out * eff_branches
         if self.contiguous_territory and total_branches >= num_astrocytes:
             # Contiguous cortical column territory: branch index mapped monotonically to [0, A-1]
-            b2a = (torch.arange(total_branches, dtype=torch.long) * num_astrocytes) // total_branches
+            b2a = ((torch.arange(total_branches, dtype=torch.int64) * num_astrocytes) // total_branches).to(
+                dtype=torch.int32
+            )
         else:
-            b2a = torch.arange(total_branches, dtype=torch.long) % num_astrocytes
+            b2a = (torch.arange(total_branches, dtype=torch.int64) % num_astrocytes).to(dtype=torch.int32)
         self.register_buffer("branch_to_astro", b2a)
 
     def reset_astrocyte(
@@ -307,7 +309,7 @@ class TDANLayer(nn.Module):
     def map_astro_to_branches(self, astro_tensor: torch.Tensor) -> torch.Tensor:
         """Map `[B, A]` astrocyte signal to `[B, H, K]` using exact `branch_to_astro` territory ownership."""
         bsz = astro_tensor.shape[0]
-        idx = self.branch_to_astro.to(device=astro_tensor.device)
+        idx = self.branch_to_astro.to(device=astro_tensor.device, dtype=torch.long)
         gathered = astro_tensor.index_select(dim=1, index=idx)
         return gathered.view(bsz, self.dendrite.d_out, self.dendrite.num_branches)
 
@@ -325,7 +327,7 @@ class TDANLayer(nn.Module):
         """Pure local microdomain Glutamate sensing: `I_a(t) = (1/|T_a|) sum_{(i,k) in T_a} |d_{ik}(t)|`."""
         bsz = d_branch.shape[0]
         flat_abs = d_branch.abs().reshape(bsz, -1)
-        idx = self.branch_to_astro.to(device=d_branch.device).unsqueeze(0).expand(bsz, -1)
+        idx = self.branch_to_astro.to(device=d_branch.device, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
         sums = flat_abs.new_zeros(bsz, self.num_astrocytes)
         counts = flat_abs.new_zeros(bsz, self.num_astrocytes)
         sums.scatter_add_(dim=1, index=idx, src=flat_abs)
@@ -702,17 +704,15 @@ class TDANNet(nn.Module):
     ) -> torch.Tensor:
         """Label-free Early-LTP eligibility tagging at probe step `t_probe` (ZERO target/reward access!).
 
-        Computes local synaptic sensitivity `z_ikf` using unit apical drive `u_apical^(L) = +1` (e-prop),
-        ready to decay during a silent/distractor delay and consolidate when delayed reward arrives.
+        Supports BOTH scalar (`d_out == 1`) and multi-output (`d_out > 1`) heads:
+        - When `d_out == 1`: stores `[B, H, K, F]` sensitivity for unit drive `e_0 = +1` (exact O(1) e-prop).
+        - When `d_out > 1`: stores exact per-channel sensitivities `[B, O, H, K, F]` for each output
+          basis vector `e_o`, preventing cross-class interference when delayed vector error arrives.
         """
         out, layer_inputs, basal_states, psi_hk_list, _ = self.forward_step(
             x, context_drive=context_drive, surprise=None, update_astrocytes=update_astrocytes
         )
-        # Unit apical sensitivity (target - r_basal == +1.0 -> zero target information used!)
-        _, dvs_u, das_u = self.plasticity.compute_apical_local_errors(
-            self.dendrite_layers, basal_states, target=out + 1.0
-        )
-
+        d_out = int(out.shape[-1])
         z_struct: List[torch.Tensor] = []
         z_mod: List[Optional[torch.Tensor]] = []
         z_bb: List[Optional[torch.Tensor]] = []
@@ -720,25 +720,72 @@ class TDANNet(nn.Module):
         z_fg: List[Optional[torch.Tensor]] = []
         z_fb: List[Optional[torch.Tensor]] = []
 
-        for idx, lyr in enumerate(self.layers):
-            dend = lyr.dendrite
-            x_b = dend._gather_branch_inputs(layer_inputs[idx])  # [B, H, K, F]
-            da = das_u[idx]  # [B, H, K]
-            dv = dvs_u[idx]  # [B, H]
-            z_struct.append(da.unsqueeze(-1) * x_b)
-            if dend.W_mod is not None and basal_states[idx].psi is not None:
-                z_mod.append((da * basal_states[idx].psi).unsqueeze(-1) * x_b)
-            else:
-                z_mod.append(None)
-            z_bb.append(da if dend.b_branch is not None else None)
-            z_bs.append(dv if dend.b_soma is not None else None)
-            if isinstance(dend, NeuronFiLMDendriticLayer) and basal_states[idx].psi is not None and dend.last_v_pre is not None:
-                psi_soma = basal_states[idx].psi.mean(dim=-1)
-                z_fg.append(dv * dend.last_v_pre * psi_soma)
-                z_fb.append(dv * psi_soma)
-            else:
-                z_fg.append(None)
-                z_fb.append(None)
+        if d_out == 1:
+            _, dvs_u, das_u = self.plasticity.compute_apical_local_errors(
+                self.dendrite_layers, basal_states, target=out + 1.0
+            )
+            for idx, lyr in enumerate(self.layers):
+                dend = lyr.dendrite
+                x_b = dend._gather_branch_inputs(layer_inputs[idx])  # [B, H, K, F]
+                da = das_u[idx]  # [B, H, K]
+                dv = dvs_u[idx]  # [B, H]
+                z_struct.append(da.unsqueeze(-1) * x_b)
+                if dend.W_mod is not None and basal_states[idx].psi is not None:
+                    z_mod.append((da * basal_states[idx].psi).unsqueeze(-1) * x_b)
+                else:
+                    z_mod.append(None)
+                z_bb.append(da if dend.b_branch is not None else None)
+                z_bs.append(dv if dend.b_soma is not None else None)
+                if (
+                    isinstance(dend, NeuronFiLMDendriticLayer)
+                    and basal_states[idx].psi is not None
+                    and dend.last_v_pre is not None
+                ):
+                    psi_soma = basal_states[idx].psi.mean(dim=-1)
+                    z_fg.append(dv * dend.last_v_pre * psi_soma)
+                    z_fb.append(dv * psi_soma)
+                else:
+                    z_fg.append(None)
+                    z_fb.append(None)
+        else:
+            # Multi-output exact basis sensitivities `[B, O, ...]` (zero label access!)
+            dvs_per_o: List[List[torch.Tensor]] = [[] for _ in self.layers]
+            das_per_o: List[List[torch.Tensor]] = [[] for _ in self.layers]
+            for ch in range(d_out):
+                probe_target = out.clone()
+                probe_target[:, ch] = probe_target[:, ch] + 1.0
+                _, dvs_c, das_c = self.plasticity.compute_apical_local_errors(
+                    self.dendrite_layers, basal_states, target=probe_target
+                )
+                for idx in range(len(self.layers)):
+                    dvs_per_o[idx].append(dvs_c[idx])
+                    das_per_o[idx].append(das_c[idx])
+
+            for idx, lyr in enumerate(self.layers):
+                dend = lyr.dendrite
+                x_b = dend._gather_branch_inputs(layer_inputs[idx]).unsqueeze(1)  # [B, 1, H, K, F]
+                da_o = torch.stack(das_per_o[idx], dim=1)  # [B, O, H, K]
+                dv_o = torch.stack(dvs_per_o[idx], dim=1)  # [B, O, H]
+                z_struct.append(da_o.unsqueeze(-1) * x_b)  # [B, O, H, K, F]
+                if dend.W_mod is not None and basal_states[idx].psi is not None:
+                    psi_o = basal_states[idx].psi.unsqueeze(1)  # [B, 1, H, K]
+                    z_mod.append((da_o * psi_o).unsqueeze(-1) * x_b)
+                else:
+                    z_mod.append(None)
+                z_bb.append(da_o if dend.b_branch is not None else None)
+                z_bs.append(dv_o if dend.b_soma is not None else None)
+                if (
+                    isinstance(dend, NeuronFiLMDendriticLayer)
+                    and basal_states[idx].psi is not None
+                    and dend.last_v_pre is not None
+                ):
+                    psi_soma = basal_states[idx].psi.mean(dim=-1).unsqueeze(1)
+                    v_pre = dend.last_v_pre.unsqueeze(1)
+                    z_fg.append(dv_o * v_pre * psi_soma)
+                    z_fb.append(dv_o * psi_soma)
+                else:
+                    z_fg.append(None)
+                    z_fb.append(None)
 
         self._delayed_buf = _DelayedEligibilityBuffer(
             z_struct=z_struct,
@@ -773,13 +820,15 @@ class TDANNet(nn.Module):
         context_drive: Optional[torch.Tensor] = None,
         use_ca_gating: bool = True,
     ) -> None:
-        """Consolidate decayed Early-LTP eligibility tags upon delayed scalar reward/error arrival inside `Phi_cap`."""
+        """Consolidate decayed Early-LTP eligibility tags upon delayed scalar or vector error inside `Phi_cap`."""
         if self._delayed_buf is None:
             raise RuntimeError("consolidate_delayed_error() called before tag_eligibility().")
         buf = self._delayed_buf
         bsz = delayed_error.shape[0]
         dev, dtp = delayed_error.device, delayed_error.dtype
-        err = delayed_error.reshape(bsz, 1)
+        multi_out = buf.z_struct[0].ndim == 5
+        d_out = int(buf.z_struct[0].shape[1]) if multi_out else 1
+        err = delayed_error.reshape(bsz, d_out)
 
         # Advance astrocytes with delayed neuromodulatory NE pulse (`surprise`) so `Phi_cap(c_a)` gates capture!
         ca_hk_list: List[torch.Tensor] = []
@@ -792,22 +841,34 @@ class TDANNet(nn.Module):
             st_a = lyr.step_astrocyte(micro_input=ext.new_zeros(bsz, self.num_astrocytes), external_drive=ext, surprise=surprise)
             ca_hk_list.append(lyr.map_astro_to_branches(st_a.c))
 
-        # Contract per-sample delayed scalar teaching error with decayed eligibility tags (exact 3-factor e-prop!)
+        # Contract per-sample delayed error (scalar or multi-output vector) with decayed eligibility tags!
         traces: List[LayerPlasticityTrace] = []
         e_gs: List[Optional[torch.Tensor]] = []
         e_bs: List[Optional[torch.Tensor]] = []
         for idx in range(len(self.layers)):
-            e_s = (err.view(bsz, 1, 1, 1) * buf.z_struct[idx]).mean(dim=0)
-            zm = buf.z_mod[idx]
-            e_m = None if zm is None else (err.view(bsz, 1, 1, 1) * zm).mean(dim=0)
-            zbb = buf.z_b_branch[idx]
-            e_bb = None if zbb is None else (err.view(bsz, 1, 1) * zbb).mean(dim=0)
-            zbs = buf.z_b_soma[idx]
-            e_bs_i = None if zbs is None else (err * zbs).mean(dim=0)
+            if not multi_out:
+                e_s = (err.view(bsz, 1, 1, 1) * buf.z_struct[idx]).mean(dim=0)
+                zm = buf.z_mod[idx]
+                e_m = None if zm is None else (err.view(bsz, 1, 1, 1) * zm).mean(dim=0)
+                zbb = buf.z_b_branch[idx]
+                e_bb = None if zbb is None else (err.view(bsz, 1, 1) * zbb).mean(dim=0)
+                zbs = buf.z_b_soma[idx]
+                e_bs_i = None if zbs is None else (err * zbs).mean(dim=0)
+                zfg, zfb = buf.z_film_gamma[idx], buf.z_film_beta[idx]
+                e_gs.append(None if zfg is None else (err * zfg).mean(dim=0))
+                e_bs.append(None if zfb is None else (err * zfb).mean(dim=0))
+            else:
+                e_s = (err.view(bsz, d_out, 1, 1, 1) * buf.z_struct[idx]).sum(dim=1).mean(dim=0)
+                zm = buf.z_mod[idx]
+                e_m = None if zm is None else (err.view(bsz, d_out, 1, 1, 1) * zm).sum(dim=1).mean(dim=0)
+                zbb = buf.z_b_branch[idx]
+                e_bb = None if zbb is None else (err.view(bsz, d_out, 1, 1) * zbb).sum(dim=1).mean(dim=0)
+                zbs = buf.z_b_soma[idx]
+                e_bs_i = None if zbs is None else (err.view(bsz, d_out, 1) * zbs).sum(dim=1).mean(dim=0)
+                zfg, zfb = buf.z_film_gamma[idx], buf.z_film_beta[idx]
+                e_gs.append(None if zfg is None else (err.view(bsz, d_out, 1) * zfg).sum(dim=1).mean(dim=0))
+                e_bs.append(None if zfb is None else (err.view(bsz, d_out, 1) * zfb).sum(dim=1).mean(dim=0))
             traces.append(LayerPlasticityTrace(e_struct=e_s, e_mod=e_m, e_b_branch=e_bb, e_b_soma=e_bs_i))
-            zfg, zfb = buf.z_film_gamma[idx], buf.z_film_beta[idx]
-            e_gs.append(None if zfg is None else (err * zfg).mean(dim=0))
-            e_bs.append(None if zfb is None else (err * zfb).mean(dim=0))
 
         self.plasticity._traces = traces
         ca_arg = [c.mean(dim=0).unsqueeze(-1) for c in ca_hk_list] if use_ca_gating else None
@@ -872,6 +933,7 @@ class TDANNet(nn.Module):
         #   `z_struct, z_mod, z_b_branch, z_b_soma` which replaces `x_b` once tagged, zero double-counting!)
         act_bytes = 0
         delayed_buf_bytes = 0
+        d_out_head = self.dims[-1]
         for lyr in self.layers:
             d = lyr.dendrite
             hkf = d.d_out * d.num_branches * d.branch_fan_in
@@ -879,7 +941,8 @@ class TDANNet(nn.Module):
             if delayed_mode:
                 act_bytes += batch_size * (7 * hk + 6 * d.d_out) * 4
                 n_w_tags = 2 if d.W_mod is not None else 1
-                delayed_buf_bytes += batch_size * (n_w_tags * hkf + hk + d.d_out) * 4
+                # Multi-output tag_eligibility stores [B, O, ...] when d_out_head > 1, plus psi_at_probe [B, H, K]
+                delayed_buf_bytes += batch_size * (d_out_head * (n_w_tags * hkf + hk + d.d_out) + hk) * 4
             else:
                 act_bytes += batch_size * (hkf + 7 * hk + 6 * d.d_out) * 4
 

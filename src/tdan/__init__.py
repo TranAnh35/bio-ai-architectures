@@ -4,6 +4,13 @@ from __future__ import annotations
 
 from .astrocyte_ca import AstrocyteState, ExcitableAstrocyteSyncytium, build_cx43_laplacian
 from .dendrite import BasalState, DendriticLayer, DendriticNMDAUnit, EIDivisiveNorm
+from .in_silico_knockouts import (
+    run_all_task7_in_silico_knockouts,
+    run_apv_nmda_block_prediction,
+    run_carbenoxolone_cx43_knockout_prediction,
+    run_ip3r2_knockout_prediction,
+    run_norepinephrine_modulation_prediction,
+)
 from .megf10_rewiring import LayerMEGF10State, MEGF10SynapticRewiring, dormant_branch_ratio, effective_rank
 from .network import TDANLayer, TDANNet
 from .plasticity import (
@@ -30,5 +37,10 @@ __all__ = [
     "capture_gate",
     "dormant_branch_ratio",
     "effective_rank",
+    "run_all_task7_in_silico_knockouts",
+    "run_apv_nmda_block_prediction",
+    "run_carbenoxolone_cx43_knockout_prediction",
+    "run_ip3r2_knockout_prediction",
+    "run_norepinephrine_modulation_prediction",
     "sparse_apical_feedback",
 ]

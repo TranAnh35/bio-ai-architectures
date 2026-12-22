@@ -107,17 +107,17 @@ def _build_sparse_branch_indices(
     branch_fan_in: int,
     seed: int = 0,
 ) -> torch.Tensor:
-    """Construct compact deterministic anatomical presynaptic index table `[H, K, F]` (no dense zero storage)."""
+    """Construct compact deterministic `int32` anatomical presynaptic index table `[H, K, F]` (50% less RAM vs int64)."""
     fan = min(max(1, int(branch_fan_in)), int(d_in))
     if fan >= d_in:
-        base = torch.arange(d_in, dtype=torch.long)
+        base = torch.arange(d_in, dtype=torch.int32)
         return base.view(1, 1, d_in).expand(d_out, num_branches, d_in).clone()
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
-    idx = torch.empty(d_out, num_branches, fan, dtype=torch.long)
+    idx = torch.empty(d_out, num_branches, fan, dtype=torch.int32)
     for i in range(d_out):
         for k in range(num_branches):
             perm = torch.randperm(d_in, generator=gen)[:fan]
-            idx[i, k] = torch.sort(perm).values
+            idx[i, k] = torch.sort(perm).values.to(dtype=torch.int32)
     return idx
 
 
@@ -189,9 +189,9 @@ class DendriticLayer(nn.Module):
             n_exc = max(1, min(self.d_in - 1, int(round(self.d_in * float(excitatory_frac)))))
         else:
             n_exc = 1
-        col_signs = torch.ones(self.d_in, dtype=torch.float32)
+        col_signs = torch.ones(self.d_in, dtype=torch.int8)
         if n_exc < self.d_in:
-            col_signs[n_exc:] = -1.0
+            col_signs[n_exc:] = -1
         self.register_buffer("dale_signs", col_signs)
         self.register_buffer("branch_dale_signs", col_signs[branch_idx])
 
@@ -202,7 +202,7 @@ class DendriticLayer(nn.Module):
             col_scale = torch.ones(self.d_in, dtype=torch.float32)
             if 0 < n_exc < self.d_in:
                 col_scale[n_exc:] = float(n_exc) / float(self.d_in - n_exc)
-            w_init = w_mag * col_signs[branch_idx] * col_scale[branch_idx]
+            w_init = w_mag * col_signs[branch_idx].to(dtype=torch.float32) * col_scale[branch_idx]
         else:
             w_init = torch.randn(self.d_out, self.num_branches, self.branch_fan_in) * init_std
         self.W = nn.Parameter(w_init)
@@ -253,7 +253,7 @@ class DendriticLayer(nn.Module):
         if self.branch_fan_in == self.d_in:
             return w_eff
         dense = w_eff.new_zeros(self.d_out, self.num_branches, self.d_in)
-        dense.scatter_(dim=-1, index=self.branch_idx, src=w_eff)
+        dense.scatter_(dim=-1, index=self.branch_idx.long(), src=w_eff)
         return dense
 
     def _align_astro_psi(self, astro_psi: torch.Tensor, batch_size: int) -> torch.Tensor:

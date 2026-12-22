@@ -1,7 +1,7 @@
 # Đặc Tả Triển Khai Kiến Trúc TDAN (`src/tdan/`)
 **Tripartite Dendrite–Astrocyte Network với Động Lực Ca²⁺ Hưng Phấn & Học Cục Bộ 3 Nhân Tố**
 
-> **Trạng thái:** `TASK 6 PASS (GATE 6 LEAN 4 CERTIFIED; REVIEWER #2 PASS) — TASK 7 IN-SILICO KNOCKOUTS & FINAL ADVERSARIAL REVIEW UNLOCKED`  
+> **Trạng thái:** `TASK 7 PASS (GATE 7 — TDAN v1 COMPLETE: 8/8 GATES PASS, PRE-TASK-7 HARDENED, LEAN 4 CERTIFIED, 4 IN-SILICO KNOCKOUTS VERIFIED; REVIEWER #2 ROUND-2 PASS)`  
 > **Quản lý phiên bản:** Kiến trúc sạch duy nhất trong `src/tdan/`. Mọi nghiên cứu/kiến trúc trước đó (`MGDAN`, `SDAS`) được lưu trong lịch sử Git/GitHub, không giữ thư mục đóng băng trong working tree và tuyệt đối không đặt hậu tố phiên bản (`_v2`, `_new`, `_old`) cho file/thư mục/class.  
 > **Quy ước chống trôi:** Mọi task phải tuân thủ 6 nguyên tắc trong `AGENTS.md` và vượt qua **Go/No-Go Gate** cứng trước khi mở khóa task tiếp theo. **Cấm sửa tiêu chí Pass/Fail sau khi đã chạy thực nghiệm.**
 
@@ -255,7 +255,7 @@ Kiến trúc và thuật toán tối ưu hóa hợp nhất thành 1 hệ phươn
 | **4** | Tích hợp TDAN + 3 Đấu trường Bio + Ablation | `src/tdan/network.py`, `src/tdan/benchmarks.py`, `src/tdan/baselines/models.py`, `tests/test_tdan_network.py` | 5-seed `TDAN_Full` thắng MỌI ablation (`p<0.05`) trên đấu trường chức năng, `<=5%` tham số, `+15%` vượt `DenseMLP`/`SoftMoE` & giảm `>=50%` VRAM so với BPTT `SmallGRU`/`FastWeightsFiLM` trên B1/B2 (kèm thưởng trễ 10 bước & sóng Cx43 nút đơn), B3 không oracle giảm quên `>50%`; Reviewer #2 Round-2 PASS | **PASS (Gate 4)** |
 | **5** | MEGF10 Rewiring + Dữ liệu Thực + Pareto 4 trục | `src/tdan/megf10_rewiring.py`, `src/tdan/continual_and_ecg.py`, `scripts/run_tdan_suite.py`, `tests/test_tdan_megf10.py` | B4 đẳng phương sai 300 chế độ × 8 seeds: `drop = 0.0%` (`per-seed 0.99%`), `dormant = 0.0%`, thắng `wo_MEGF10` (`p=4.9e-4`) & `DenseMLP` (`p=2.5e-10`); B5 `PTB-XL` (600 bệnh nhân, `overlap=0`) ghi nhận bác bỏ trung thực **`ADR-002`**; bảng Pareto 4 trục đầy đủ | **PASS (Gate 5 — B4 + ADR-002 APPROVED)** |
 | **6** | Chứng nhận Hình thức Lean 4 (3 định lý sâu) | `formal/tdan/` | `lake build` PASS, `0 sorry/axiom`, vượt Anti-Triviality | **PASS (Gate 6 — 6570 jobs, Reviewer #2 PASS)** |
-| **7** | 4 Can thiệp In-Silico + Adversarial Review | `docs/tdan_validation_report.md` | 4 dự đoán bác bỏ được + PASS Adversarial Review | **ĐANG TRIỂN KHAI** |
+| **7** | 4 Can thiệp In-Silico + Adversarial Review | `src/tdan/in_silico_knockouts.py`, `tests/test_tdan_knockouts.py`, `docs/tdan_validation_report.md` | 4 dự đoán bác bỏ được (`p < 0.02`, phân ly kép IP₃R2-KO vs D-APV trên `TDANNet` thật, NE chữ U ngược cùng `c_cap=0.08` + Rupprecht `n=14`) + Pre-Task-7 Hardening + Reviewer #2 Round-2 PASS | **PASS (Gate 7 — v1 COMPLETE)** |
 
 ---
 

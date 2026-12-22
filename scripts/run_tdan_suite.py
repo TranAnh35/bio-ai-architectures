@@ -49,8 +49,10 @@ def _build_pareto_rows(results: Dict[str, Any]) -> List[Dict[str, Any]]:
     for key, res in results.items():
         if key in ("b1", "b2", "b3"):
             mlp_kb = float(res.get("DenseMLP", {}).get("train_kb", 0.0))
+            mlp_b1 = float(res.get("DenseMLP", {}).get("online_b1_kb", mlp_kb))
             for model_name, metrics in res.items():
                 train_kb = float(metrics.get("train_kb", 0.0))
+                online_b1_kb = float(metrics.get("online_b1_kb", train_kb))
                 rows.append(
                     {
                         "suite": key.upper(),
@@ -58,15 +60,16 @@ def _build_pareto_rows(results: Dict[str, Any]) -> List[Dict[str, Any]]:
                         "params": int(round(float(metrics.get("params", 0.0)))),
                         "primary_metric": float(metrics.get("acc_mean", 0.0)),
                         "secondary_metric": float(metrics.get("forgetting_mean", 0.0)),
-                        "wall_ms_per_step": 0.0,
+                        "wall_ms_per_step": float(metrics.get("wall_ms_per_step", 0.0)),
                         "train_total_kb": train_kb,
-                        "online_b1_train_kb": float(metrics.get("online_b1_kb", train_kb)),
-                        "infer_total_kb": 0.0,
+                        "online_b1_train_kb": online_b1_kb,
+                        "infer_total_kb": float(metrics.get("infer_kb", 0.0)),
                         "mem_ratio_vs_mlp": (train_kb / mlp_kb) if mlp_kb > 0.0 else 0.0,
+                        "online_b1_mem_ratio_vs_mlp": (online_b1_kb / mlp_b1) if mlp_b1 > 0.0 else 0.0,
                         "flops_per_sample": int(round(float(metrics.get("flops", 0.0)))),
-                        "effective_synops": 0,
-                        "dormant_ratio": -1.0,
-                        "effective_rank": -1.0,
+                        "effective_synops": int(round(float(metrics.get("effective_synops", 0.0)))),
+                        "dormant_ratio": float(metrics.get("dormant_ratio", 0.0)),
+                        "effective_rank": float(metrics.get("effective_rank", 0.0)),
                     }
                 )
             continue

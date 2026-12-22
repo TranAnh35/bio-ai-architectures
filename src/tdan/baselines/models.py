@@ -48,24 +48,50 @@ def _adamw_memory_audit(
 
 
 class DenseMLPBaseline(nn.Module):
-    """Standard 2-layer Dense MLP (`Linear -> ReLU -> Linear`) trained with `AdamW`."""
+    """Standard 2-layer Dense MLP (`Linear -> ReLU -> Linear`) trained with `AdamW`.
 
-    def __init__(self, d_in: int, d_hidden: int, d_out: int, lr: float = 1e-2, seed: int = 0) -> None:
+    When `d_ctx > 0`, concatenates `context_drive` directly to the input so the MLP is NOT cue-blind
+    on contextual working-memory tasks (while still lacking recurrent temporal state).
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        d_out: int,
+        d_ctx: int = 0,
+        lr: float = 1e-2,
+        seed: int = 0,
+    ) -> None:
         super().__init__()
         torch.manual_seed(seed)
         self.d_in = int(d_in)
+        self.d_ctx = int(d_ctx)
         self.d_hidden = int(d_hidden)
         self.d_out = int(d_out)
-        self.fc1 = nn.Linear(d_in, d_hidden)
+        self.fc1 = nn.Linear(d_in + d_ctx, d_hidden)
         self.fc2 = nn.Linear(d_hidden, d_out)
         self.opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=1e-3)
 
     def reset_state(self, batch_size: int = 1) -> None:
         _ = batch_size
 
+    def _concat_in(self, x: torch.Tensor, context_drive: Optional[torch.Tensor]) -> torch.Tensor:
+        if self.d_ctx == 0:
+            return x
+        if context_drive is None:
+            return torch.cat([x, x.new_zeros(*x.shape[:-1], self.d_ctx)], dim=-1)
+        drv = context_drive.to(device=x.device, dtype=x.dtype)
+        if drv.ndim == x.ndim - 1:
+            drv = drv.unsqueeze(-1)
+        if drv.shape[-1] == 1 and self.d_ctx > 1:
+            drv = drv.expand(*x.shape[:-1], self.d_ctx)
+        elif drv.shape[-1] > self.d_ctx:
+            drv = drv[..., : self.d_ctx]
+        return torch.cat([x, drv], dim=-1)
+
     def forward(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
-        _ = context_drive
-        h = F.relu(self.fc1(x))
+        h = F.relu(self.fc1(self._concat_in(x, context_drive)))
         return torch.tanh(self.fc2(h))
 
     @torch.no_grad()
@@ -91,8 +117,8 @@ class DenseMLPBaseline(nn.Module):
         target_final: torch.Tensor,
         context_seq: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        _ = context_seq
-        return self.learn_step(x_seq[:, -1, :], target_final)
+        c_last = None if context_seq is None else context_seq[:, -1, :]
+        return self.learn_step(x_seq[:, -1, :], target_final, context_drive=c_last)
 
     def train_sequence_multi_step(
         self,
@@ -101,10 +127,11 @@ class DenseMLPBaseline(nn.Module):
         loss_mask: torch.Tensor,
         context_seq: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        _ = context_seq
         self.opt.zero_grad()
         bsz, t_len, _ = x_seq.shape
-        preds = self.forward(x_seq.reshape(bsz * t_len, self.d_in)).view(bsz, t_len, self.d_out)
+        x_flat = x_seq.reshape(bsz * t_len, self.d_in)
+        c_flat = None if context_seq is None else context_seq.reshape(bsz * t_len, context_seq.shape[-1])
+        preds = self.forward(x_flat, context_drive=c_flat).view(bsz, t_len, self.d_out)
         diff = (preds - target_seq) ** 2
         loss = (diff * loss_mask.unsqueeze(-1)).sum() / loss_mask.sum().clamp(min=1.0)
         loss.backward()
@@ -118,15 +145,23 @@ class DenseMLPBaseline(nn.Module):
         return _adamw_memory_audit(self, batch_size, seq_len, self.d_hidden, bptt_unroll=False)
 
     def flops_per_sample(self) -> int:
-        return 2 * (self.d_in * self.d_hidden + self.d_hidden * self.d_out) + 2 * self.d_hidden
+        return 2 * ((self.d_in + self.d_ctx) * self.d_hidden + self.d_hidden * self.d_out) + 2 * self.d_hidden
+
+    def effective_synops(self) -> int:
+        return (self.d_in + self.d_ctx) * self.d_hidden + self.d_hidden * self.d_out
 
     @torch.no_grad()
-    def hidden_representation(self, x: torch.Tensor) -> torch.Tensor:
-        return F.relu(self.fc1(x))
+    def hidden_representation(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return F.relu(self.fc1(self._concat_in(x, context_drive)))
 
     @torch.no_grad()
-    def dormant_unit_ratio(self, x: torch.Tensor, threshold: float = 0.01) -> float:
-        h = self.hidden_representation(x)
+    def dormant_unit_ratio(
+        self,
+        x: torch.Tensor,
+        threshold: float = 0.01,
+        context_drive: Optional[torch.Tensor] = None,
+    ) -> float:
+        h = self.hidden_representation(x, context_drive=context_drive)
         return float((h.abs().mean(dim=0) < threshold).float().mean())
 
 
@@ -439,6 +474,14 @@ class SoftMoEBaseline(nn.Module):
             + 4 * self.num_experts
         )
 
+    def effective_synops(self) -> int:
+        return self.d_in * self.num_experts + self.num_experts * (self.d_in * self.d_expert + self.d_expert * self.d_out)
+
+    @torch.no_grad()
+    def hidden_representation(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        _ = context_drive
+        return torch.cat([F.relu(fc1(x)) for fc1 in self.experts_fc1], dim=-1)
+
 
 class FastWeightsFiLMBaseline(nn.Module):
     """Real Outer-Product Fast Weights (Ba 2016 / Kozachkov 2023) + Learnable-Decay Signed FiLM + `AdamW`.
@@ -609,6 +652,38 @@ class FastWeightsFiLMBaseline(nn.Module):
             + 4 * self.d_hidden * self.d_hidden
         )
 
+    def effective_synops(self) -> int:
+        return (
+            self.d_in * self.d_hidden
+            + 2 * self.eff_ctx * self.d_hidden
+            + self.d_hidden * self.d_out
+            + self.d_hidden * self.d_hidden
+        )
+
+    @torch.no_grad()
+    def hidden_representation(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        bsz = x.shape[0]
+        if self.ctx_state.shape[0] != bsz:
+            self.reset_state(batch_size=bsz)
+        eta_c = torch.sigmoid(self.eta_ctx_logit)
+        if self.d_ctx > 0:
+            if context_drive is None:
+                drv = x.new_zeros(bsz, self.eff_ctx)
+            else:
+                drv = context_drive.to(device=x.device, dtype=x.dtype)
+                if drv.ndim == 1:
+                    drv = drv.unsqueeze(-1)
+                if drv.shape[1] != self.eff_ctx:
+                    drv = drv[:, : self.eff_ctx] if drv.shape[1] > self.eff_ctx else F.pad(drv, (0, self.eff_ctx - drv.shape[1]))
+        else:
+            drv = x.abs()
+        ctx_next = (1.0 - eta_c) * self.ctx_state + eta_c * drv
+        h_lin = self.fc1(x)
+        gamma = torch.clamp(1.0 + self.film_gamma(ctx_next), min=-3.0, max=3.0)
+        beta = self.film_beta(ctx_next)
+        h_mod = F.relu(gamma * h_lin + beta)
+        return h_mod + 0.25 * torch.bmm(self.fast_A, h_mod.unsqueeze(-1)).squeeze(-1)
+
 
 class SmallGRUBaseline(nn.Module):
     """Equal-parameter `nn.GRU` + Linear readout trained with full BPTT + `AdamW` (strong recurrent upper bound)."""
@@ -732,6 +807,274 @@ def _match_width(target_params: int, builder: Callable[[int], nn.Module], min_w:
     return best_w
 
 
+class EPropRSNNBaseline(nn.Module):
+    """Online O(1)-VRAM Recurrent Leaky-Integrator Network trained with e-prop (Bellec et al., Nat. Comm. 2020).
+
+    Strictly ZERO BPTT: maintains local forward eligibility traces (`e_in`, `e_rec`, `e_b`) updated at each
+    timestep with leak `alpha` and broadcasts output errors through fixed random feedback `B_fb` (broadcast
+    alignment / random e-prop). Serves as the direct bio-plausible online RNN peer baseline on B1 & B2.
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        d_out: int,
+        d_ctx: int = 1,
+        alpha: float = 0.90,
+        lr: float = 1.5e-2,
+        seed: int = 0,
+    ) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.d_in = int(d_in)
+        self.d_ctx = int(d_ctx)
+        self.d_tot = self.d_in + self.d_ctx
+        self.d_hidden = int(d_hidden)
+        self.d_out = int(d_out)
+        self.alpha = float(alpha)
+        self.lr = float(lr)
+
+        s_in = 1.0 / (self.d_tot ** 0.5)
+        s_rec = 0.85 / (self.d_hidden ** 0.5)
+        s_out = 1.0 / (self.d_hidden ** 0.5)
+        self.W_in = nn.Parameter(torch.randn(self.d_hidden, self.d_tot) * s_in)
+        self.W_rec = nn.Parameter(torch.randn(self.d_hidden, self.d_hidden) * s_rec)
+        self.b_rec = nn.Parameter(torch.zeros(self.d_hidden))
+        self.W_out = nn.Parameter(torch.randn(self.d_out, self.d_hidden) * s_out)
+        self.b_out = nn.Parameter(torch.zeros(self.d_out))
+        self.register_buffer("B_fb", torch.randn(self.d_hidden, self.d_out) * s_out)
+
+        self.register_buffer("h_state", torch.zeros(1, self.d_hidden), persistent=False)
+        self.register_buffer("e_in", torch.zeros(1, self.d_hidden, self.d_tot), persistent=False)
+        self.register_buffer("e_rec", torch.zeros(1, self.d_hidden, self.d_hidden), persistent=False)
+        self.register_buffer("e_b", torch.zeros(1, self.d_hidden), persistent=False)
+
+    def reset_state(self, batch_size: int = 1) -> None:
+        dev, dtp = self.W_in.device, self.W_in.dtype
+        self.h_state = torch.zeros(batch_size, self.d_hidden, device=dev, dtype=dtp)
+        self.e_in = torch.zeros(batch_size, self.d_hidden, self.d_tot, device=dev, dtype=dtp)
+        self.e_rec = torch.zeros(batch_size, self.d_hidden, self.d_hidden, device=dev, dtype=dtp)
+        self.e_b = torch.zeros(batch_size, self.d_hidden, device=dev, dtype=dtp)
+
+    def _concat_in(self, x: torch.Tensor, context_drive: Optional[torch.Tensor]) -> torch.Tensor:
+        if self.d_ctx == 0:
+            return x
+        if context_drive is None:
+            return torch.cat([x, x.new_zeros(*x.shape[:-1], self.d_ctx)], dim=-1)
+        drv = context_drive.to(device=x.device, dtype=x.dtype)
+        if drv.ndim == x.ndim - 1:
+            drv = drv.unsqueeze(-1)
+        if drv.shape[-1] == 1 and self.d_ctx > 1:
+            drv = drv.expand(*x.shape[:-1], self.d_ctx)
+        elif drv.shape[-1] > self.d_ctx:
+            drv = drv[..., : self.d_ctx]
+        return torch.cat([x, drv], dim=-1)
+
+    @torch.no_grad()
+    def _step_eprop(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        bsz = x.shape[0]
+        if self.h_state.shape[0] != bsz:
+            self.reset_state(batch_size=bsz)
+        u = self._concat_in(x, context_drive)
+        h_prev = self.h_state
+        pre = F.linear(u, self.W_in, self.b_rec) + F.linear(h_prev, self.W_rec)
+        act = torch.tanh(pre)
+        psi_h = (1.0 - self.alpha) * (1.0 - act * act)
+        h_next = self.alpha * h_prev + (1.0 - self.alpha) * act
+
+        self.e_in = self.alpha * self.e_in + psi_h.unsqueeze(-1) * u.unsqueeze(1)
+        self.e_rec = self.alpha * self.e_rec + psi_h.unsqueeze(-1) * h_prev.unsqueeze(1)
+        self.e_b = self.alpha * self.e_b + psi_h
+        self.h_state = h_next
+        return torch.tanh(F.linear(h_next, self.W_out, self.b_out))
+
+    @torch.no_grad()
+    def predict(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return self._step_eprop(x, context_drive=context_drive)
+
+    @torch.no_grad()
+    def _apply_local_error(self, pred: torch.Tensor, target: torch.Tensor) -> None:
+        err = (target - pred) * (1.0 - pred * pred)
+        L_h = F.linear(err, self.B_fb)
+        inv_b = 1.0 / float(pred.shape[0])
+        d_wout = torch.einsum("bo,bh->oh", err, self.h_state) * inv_b
+        d_bout = err.mean(dim=0)
+        d_win = torch.einsum("bh,bhi->hi", L_h, self.e_in) * inv_b
+        d_wrec = torch.einsum("bh,bhj->hj", L_h, self.e_rec) * inv_b
+        d_brec = (L_h * self.e_b).mean(dim=0)
+        self.W_out.add_(torch.clamp(d_wout, -1.0, 1.0), alpha=self.lr)
+        self.b_out.add_(torch.clamp(d_bout, -1.0, 1.0), alpha=self.lr)
+        self.W_in.add_(torch.clamp(d_win, -1.0, 1.0), alpha=self.lr)
+        self.W_rec.add_(torch.clamp(d_wrec, -1.0, 1.0), alpha=self.lr)
+        self.b_rec.add_(torch.clamp(d_brec, -1.0, 1.0), alpha=self.lr)
+
+    @torch.no_grad()
+    def learn_step(
+        self,
+        x: torch.Tensor,
+        target: torch.Tensor,
+        context_drive: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        pred = self._step_eprop(x, context_drive=context_drive)
+        self._apply_local_error(pred, target)
+        return pred
+
+    @torch.no_grad()
+    def train_sequence_step(
+        self,
+        x_seq: torch.Tensor,
+        target_final: torch.Tensor,
+        context_seq: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        bsz, t_len, _ = x_seq.shape
+        self.reset_state(batch_size=bsz)
+        pred = torch.zeros(bsz, self.d_out, device=x_seq.device, dtype=x_seq.dtype)
+        for t in range(t_len):
+            c_t = None if context_seq is None else context_seq[:, t, :]
+            pred = self._step_eprop(x_seq[:, t, :], context_drive=c_t)
+        self._apply_local_error(pred, target_final)
+        return pred
+
+    @torch.no_grad()
+    def train_sequence_multi_step(
+        self,
+        x_seq: torch.Tensor,
+        target_seq: torch.Tensor,
+        loss_mask: torch.Tensor,
+        context_seq: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        bsz, t_len, _ = x_seq.shape
+        self.reset_state(batch_size=bsz)
+        pred = torch.zeros(bsz, self.d_out, device=x_seq.device, dtype=x_seq.dtype)
+        for t in range(t_len):
+            c_t = None if context_seq is None else context_seq[:, t, :]
+            pred = self._step_eprop(x_seq[:, t, :], context_drive=c_t)
+            if float(loss_mask[:, t].max().item()) > 0.0:
+                m_t = loss_mask[:, t].unsqueeze(-1)
+                self._apply_local_error(pred, pred + m_t * (target_seq[:, t, :] - pred))
+        return pred
+
+    def count_learnable_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def memory_audit(self, batch_size: int = 1, seq_len: int = 1) -> Dict[str, float]:
+        _ = seq_len
+        w_bytes = sum(p.numel() * p.element_size() for p in self.parameters())
+        fb_bytes = self.B_fb.numel() * self.B_fb.element_size()
+        state_bytes = batch_size * self.d_hidden * 4
+        trace_bytes = batch_size * (self.d_hidden * self.d_tot + self.d_hidden * self.d_hidden + self.d_hidden) * 4
+        return {
+            "learnable_params": float(self.count_learnable_params()),
+            "weights_kb": w_bytes / 1024.0,
+            "opt_and_grad_kb": 0.0,
+            "bptt_tape_kb": (fb_bytes + state_bytes + trace_bytes) / 1024.0,
+            "infer_total_kb": (w_bytes + state_bytes) / 1024.0,
+            "train_total_kb": (w_bytes + fb_bytes + state_bytes + trace_bytes) / 1024.0,
+        }
+
+    def flops_per_sample(self) -> int:
+        return 2 * (self.d_tot * self.d_hidden + self.d_hidden * self.d_hidden + self.d_hidden * self.d_out) + 4 * self.d_hidden
+
+    def effective_synops(self) -> int:
+        return self.d_tot * self.d_hidden + self.d_hidden * self.d_hidden + self.d_hidden * self.d_out
+
+
+class EWCMLPBaseline(nn.Module):
+    """Online Diagonal-Fisher EWC 2-layer MLP (Kirkpatrick et al., PNAS 2017; Schwarz et al., ICML 2018)."""
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        d_out: int,
+        lr: float = 1.5e-2,
+        lambda_ewc: float = 25.0,
+        fisher_decay: float = 0.985,
+        anchor_ema: float = 0.005,
+        seed: int = 0,
+    ) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.d_in = int(d_in)
+        self.d_hidden = int(d_hidden)
+        self.d_out = int(d_out)
+        self.lambda_ewc = float(lambda_ewc)
+        self.fisher_decay = float(fisher_decay)
+        self.anchor_ema = float(anchor_ema)
+        self.fc1 = nn.Linear(d_in, d_hidden)
+        self.fc2 = nn.Linear(d_hidden, d_out)
+        self.opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=1e-4)
+        self._fisher: Dict[str, torch.Tensor] = {n: torch.zeros_like(p) for n, p in self.named_parameters()}
+        self._anchor: Dict[str, torch.Tensor] = {n: p.detach().clone() for n, p in self.named_parameters()}
+
+    def reset_state(self, batch_size: int = 1) -> None:
+        _ = batch_size
+
+    def forward(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        _ = context_drive
+        return torch.tanh(self.fc2(F.relu(self.fc1(x))))
+
+    @torch.no_grad()
+    def predict(self, x: torch.Tensor, context_drive: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return self.forward(x, context_drive=context_drive)
+
+    def learn_step(
+        self,
+        x: torch.Tensor,
+        target: torch.Tensor,
+        context_drive: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        self.opt.zero_grad()
+        pred = self.forward(x, context_drive=context_drive)
+        task_loss = F.mse_loss(pred, target)
+        ewc_pen = pred.new_tensor(0.0)
+        for name, p in self.named_parameters():
+            f_p = self._fisher[name].to(device=p.device, dtype=p.dtype)
+            a_p = self._anchor[name].to(device=p.device, dtype=p.dtype)
+            ewc_pen = ewc_pen + (f_p * (p - a_p) ** 2).sum()
+        total_loss = task_loss + 0.5 * self.lambda_ewc * ewc_pen
+        total_loss.backward()
+        with torch.no_grad():
+            for name, p in self.named_parameters():
+                if p.grad is not None:
+                    g2 = p.grad.detach() ** 2
+                    self._fisher[name] = self.fisher_decay * self._fisher[name].to(device=p.device) + (
+                        1.0 - self.fisher_decay
+                    ) * g2
+        self.opt.step()
+        with torch.no_grad():
+            for name, p in self.named_parameters():
+                self._anchor[name] = (1.0 - self.anchor_ema) * self._anchor[name].to(
+                    device=p.device
+                ) + self.anchor_ema * p.detach()
+        return pred.detach()
+
+    def count_learnable_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def memory_audit(self, batch_size: int = 1, seq_len: int = 1) -> Dict[str, float]:
+        w_bytes = sum(p.numel() * p.element_size() for p in self.parameters())
+        return _adamw_memory_audit(
+            self, batch_size, seq_len, self.d_hidden, bptt_unroll=False, extra_state_bytes=2 * w_bytes
+        )
+
+    def flops_per_sample(self) -> int:
+        return 2 * (self.d_in * self.d_hidden + self.d_hidden * self.d_out) + 2 * self.d_hidden
+
+    def effective_synops(self) -> int:
+        return self.d_in * self.d_hidden + self.d_hidden * self.d_out
+
+    @torch.no_grad()
+    def hidden_representation(self, x: torch.Tensor) -> torch.Tensor:
+        return F.relu(self.fc1(x))
+
+    @torch.no_grad()
+    def dormant_unit_ratio(self, x: torch.Tensor, threshold: float = 0.01) -> float:
+        h = self.hidden_representation(x)
+        return float((h.abs().mean(dim=0) < threshold).float().mean())
+
+
 def build_matched_baselines(
     d_in: int,
     d_out: int,
@@ -755,3 +1098,28 @@ def build_matched_baselines(
         "FastWeightsFiLM": FastWeightsFiLMBaseline(d_in, w_film, d_out, d_ctx=d_ctx, lr=lr, seed=seed),
         "SmallGRU": SmallGRUBaseline(d_in, w_gru, d_out, d_ctx=d_ctx, lr=lr, seed=seed),
     }
+
+
+def build_extended_peer_baselines(
+    d_in: int,
+    d_out: int,
+    target_params: int,
+    d_ctx: int = 1,
+    lr: float = 1.5e-2,
+    seed: int = 0,
+) -> Dict[str, nn.Module]:
+    """Instantiate extended peer baselines (`DenseMLP_CtxAware`, `EPropRSNN`, `EWCMLP`) matched within <= 5%."""
+    out: Dict[str, nn.Module] = {}
+    if d_ctx > 0:
+        w_ctx = _match_width(
+            target_params, lambda w: DenseMLPBaseline(d_in, w, d_out, d_ctx=d_ctx, lr=lr, seed=seed)
+        )
+        out["DenseMLP_CtxAware"] = DenseMLPBaseline(d_in, w_ctx, d_out, d_ctx=d_ctx, lr=lr, seed=seed)
+        w_ep = _match_width(
+            target_params, lambda w: EPropRSNNBaseline(d_in, w, d_out, d_ctx=d_ctx, lr=lr, seed=seed)
+        )
+        out["EPropRSNN"] = EPropRSNNBaseline(d_in, w_ep, d_out, d_ctx=d_ctx, lr=lr, seed=seed)
+    else:
+        w_ewc = _match_width(target_params, lambda w: EWCMLPBaseline(d_in, w, d_out, lr=lr, seed=seed))
+        out["EWCMLP"] = EWCMLPBaseline(d_in, w_ewc, d_out, lr=lr, seed=seed)
+    return out

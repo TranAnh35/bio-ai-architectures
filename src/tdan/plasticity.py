@@ -84,7 +84,7 @@ def sparse_apical_feedback(
     if feedback_mod_weights is not None and psi_next is not None:
         contrib = contrib + (delta_a_next * psi_next).unsqueeze(-1) * feedback_mod_weights.unsqueeze(0)
     u_apical = contrib.new_zeros(bsz, d_prev)
-    idx_flat = branch_idx_next.reshape(1, -1).expand(bsz, -1)
+    idx_flat = branch_idx_next.long().reshape(1, -1).expand(bsz, -1)
     u_apical.scatter_add_(dim=1, index=idx_flat, src=contrib.reshape(bsz, -1))
     return u_apical
 

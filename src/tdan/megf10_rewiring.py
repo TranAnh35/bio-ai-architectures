@@ -183,24 +183,24 @@ class MEGF10SynapticRewiring:
         existing_row: torch.Tensor,
         d_in: int,
         input_activity: torch.Tensor,
-    ) -> int:
-        """Sample an unused presynaptic input `j_new not in existing_row` strictly on-device (no host-sync `.to('cpu')`)."""
+    ) -> torch.Tensor:
+        """Sample an unused presynaptic index tensor `j_new not in existing_row` strictly on-device (zero host-sync)."""
         dev = existing_row.device
         gen = self._ensure_generator_device(dev)
         avail = torch.ones(d_in, dtype=torch.bool, device=dev)
-        avail[existing_row] = False
+        avail[existing_row.long()] = False
         cand_idx = torch.nonzero(avail, as_tuple=False).squeeze(-1)
-        n_cand = int(cand_idx.shape[0])
+        n_cand = cand_idx.shape[0]
         if n_cand == 0:
-            return int(existing_row[0])
+            return existing_row[0].to(dtype=existing_row.dtype)
 
         if self.activity_weighted_regrow:
             scores = input_activity[cand_idx].to(device=dev, dtype=torch.float32).clamp(min=0.0)
             weights = scores + 0.10 * (scores.mean() + 1e-4)
-            pick_pos = int(torch.multinomial(weights, num_samples=1, generator=gen)[0])
+            pick_pos = torch.multinomial(weights, num_samples=1, generator=gen)[0]
         else:
-            pick_pos = int(torch.randint(0, n_cand, (1,), device=dev, generator=gen)[0])
-        return int(cand_idx[pick_pos])
+            pick_pos = torch.randint(0, n_cand, (1,), device=dev, generator=gen)[0]
+        return cand_idx[pick_pos].to(dtype=existing_row.dtype)
 
     @staticmethod
     def _reduce_ca_per_astrocyte(
@@ -215,7 +215,7 @@ class MEGF10SynapticRewiring:
             return c_raw.mean(dim=0)
         if c_raw.ndim == 3:
             flat_hk = c_raw.mean(dim=0).reshape(-1)  # [H * K]
-            idx = b2a.to(device=flat_hk.device)
+            idx = b2a.to(device=flat_hk.device, dtype=torch.long)
             sums = flat_hk.new_zeros(num_astrocytes)
             counts = flat_hk.new_zeros(num_astrocytes)
             sums.scatter_add_(dim=0, index=idx, src=flat_hk)
@@ -255,26 +255,30 @@ class MEGF10SynapticRewiring:
                 ca_per_astro = lyr.astrocyte.ca.mean(dim=0)
 
             gen = self._ensure_generator_device(dev)
-            inh_scale = 1.0
+            inh_scale_t = torch.tensor(1.0, device=dev, dtype=dtp)
             if dend.use_dale_ei:
-                n_exc = int((dend.dale_signs > 0.0).sum())
-                n_inh = int((dend.dale_signs < 0.0).sum())
-                if n_inh > 0 and n_exc > 0:
-                    inh_scale = float(n_exc) / float(n_inh)
+                n_exc_t = (dend.dale_signs > 0).sum().to(dtype=dtp)
+                n_inh_t = (dend.dale_signs < 0).sum().to(dtype=dtp)
+                inh_scale_t = torch.where((n_inh_t > 0) & (n_exc_t > 0), n_exc_t / torch.clamp(n_inh_t, min=1.0), inh_scale_t)
 
             layer_rewired = 0
-            touched_branches: set[tuple[int, int]] = set()
+            touched_branch_mask = torch.zeros(h_dim, k_dim, dtype=torch.bool, device=dev)
             regrow_sigma = (
                 self.regrow_std
                 if self.regrow_std is not None
                 else (dend.theta_d / math.sqrt(float(f_dim))) * 0.5
             )
             tr = net.plasticity.traces[idx] if idx < len(net.plasticity.traces) else None
+            has_fb = idx > 0 and (idx - 1) < len(net.plasticity.feedback_weights)
+            has_fb_mod = (
+                has_fb
+                and (idx - 1) < len(net.plasticity.feedback_mod_weights)
+                and net.plasticity._has_fb_mod[idx - 1]
+            )
 
             for astro_id in range(lyr.num_astrocytes):
-                br_mask = b2a == astro_id
-                br_indices = torch.nonzero(br_mask, as_tuple=False).squeeze(-1)
-                if int(br_indices.numel()) == 0:
+                br_indices = torch.nonzero(b2a == astro_id, as_tuple=False).squeeze(-1)
+                if br_indices.numel() == 0:
                     continue
 
                 terr_util = util_flat[br_indices]  # [N_br_a, F]
@@ -286,7 +290,7 @@ class MEGF10SynapticRewiring:
 
                 ca_scale = 1.0
                 if ca_per_astro is not None and astro_id < int(ca_per_astro.shape[0]):
-                    ca_val = max(0.0, min(1.0, float(ca_per_astro[astro_id])))
+                    ca_val = float(ca_per_astro[astro_id].clamp(min=0.0, max=1.0))
                     ca_scale = 1.0 + self.ca_boost * ca_val
 
                 raw_quota = int(math.floor(self.prune_fraction * ca_scale * float(n_elig)))
@@ -301,71 +305,79 @@ class MEGF10SynapticRewiring:
                 masked_u = torch.where(eligible_mask, terr_util, inf_val).reshape(-1)
                 _, flat_sel = torch.topk(masked_u, k=quota, largest=False)
 
-                for pos in range(quota):
-                    flat_p = int(flat_sel[pos])
-                    local_br = flat_p // f_dim
-                    f_slot = flat_p % f_dim
-                    global_br = int(br_indices[local_br])
-                    i_out = global_br // k_dim
-                    k_br = global_br % k_dim
-                    touched_branches.add((i_out, k_br))
+                # Vectorized coordinate resolution on-device (zero per-synapse scalar syncs!)
+                local_br_t = torch.div(flat_sel, f_dim, rounding_mode="floor")
+                f_slot_t = flat_sel % f_dim
+                global_br_t = br_indices[local_br_t]
+                i_out_t = torch.div(global_br_t, k_dim, rounding_mode="floor")
+                k_br_t = global_br_t % k_dim
+                touched_branch_mask[i_out_t, k_br_t] = True
 
-                    # 1. Sparse topological rewiring if F < d_in (strictly no duplicate presynaptic index!)
-                    if f_dim < dend.d_in:
-                        j_new = self._select_new_presynaptic_index(
-                            existing_row=dend.branch_idx[i_out, k_br],
+                # 1. Sparse topological rewiring if F < d_in (sequential duplicate-free per selected spine)
+                if f_dim < dend.d_in:
+                    j_new_list: List[torch.Tensor] = []
+                    for pos in range(quota):
+                        io_p = i_out_t[pos]
+                        kb_p = k_br_t[pos]
+                        fs_p = f_slot_t[pos]
+                        j_new_p = self._select_new_presynaptic_index(
+                            existing_row=dend.branch_idx[io_p, kb_p],
                             d_in=dend.d_in,
                             input_activity=st_m.input_activity,
                         )
-                        dend.branch_idx[i_out, k_br, f_slot] = j_new
-                    else:
-                        j_new = int(dend.branch_idx[i_out, k_br, f_slot])
+                        dend.branch_idx[io_p, kb_p, fs_p] = j_new_p
+                        j_new_list.append(j_new_p)
+                    j_new_t = torch.stack(j_new_list, dim=0)
+                else:
+                    j_new_t = dend.branch_idx[i_out_t, k_br_t, f_slot_t]
 
-                    # 2. Fresh structural weight init preserving Dale's Law & E/I inhibitory balance
-                    w_draw = float(torch.randn(1, device=dev, generator=gen)[0]) * regrow_sigma
+                # 2. Vectorized structural weight init preserving Dale's Law & E/I inhibitory balance
+                w_draws = torch.randn(quota, device=dev, dtype=dtp, generator=gen) * regrow_sigma
+                if dend.use_dale_ei:
+                    signs_raw = dend.dale_signs[j_new_t.long()]
+                    dend.branch_dale_signs[i_out_t, k_br_t, f_slot_t] = signs_raw
+                    signs_f = signs_raw.to(dtype=dtp)
+                    scales = torch.where(signs_f < 0.0, inh_scale_t, torch.ones_like(signs_f))
+                    w_vals = w_draws.abs() * signs_f * scales
+                else:
+                    w_vals = w_draws
+                dend.W[i_out_t, k_br_t, f_slot_t] = w_vals
+
+                # 3. Vectorized reset of tripartite fast conductance & Early-LTP traces on replaced spines
+                if dend.W_mod is not None:
+                    dend.W_mod[i_out_t, k_br_t, f_slot_t] = 0.0
+                if tr is not None:
+                    tr.e_struct[i_out_t, k_br_t, f_slot_t] = 0.0
+                    if tr.e_mod is not None:
+                        tr.e_mod[i_out_t, k_br_t, f_slot_t] = 0.0
+
+                # 4. Vectorized zero-weight-transport apical feedback resynchronization (for hidden/readout l > 0)
+                if has_fb:
+                    fb = net.plasticity.feedback_weights[idx - 1]
+                    fb_draws = torch.randn(quota, device=dev, dtype=fb.dtype, generator=gen) * regrow_sigma
                     if dend.use_dale_ei:
-                        sign_j = float(dend.dale_signs[j_new])
-                        dend.branch_dale_signs[i_out, k_br, f_slot] = sign_j
-                        scale_j = inh_scale if sign_j < 0.0 else 1.0
-                        w_val = abs(w_draw) * sign_j * scale_j
+                        signs_fb = dend.dale_signs[j_new_t.long()].to(dtype=fb.dtype)
+                        scales_fb = torch.where(
+                            signs_fb < 0.0, inh_scale_t.to(dtype=fb.dtype), torch.ones_like(signs_fb)
+                        )
+                        fb_vals = fb_draws.abs() * signs_fb * scales_fb
                     else:
-                        w_val = w_draw
-                    dend.W[i_out, k_br, f_slot] = w_val
+                        fb_vals = fb_draws
+                    fb[i_out_t, k_br_t, f_slot_t] = fb_vals
+                    if has_fb_mod:
+                        net.plasticity.feedback_mod_weights[idx - 1][i_out_t, k_br_t, f_slot_t] = 0.0
 
-                    # 3. Reset tripartite fast conductance & Early-LTP traces on the replaced spine
-                    if dend.W_mod is not None:
-                        dend.W_mod[i_out, k_br, f_slot] = 0.0
-                    if tr is not None:
-                        tr.e_struct[i_out, k_br, f_slot] = 0.0
-                        if tr.e_mod is not None:
-                            tr.e_mod[i_out, k_br, f_slot] = 0.0
+                # 5. Vectorized neutral reset of spine age & utility to 0.0
+                st_m.age[i_out_t, k_br_t, f_slot_t] = 0.0
+                st_m.utility[i_out_t, k_br_t, f_slot_t] = 0.0
+                layer_rewired += quota
 
-                    # 4. Zero-weight-transport apical feedback resynchronization (for hidden/readout l > 0)
-                    if idx > 0 and (idx - 1) < len(net.plasticity.feedback_weights):
-                        fb = net.plasticity.feedback_weights[idx - 1]
-                        fb_draw = float(torch.randn(1, device=dev, generator=gen)[0]) * regrow_sigma
-                        if dend.use_dale_ei:
-                            sign_j = float(dend.dale_signs[j_new])
-                            scale_j = inh_scale if sign_j < 0.0 else 1.0
-                            fb_val = abs(fb_draw) * sign_j * scale_j
-                        else:
-                            fb_val = fb_draw
-                        fb[i_out, k_br, f_slot] = fb_val
-                        if (idx - 1) < len(net.plasticity.feedback_mod_weights) and net.plasticity._has_fb_mod[idx - 1]:
-                            net.plasticity.feedback_mod_weights[idx - 1][i_out, k_br, f_slot] = 0.0
-
-                    # 5. Reset spine age & utility to 0.0 (exact same neutral init as birth; protected by maturity_steps)
-                    st_m.age[i_out, k_br, f_slot] = 0.0
-                    st_m.utility[i_out, k_br, f_slot] = 0.0
-                    layer_rewired += 1
-
-            # Gentle homeostatic branch-bias relaxation (plus trace resync) on touched branches
-            if dend.b_branch is not None and self.bias_relax > 0.0 and touched_branches:
+            # Vectorized homeostatic branch-bias relaxation (plus trace resync) on touched branches
+            if dend.b_branch is not None and self.bias_relax > 0.0 and bool(touched_branch_mask.any()):
                 scale_b = 1.0 - self.bias_relax
-                for i_out, k_br in touched_branches:
-                    dend.b_branch[i_out, k_br] = dend.b_branch[i_out, k_br] * scale_b
-                    if tr is not None and tr.e_b_branch is not None:
-                        tr.e_b_branch[i_out, k_br] = tr.e_b_branch[i_out, k_br] * scale_b
+                dend.b_branch.copy_(torch.where(touched_branch_mask, dend.b_branch * scale_b, dend.b_branch))
+                if tr is not None and tr.e_b_branch is not None:
+                    tr.e_b_branch.copy_(torch.where(touched_branch_mask, tr.e_b_branch * scale_b, tr.e_b_branch))
 
             st_m.total_rewired += layer_rewired
             rewired_counts[idx] = layer_rewired
