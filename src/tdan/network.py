@@ -168,7 +168,10 @@ class NeuronFiLMDendriticLayer(DendriticLayer):
         psi_soma = psi_hk.mean(dim=-1)  # [B, H]
         gain = torch.clamp(1.0 + self.film_gamma.unsqueeze(0) * psi_soma, min=-3.0, max=3.0)
         v_film = gain * st.v_basal + self.film_beta.unsqueeze(0) * psi_soma
-        r_film, denom, rms = self.ei_norm.forward_with_stats(v_film)
+        if self.readout_mode == "divisive_wta" and self.wta_norm is not None:
+            r_film, _, denom, rms = self.wta_norm.forward_with_stats(v_film)
+        else:
+            r_film, denom, rms = self.ei_norm.forward_with_stats(v_film)
         return BasalState(
             a=st.a,
             a_mod=None,
@@ -212,6 +215,11 @@ class TDANLayer(nn.Module):
         ema_eta: float = 0.06,
         ema_kappa_gap_linear: float = 0.05,
         contiguous_territory: bool = True,
+        num_monotone_branches: int = 0,
+        beta_nmda: float = 0.50,
+        readout_mode: str = "ei_divisive",
+        sigma_wta: float = 0.25,
+        eps_wta: float = 0.25,
     ) -> None:
         super().__init__()
         if ablation not in VALID_ABLATIONS:
@@ -242,6 +250,10 @@ class TDANLayer(nn.Module):
                         best_kf = (cand_k, cand_f)
             eff_branches, eff_fan_in = best_kf
 
+        eff_mono_branches = int(num_monotone_branches)
+        if use_film and eff_mono_branches > 0 and num_branches > 0:
+            eff_mono_branches = min(eff_branches, int(round(eff_branches * (eff_mono_branches / float(num_branches)))))
+
         dend_kwargs = dict(
             d_in=d_in,
             d_out=d_out,
@@ -259,6 +271,11 @@ class TDANLayer(nn.Module):
             use_dale_ei=use_dale_ei,
             use_tripartite_mod=False if ablation == "wo_tripartite_synapse" else use_tripartite_mod,
             mask_seed=mask_seed,
+            num_monotone_branches=eff_mono_branches,
+            beta_nmda=beta_nmda,
+            readout_mode=readout_mode,
+            sigma_wta=sigma_wta,
+            eps_wta=eps_wta,
         )
 
         if ablation == "wo_dendrite":
@@ -384,6 +401,12 @@ class TDANNet(nn.Module):
         astro_kappa_ne: float = 0.50,
         ema_eta: float = 0.06,
         ema_kappa_gap_linear: float = 0.05,
+        num_monotone_branches: int | Sequence[int] = 0,
+        beta_nmda: float = 0.50,
+        readout_mode: str = "ei_divisive",
+        sigma_wta: float = 0.25,
+        eps_wta: float = 0.25,
+        bias_metaplasticity: bool = False,
         seed: int = 0,
     ) -> None:
         super().__init__()
@@ -391,6 +414,10 @@ class TDANNet(nn.Module):
             raise ValueError(f"dims must have at least [d_in, d_out], got {dims}")
         if ablation not in VALID_ABLATIONS:
             raise ValueError(f"Unsupported ablation '{ablation}'; choose from {VALID_ABLATIONS}")
+        if readout_mode not in ("ei_divisive", "divisive_wta"):
+            raise ValueError(f"readout_mode must be 'ei_divisive' or 'divisive_wta', got '{readout_mode}'")
+        if readout_mode == "divisive_wta" and int(dims[-1]) < 2:
+            raise ValueError(f"readout_mode='divisive_wta' requires final d_out >= 2, got {dims[-1]}")
 
         self.dims = [int(d) for d in dims]
         self.ablation = ablation
@@ -434,7 +461,8 @@ class TDANNet(nn.Module):
             eff_dims[1] = best_h
 
         tdan_layers: List[TDANLayer] = []
-        for idx in range(len(eff_dims) - 1):
+        n_layers = len(eff_dims) - 1
+        for idx in range(n_layers):
             d_in, d_out = eff_dims[idx], eff_dims[idx + 1]
             if isinstance(branch_fan_in, (list, tuple)):
                 fan = min(int(branch_fan_in[idx]), d_in)
@@ -442,6 +470,11 @@ class TDANNet(nn.Module):
                 fan = d_in
             else:
                 fan = min(int(branch_fan_in), d_in)
+            if isinstance(num_monotone_branches, (list, tuple)):
+                k_mono = int(num_monotone_branches[idx])
+            else:
+                k_mono = int(num_monotone_branches)
+            layer_readout_mode = readout_mode if (idx == n_layers - 1 and d_out >= 2) else "ei_divisive"
             torch.manual_seed(seed * 41 + idx)
             tdan_layers.append(
                 TDANLayer(
@@ -464,6 +497,11 @@ class TDANNet(nn.Module):
                     astro_kappa_ne=astro_kappa_ne,
                     ema_eta=ema_eta,
                     ema_kappa_gap_linear=ema_kappa_gap_linear,
+                    num_monotone_branches=k_mono,
+                    beta_nmda=beta_nmda,
+                    readout_mode=layer_readout_mode,
+                    sigma_wta=sigma_wta,
+                    eps_wta=eps_wta,
                 )
             )
         self.layers = nn.ModuleList(tdan_layers)
@@ -480,6 +518,7 @@ class TDANNet(nn.Module):
             lambda_kp=lambda_kp,
             c_cap=c_cap,
             struct_protect=struct_protect,
+            bias_metaplasticity=bias_metaplasticity,
             feedback_seed=seed * 97 + 13,
         )
 
@@ -498,6 +537,7 @@ class TDANNet(nn.Module):
             lambda_kp=float(overrides.get("lambda_kp", p.lambda_kp)),
             c_cap=float(overrides.get("c_cap", p.c_cap)),
             struct_protect=float(overrides.get("struct_protect", p.struct_protect)),
+            bias_metaplasticity=bool(overrides.get("bias_metaplasticity", p.bias_metaplasticity)),
             feedback_seed=int(overrides.get("feedback_seed", 1234)),
         )
 
@@ -971,8 +1011,11 @@ class TDANNet(nn.Module):
             total += 2 * hkf * (2 if d.W_mod is not None else 1)
             # Non-monotonic dCaAP (or tanh) + branch summation + microdomain abs/mean
             total += 16 * hk
-            # Local E/I Divisive Normalization (2*P + 5 ops per neuron)
-            total += (2 * lyr.pool_size + 5) * d.d_out
+            # Local E/I Divisive Normalization (2*P + 5 ops) or Quadratic Divisive Soft-WTA (8 ops/class)
+            if d.readout_mode == "divisive_wta":
+                total += 8 * d.d_out
+            else:
+                total += (2 * lyr.pool_size + 5) * d.d_out
             # Astrocyte ODE (Cx43 Laplacian matvec 2*A^2 + Hill SERCA + CICR + refractory 18*A)
             total += 2 * lyr.num_astrocytes * lyr.num_astrocytes + 18 * lyr.num_astrocytes
         return int(total)

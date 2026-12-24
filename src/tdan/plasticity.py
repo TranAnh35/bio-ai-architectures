@@ -106,11 +106,17 @@ class ThreeFactorSynapticPlasticity(nn.Module):
         c_cap: float = 0.25,
         apical_gain: float = 1.0,
         struct_protect: float = 0.0,
+        bias_metaplasticity: bool = False,
         feedback_seed: int = 1234,
     ) -> None:
         super().__init__()
         if not layers:
             raise ValueError("layers must be non-empty")
+        for idx, lyr in enumerate(layers[:-1]):
+            if lyr.readout_mode == "divisive_wta":
+                raise ValueError(
+                    f"readout_mode='divisive_wta' is only valid on the final readout layer, got hidden layer {idx}"
+                )
         if lr_struct < 0.0 or lr_mod < 0.0 or (lr_struct == 0.0 and lr_mod == 0.0):
             raise ValueError(f"lr_struct and lr_mod must be >= 0 (not both 0), got {lr_struct}, {lr_mod}")
         if not (0.0 < lambda_e <= 1.0):
@@ -138,6 +144,7 @@ class ThreeFactorSynapticPlasticity(nn.Module):
         self.c_cap = float(c_cap)
         self.apical_gain = float(apical_gain)
         self.struct_protect = float(struct_protect)
+        self.bias_metaplasticity = bool(bias_metaplasticity)
 
         # Independent compact sparse apical feedback weights B^(l) & B_mod^(l) mirroring W^(l+1) / W_mod^(l+1)
         # (100% ZERO weight transport: initialized from independent RNG, never read W^(l+1) or W_mod^(l+1)!)
@@ -280,15 +287,22 @@ class ThreeFactorSynapticPlasticity(nn.Module):
         for idx in range(n_l - 1, -1, -1):
             lyr = layers[idx]
             st = basal_states[idx]
-            _, r_soma = lyr.forward_soma(st, u_apical=u_ap_cur)
-            # Equilibrium-Propagation / Burstprop normalized Apical-Basal phase difference
-            delta_local = (r_soma - st.r_basal) / lyr.lambda_ap
-            delta_v = lyr.ei_norm.local_vjp(
-                v=st.v_basal,
-                denom=st.ei_denom,
-                rms=st.ei_rms,
-                grad_r=delta_local,
-            )
+            if idx == n_l - 1 and lyr.readout_mode == "divisive_wta" and lyr.wta_norm is not None:
+                # Direct algebraic PV divisive-entropy update at readout soma (ZERO double-Jacobian, ZERO softmax!)
+                delta_local = target - st.r_basal
+                delta_v = self.apical_gain * lyr.wta_norm.local_entropy_error(
+                    v=st.v_basal, p=st.r_basal, target=target, sqrt_v=st.ei_rms
+                )
+            else:
+                _, r_soma = lyr.forward_soma(st, u_apical=u_ap_cur)
+                # Equilibrium-Propagation / Burstprop normalized Apical-Basal phase difference
+                delta_local = (r_soma - st.r_basal) / lyr.lambda_ap
+                delta_v = lyr.ei_norm.local_vjp(
+                    v=st.v_basal,
+                    denom=st.ei_denom,
+                    rms=st.ei_rms,
+                    grad_r=delta_local,
+                )
             inv_sqrt_k = 1.0 / math.sqrt(float(lyr.num_branches))
             delta_a = delta_v.unsqueeze(-1) * (st.d_prime * inv_sqrt_k)
 
@@ -452,13 +466,23 @@ class ThreeFactorSynapticPlasticity(nn.Module):
                     signs = lyr.branch_dale_signs.to(device=lyr.W_mod.device, dtype=lyr.W_mod.dtype)
                     lyr.W_mod.copy_(torch.clamp(lyr.W_mod * signs, min=0.0) * signs)
 
-            # 3. Biases (strictly inside Phi_cap -> 0.0 drift when gate is closed)
+            # 3. Biases (strictly inside Phi_cap -> 0.0 drift when gate is closed; optional Turrigiano homeostasis)
             if lyr.b_branch is not None and tr.e_b_branch is not None:
                 e_bb = tr.e_b_branch.to(device=lyr.b_branch.device, dtype=lyr.b_branch.dtype)
-                lyr.b_branch.add_(g_struct_branch.squeeze(-1) * (self.lr_struct * e_bb))
+                if self.bias_metaplasticity:
+                    bb_meta = 1.0 / (1.0 + self.gamma_meta * (lyr.b_branch * lyr.b_branch))
+                    eff_bb = e_bb * bb_meta - self.eta_homeo * lyr.b_branch
+                else:
+                    eff_bb = e_bb
+                lyr.b_branch.add_(g_struct_branch.squeeze(-1) * (self.lr_struct * eff_bb))
             if lyr.b_soma is not None and tr.e_b_soma is not None:
                 e_bs = tr.e_b_soma.to(device=lyr.b_soma.device, dtype=lyr.b_soma.dtype)
-                lyr.b_soma.add_(g_struct_soma * (self.lr_struct * e_bs))
+                if self.bias_metaplasticity:
+                    bs_meta = 1.0 / (1.0 + self.gamma_meta * (lyr.b_soma * lyr.b_soma))
+                    eff_bs = e_bs * bs_meta - self.eta_homeo * lyr.b_soma
+                else:
+                    eff_bs = e_bs
+                lyr.b_soma.add_(g_struct_soma * (self.lr_struct * eff_bs))
 
             # 4. Zero-weight-transport Kolen-Pollack reciprocal alignment on B^(idx - 1) & B_mod^(idx - 1)
             if idx > 0:

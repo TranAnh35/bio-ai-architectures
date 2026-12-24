@@ -100,6 +100,55 @@ class EIDivisiveNorm(nn.Module):
         return (grad_r / denom) - v * self._local_pool_mean(q)
 
 
+class QuadraticDivisiveSoftWTA(nn.Module):
+    """Algebraic PV lateral-inhibition Soft-WTA readout (Carandini & Heeger 2012; Douglas & Martin 2004).
+
+    Computes strictly positive bounded probabilities in the open simplex (sum p_c < 1) with ZERO `exp`,
+    ZERO `softmax`, ZERO `cross_entropy`, and ZERO `ReLU`:
+        q_c = 0.5 * (v_c + sqrt(v_c^2 + eps_q)) > 0
+        p_c = q_c^2 / (sigma_wta^2 + sum_k q_k^2)
+    Its exact local divisive-entropy update for L_div = -sum_i y_i ln(p_i) (sum_i y_i = 1) is purely local:
+        delta_j^v = (2 / sqrt(v_j^2 + eps_q)) * (y_j - p_j)
+    eliminating both negative-v vanishing gradients and confident-wrong saddle traps.
+    """
+
+    def __init__(self, sigma_wta: float = 0.25, eps_q: float = 0.25) -> None:
+        super().__init__()
+        if sigma_wta <= 0.0:
+            raise ValueError(f"sigma_wta must be > 0, got {sigma_wta}")
+        if eps_q <= 0.0:
+            raise ValueError(f"eps_q must be > 0, got {eps_q}")
+        self.sigma_wta = float(sigma_wta)
+        self.eps_q = float(eps_q)
+
+    def forward_with_stats(
+        self, v: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return `(p, q, denom, sqrt_v)` using cancellation-free algebra for negative `v`."""
+        sqrt_v = torch.sqrt(v * v + self.eps_q)
+        # Rationalized branch for v < 0 avoids catastrophic cancellation (v + sqrt(v^2 + eps) -> 0 in fp32)
+        q = torch.where(v >= 0.0, 0.5 * (v + sqrt_v), (0.5 * self.eps_q) / (sqrt_v - v))
+        q2 = q * q
+        denom = (self.sigma_wta * self.sigma_wta) + q2.sum(dim=-1, keepdim=True)
+        p = q2 / denom
+        return p, q, denom, sqrt_v
+
+    def forward(self, v: torch.Tensor) -> torch.Tensor:
+        p, _, _, _ = self.forward_with_stats(v)
+        return p
+
+    def local_entropy_error(
+        self,
+        v: torch.Tensor,
+        p: torch.Tensor,
+        target: torch.Tensor,
+        sqrt_v: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Exact algebraic local divisive-entropy descent signal `-d(-sum y_i ln p_i)/dv_j`."""
+        sv = torch.sqrt(v * v + self.eps_q) if sqrt_v is None else sqrt_v
+        return (2.0 / sv) * (target - p)
+
+
 def _build_sparse_branch_indices(
     d_out: int,
     num_branches: int,
@@ -143,6 +192,11 @@ class DendriticLayer(nn.Module):
         excitatory_frac: float = 0.8,
         use_tripartite_mod: bool = False,
         mask_seed: int = 0,
+        num_monotone_branches: int = 0,
+        beta_nmda: float = 0.50,
+        readout_mode: str = "ei_divisive",
+        sigma_wta: float = 0.25,
+        eps_wta: float = 0.25,
     ) -> None:
         super().__init__()
         if d_in < 1 or d_out < 1 or num_branches < 1:
@@ -155,10 +209,25 @@ class DendriticLayer(nn.Module):
             raise ValueError(
                 f"Sign-preserving BAC-firing requires lambda_ap > 0 and lambda_coinc >= 0, got {lambda_ap}, {lambda_coinc}"
             )
+        if not (0 <= int(num_monotone_branches) <= int(num_branches)):
+            raise ValueError(
+                f"num_monotone_branches must be in [0, num_branches={num_branches}], got {num_monotone_branches}"
+            )
+        if int(num_monotone_branches) > 0 and not (0.25 < float(beta_nmda) <= 0.85):
+            raise ValueError(
+                f"Cooperative Basal NMDA requires beta_nmda in (0.25, 0.85] for supralinearity, got {beta_nmda}"
+            )
+        if readout_mode not in ("ei_divisive", "divisive_wta"):
+            raise ValueError(f"readout_mode must be 'ei_divisive' or 'divisive_wta', got '{readout_mode}'")
+        if readout_mode == "divisive_wta" and int(d_out) < 2:
+            raise ValueError(f"readout_mode='divisive_wta' requires d_out >= 2, got {d_out}")
 
         self.d_in = int(d_in)
         self.d_out = int(d_out)
         self.num_branches = int(num_branches)
+        self.num_monotone_branches = int(num_monotone_branches)
+        self.beta_nmda = float(beta_nmda)
+        self.readout_mode = readout_mode
         self.branch_fan_in = self.d_in if branch_fan_in is None else min(int(branch_fan_in), self.d_in)
         self.theta_d = float(theta_d)
         self.beta_theta = float(beta_theta)
@@ -224,6 +293,9 @@ class DendriticLayer(nn.Module):
             self.register_parameter("b_soma", None)
 
         self.ei_norm = EIDivisiveNorm(pool_size=pool_size, sigma=sigma_ei)
+        self.wta_norm: Optional[QuadraticDivisiveSoftWTA] = (
+            QuadraticDivisiveSoftWTA(sigma_wta=sigma_wta, eps_q=eps_wta) if readout_mode == "divisive_wta" else None
+        )
 
     def _gather_branch_inputs(self, x: torch.Tensor) -> torch.Tensor:
         """Gather compact presynaptic inputs `[B, H, K, F]` along anatomical indices `branch_idx`."""
@@ -274,21 +346,57 @@ class DendriticLayer(nn.Module):
             f"Incompatible astro_psi shape {tuple(astro_psi.shape)} for (B={batch_size}, H={self.d_out}, K={self.num_branches})"
         )
 
+    def _basal_nmda_from_scaled(
+        self,
+        u: torch.Tensor,
+        u2: torch.Tensor,
+        th: torch.Tensor,
+        th_d: float | torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Polsky 2004 cooperative monotone Basal NMDA transfer `tanh(u)*(1 - beta/(1+u^2))` (supralinear for beta>0.25)."""
+        s = 1.0 / (1.0 + u2)
+        factor = 1.0 - self.beta_nmda * s
+        d_mono = th * factor
+        d_mono_prime = ((1.0 - th * th) * factor + (2.0 * self.beta_nmda) * u * th * (s * s)) / th_d
+        return d_mono, d_mono_prime
+
     def branch_nonlinearity(
         self,
         a: torch.Tensor,
         theta_eff: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Gidon 2020 sharp dCaAP resonant branch transfer `phi(a; theta_eff)` and exact local derivative `phi'(a)`."""
+        """Hybrid Basal NMDA (monotone cooperative) + Gidon 2020 resonant dCaAP branch transfer and exact derivative."""
         th_d = self.theta_d if theta_eff is None else theta_eff
         u = a / th_d
         u2 = u * u
-        u4 = u2 * u2
-        env = torch.exp(torch.clamp(0.25 * (1.0 - u4), min=-60.0))
         th = torch.tanh(u)
-        d = u * env + self.alpha_tail * th
-        d_prime = ((1.0 - u4) * env + self.alpha_tail * (1.0 - th * th)) / th_d
-        return d, d_prime
+        if self.num_monotone_branches == self.num_branches:
+            return self._basal_nmda_from_scaled(u, u2, th, th_d)
+
+        if self.num_monotone_branches == 0:
+            u4 = u2 * u2
+            env = torch.exp(torch.clamp(0.25 * (1.0 - u4), min=-60.0))
+            d_res = u * env + self.alpha_tail * th
+            d_res_prime = ((1.0 - u4) * env + self.alpha_tail * (1.0 - th * th)) / th_d
+            return d_res, d_res_prime
+
+        # Hybrid slice path: compute resonant dCaAP on [:k_res] and Basal NMDA on [k_res:] with shared (u, u2, th)
+        k_res = self.num_branches - self.num_monotone_branches
+        th_res = th_d[:, :, :k_res] if isinstance(th_d, torch.Tensor) and th_d.shape[-1] == self.num_branches else th_d
+        th_mono = th_d[:, :, k_res:] if isinstance(th_d, torch.Tensor) and th_d.shape[-1] == self.num_branches else th_d
+
+        u_r = u[:, :, :k_res]
+        u2_r = u2[:, :, :k_res]
+        u4_r = u2_r * u2_r
+        th_r = th[:, :, :k_res]
+        env_r = torch.exp(torch.clamp(0.25 * (1.0 - u4_r), min=-60.0))
+        d_res = u_r * env_r + self.alpha_tail * th_r
+        d_res_prime = ((1.0 - u4_r) * env_r + self.alpha_tail * (1.0 - th_r * th_r)) / th_res
+
+        d_mono, d_mono_prime = self._basal_nmda_from_scaled(
+            u[:, :, k_res:], u2[:, :, k_res:], th[:, :, k_res:], th_mono
+        )
+        return torch.cat([d_res, d_mono], dim=-1), torch.cat([d_res_prime, d_mono_prime], dim=-1)
 
     def forward_basal(
         self,
@@ -328,7 +436,10 @@ class DendriticLayer(nn.Module):
         if self.b_soma is not None:
             v_basal = v_basal + self.b_soma.unsqueeze(0)
 
-        r_basal, denom, rms = self.ei_norm.forward_with_stats(v_basal)
+        if self.readout_mode == "divisive_wta" and self.wta_norm is not None:
+            r_basal, _, denom, rms = self.wta_norm.forward_with_stats(v_basal)
+        else:
+            r_basal, denom, rms = self.ei_norm.forward_with_stats(v_basal)
         return BasalState(
             a=a,
             a_mod=a_mod,
@@ -356,7 +467,10 @@ class DendriticLayer(nn.Module):
             return basal_state.v_basal, basal_state.r_basal
         coinc_gain = self.lambda_ap + self.lambda_coinc * basal_state.v_basal.abs()
         v_soma = basal_state.v_basal + coinc_gain * torch.tanh(u_apical)
-        r_soma = self.ei_norm(v_soma)
+        if self.readout_mode == "divisive_wta" and self.wta_norm is not None:
+            r_soma = self.wta_norm(v_soma)
+        else:
+            r_soma = self.ei_norm(v_soma)
         return v_soma, r_soma
 
     def forward(
@@ -371,6 +485,17 @@ class DendriticLayer(nn.Module):
         _, r_soma = self.forward_soma(state, u_apical=u_apical)
         return r_soma
 
+    def _local_soma_delta_v(self, basal_state: BasalState, delta_r: torch.Tensor) -> torch.Tensor:
+        """Map readout error `delta_r` to somatic pre-norm error `delta_v` for either `ei_divisive` or `divisive_wta`."""
+        if self.readout_mode == "divisive_wta" and self.wta_norm is not None:
+            return (2.0 / basal_state.ei_rms) * delta_r
+        return self.ei_norm.local_vjp(
+            v=basal_state.v_basal,
+            denom=basal_state.ei_denom,
+            rms=basal_state.ei_rms,
+            grad_r=delta_r,
+        )
+
     @torch.no_grad()
     def compute_local_delta_w(
         self,
@@ -382,12 +507,7 @@ class DendriticLayer(nn.Module):
         bsz = float(x.shape[0])
         inv_sqrt_k = 1.0 / math.sqrt(float(self.num_branches))
 
-        delta_v = self.ei_norm.local_vjp(
-            v=basal_state.v_basal,
-            denom=basal_state.ei_denom,
-            rms=basal_state.ei_rms,
-            grad_r=delta_r,
-        )  # [B, H]
+        delta_v = self._local_soma_delta_v(basal_state, delta_r)  # [B, H]
 
         delta_a = delta_v.unsqueeze(-1) * (basal_state.d_prime * inv_sqrt_k)  # [B, H, K]
         x_branch = self._gather_branch_inputs(x)  # [B, H, K, F]
@@ -409,12 +529,7 @@ class DendriticLayer(nn.Module):
         if self.W_mod is None or basal_state.psi is None:
             return None
         inv_sqrt_k = 1.0 / math.sqrt(float(self.num_branches))
-        delta_v = self.ei_norm.local_vjp(
-            v=basal_state.v_basal,
-            denom=basal_state.ei_denom,
-            rms=basal_state.ei_rms,
-            grad_r=delta_r,
-        )
+        delta_v = self._local_soma_delta_v(basal_state, delta_r)
         delta_a_mod = delta_v.unsqueeze(-1) * (basal_state.d_prime * inv_sqrt_k) * basal_state.psi
         x_branch = self._gather_branch_inputs(x)
         return (delta_a_mod.unsqueeze(-1) * x_branch).mean(dim=0)
