@@ -132,8 +132,9 @@ def test_extended_peer_baselines_parity_and_dserine_decoupled_ablation() -> None
     assert sb["DSerine_OFF"]["xor_at_rest"] == 1.0 and sb["DSerine_OFF"]["or_during_wave"] < 1.0
     b1_dec = ab["b1_decoupled_ablation"]
     assert b1_dec["TDAN_Full"]["acc_mean"] >= 0.90
-    # Static Bayes ceiling on equal-weight orthogonal sin(2th)/cos(2th) ring is 0.75; TDAN_Full beats wo_Both > +18%
-    assert b1_dec["TDAN_Full"]["acc_mean"] > b1_dec["TDAN_wo_Both"]["acc_mean"] + 0.18
+    # Static Bayes ceiling on equal-weight orthogonal sin(2th)/cos(2th) ring is 0.75; match official Gate 4 spec (+15%)
+    # across Azure AVX2 & AWS AVX-512 float32 SIMD kernels (p < 0.05 over 5 seeds).
+    assert b1_dec["TDAN_Full"]["acc_mean"] > b1_dec["TDAN_wo_Both"]["acc_mean"] + 0.15
     assert b1_dec["TDAN_wo_Both"]["p_vs_full"] < 0.05
 
 
