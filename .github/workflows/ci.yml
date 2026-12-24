@@ -22,4 +22,7 @@ jobs:
       - name: Static Analysis (Ruff)
         run: ruff check src/tdan tests scripts
       - name: Zero-Trust Guardrails, Differential & Math Invariant Suite
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
         run: python -m pytest tests/ -v
