@@ -347,6 +347,212 @@ class DenseMLPClassifierBaseline(nn.Module):
     def flops_per_sample(self) -> int:
         return 2 * (self.d_in * self.d_hidden + self.d_hidden * self.n_classes) + 2 * self.d_hidden
 
+    def effective_synops(self) -> int:
+        return self.d_in * self.d_hidden + self.d_hidden * self.n_classes
+
+
+class SmallGRUClassifierBaseline(nn.Module):
+    """Equal-parameter `nn.GRU` + Linear classifier trained with full BPTT + `CrossEntropyLoss` + `AdamW`."""
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        n_classes: int,
+        lr: float = 1e-3,
+        seed: int = 0,
+    ) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.d_in = int(d_in)
+        self.d_hidden = int(d_hidden)
+        self.n_classes = int(n_classes)
+        self.gru = nn.GRU(d_in, d_hidden, batch_first=True)
+        self.head = nn.Linear(d_hidden, n_classes)
+        self.opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=1e-3)
+
+    def reset_state(self, batch_size: int = 1) -> None:
+        _ = batch_size
+
+    def forward_sequence(self, x_seq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        out, _ = self.gru(x_seq)  # [B, T, H]
+        logits_seq = self.head(out)  # [B, T, C]
+        return logits_seq, out
+
+    @torch.no_grad()
+    def predict_sequence_logits(self, x_seq: torch.Tensor) -> torch.Tensor:
+        logits_seq, _ = self.forward_sequence(x_seq)
+        return logits_seq.mean(dim=1)
+
+    @torch.no_grad()
+    def hidden_representation(self, x_seq: torch.Tensor) -> torch.Tensor:
+        inp = x_seq if x_seq.ndim == 3 else x_seq.unsqueeze(1)
+        _, out = self.forward_sequence(inp)
+        return out[:, -1, :]
+
+    @torch.no_grad()
+    def dormant_unit_ratio(self, x_seq: torch.Tensor, threshold: float = 0.01) -> float:
+        h = self.hidden_representation(x_seq)
+        return float((h.abs().mean(dim=0) < threshold).float().mean())
+
+    def learn_sequence_step(self, x_seq: torch.Tensor, class_idx: torch.Tensor) -> torch.Tensor:
+        """Full BPTT over all `T` streaming frames with per-frame `CrossEntropyLoss`."""
+        bsz, t_len, _ = x_seq.shape
+        self.opt.zero_grad()
+        logits_seq, _ = self.forward_sequence(x_seq)
+        targets_rep = class_idx.unsqueeze(1).expand(bsz, t_len).reshape(bsz * t_len)
+        loss = F.cross_entropy(logits_seq.reshape(bsz * t_len, self.n_classes), targets_rep)
+        loss.backward()
+        self.opt.step()
+        return logits_seq.mean(dim=1).detach()
+
+    def count_learnable_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def memory_audit(self, batch_size: int = 1, seq_len: int = 10) -> Dict[str, float]:
+        return _adamw_memory_audit(self, batch_size, seq_len, self.d_hidden, bptt_unroll=(seq_len > 1))
+
+    def flops_per_sample(self) -> int:
+        return 6 * (self.d_in * self.d_hidden + self.d_hidden * self.d_hidden) + 2 * self.d_hidden * self.n_classes
+
+    def effective_synops(self) -> int:
+        return 3 * (self.d_in * self.d_hidden + self.d_hidden * self.d_hidden) + self.d_hidden * self.n_classes
+
+
+class EPropRSNNClassifierBaseline(nn.Module):
+    """Canonical multi-class online O(1)-VRAM e-prop RNN classifier (Bellec et al., Nat. Comm. 2020).
+
+    Strictly ZERO BPTT & ZERO autograd: propagates leaky recurrent state `h_t` and forward eligibility
+    traces `(e_in, e_rec, e_b)` across streaming frames, broadcasting canonical multi-class softmax
+    errors `(y_onehot - softmax(logits))` through fixed random feedback `B_fb` (random e-prop).
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        n_classes: int,
+        alpha: float = 0.80,
+        lr: float = 2.0e-2,
+        weight_decay: float = 1e-4,
+        seed: int = 0,
+    ) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.d_in = int(d_in)
+        self.d_hidden = int(d_hidden)
+        self.n_classes = int(n_classes)
+        self.alpha = float(alpha)
+        self.lr = float(lr)
+        self.weight_decay = float(weight_decay)
+
+        s_in = 1.0 / (self.d_in ** 0.5)
+        s_rec = 0.85 / (self.d_hidden ** 0.5)
+        s_out = 1.0 / (self.d_hidden ** 0.5)
+        self.W_in = nn.Parameter(torch.randn(self.d_hidden, self.d_in) * s_in)
+        self.W_rec = nn.Parameter(torch.randn(self.d_hidden, self.d_hidden) * s_rec)
+        self.b_rec = nn.Parameter(torch.zeros(self.d_hidden))
+        self.W_out = nn.Parameter(torch.randn(self.n_classes, self.d_hidden) * s_out)
+        self.b_out = nn.Parameter(torch.zeros(self.n_classes))
+        self.register_buffer("B_fb", torch.randn(self.d_hidden, self.n_classes) * s_out)
+
+        self.register_buffer("h_state", torch.zeros(1, self.d_hidden), persistent=False)
+        self.register_buffer("e_in", torch.zeros(1, self.d_hidden, self.d_in), persistent=False)
+        self.register_buffer("e_rec", torch.zeros(1, self.d_hidden, self.d_hidden), persistent=False)
+        self.register_buffer("e_b", torch.zeros(1, self.d_hidden), persistent=False)
+
+    def reset_state(self, batch_size: int = 1) -> None:
+        dev, dtp = self.W_in.device, self.W_in.dtype
+        self.h_state = torch.zeros(batch_size, self.d_hidden, device=dev, dtype=dtp)
+        self.e_in = torch.zeros(batch_size, self.d_hidden, self.d_in, device=dev, dtype=dtp)
+        self.e_rec = torch.zeros(batch_size, self.d_hidden, self.d_hidden, device=dev, dtype=dtp)
+        self.e_b = torch.zeros(batch_size, self.d_hidden, device=dev, dtype=dtp)
+
+    @torch.no_grad()
+    def _step_eprop(self, x_t: torch.Tensor) -> torch.Tensor:
+        bsz = x_t.shape[0]
+        if self.h_state.shape[0] != bsz or self.h_state.device != x_t.device:
+            self.reset_state(batch_size=bsz)
+        h_prev = self.h_state
+        pre = F.linear(x_t, self.W_in, self.b_rec) + F.linear(h_prev, self.W_rec)
+        act = torch.tanh(pre)
+        psi_h = (1.0 - self.alpha) * (1.0 - act * act)
+        h_next = self.alpha * h_prev + (1.0 - self.alpha) * act
+
+        self.e_in = self.alpha * self.e_in + psi_h.unsqueeze(-1) * x_t.unsqueeze(1)
+        self.e_rec = self.alpha * self.e_rec + psi_h.unsqueeze(-1) * h_prev.unsqueeze(1)
+        self.e_b = self.alpha * self.e_b + psi_h
+        self.h_state = h_next
+        return F.linear(h_next, self.W_out, self.b_out)
+
+    @torch.no_grad()
+    def learn_step(self, x_t: torch.Tensor, class_idx: torch.Tensor) -> torch.Tensor:
+        logits = self._step_eprop(x_t)
+        probs = F.softmax(logits, dim=-1)
+        y_oh = F.one_hot(class_idx, num_classes=self.n_classes).to(dtype=logits.dtype)
+        err = y_oh - probs  # Canonical Bellec 2020 multi-class e-prop error
+        L_h = F.linear(err, self.B_fb)
+        inv_b = 1.0 / float(x_t.shape[0])
+
+        d_wout = torch.einsum("bo,bh->oh", err, self.h_state) * inv_b - self.weight_decay * self.W_out
+        d_bout = err.mean(dim=0) - self.weight_decay * self.b_out
+        d_win = torch.einsum("bh,bhi->hi", L_h, self.e_in) * inv_b - self.weight_decay * self.W_in
+        d_wrec = torch.einsum("bh,bhj->hj", L_h, self.e_rec) * inv_b - self.weight_decay * self.W_rec
+        d_brec = (L_h * self.e_b).mean(dim=0) - self.weight_decay * self.b_rec
+
+        self.W_out.add_(torch.clamp(d_wout, -1.0, 1.0), alpha=self.lr)
+        self.b_out.add_(torch.clamp(d_bout, -1.0, 1.0), alpha=self.lr)
+        self.W_in.add_(torch.clamp(d_win, -1.0, 1.0), alpha=self.lr)
+        self.W_rec.add_(torch.clamp(d_wrec, -1.0, 1.0), alpha=self.lr)
+        self.b_rec.add_(torch.clamp(d_brec, -1.0, 1.0), alpha=self.lr)
+        return logits
+
+    @torch.no_grad()
+    def predict_sequence_logits(self, x_seq: torch.Tensor) -> torch.Tensor:
+        bsz, t_len, _ = x_seq.shape
+        self.reset_state(batch_size=bsz)
+        accum = x_seq.new_zeros(bsz, self.n_classes)
+        for t in range(t_len):
+            accum = accum + self._step_eprop(x_seq[:, t, :])
+        return accum / float(t_len)
+
+    @torch.no_grad()
+    def hidden_representation(self, x_seq: torch.Tensor) -> torch.Tensor:
+        inp = x_seq if x_seq.ndim == 3 else x_seq.unsqueeze(1)
+        self.reset_state(batch_size=inp.shape[0])
+        for t in range(inp.shape[1]):
+            self._step_eprop(inp[:, t, :])
+        return self.h_state
+
+    @torch.no_grad()
+    def dormant_unit_ratio(self, x_seq: torch.Tensor, threshold: float = 0.01) -> float:
+        h = self.hidden_representation(x_seq)
+        return float((h.abs().mean(dim=0) < threshold).float().mean())
+
+    def count_learnable_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def memory_audit(self, batch_size: int = 1, seq_len: int = 1) -> Dict[str, float]:
+        _ = seq_len
+        w_bytes = sum(p.numel() * p.element_size() for p in self.parameters())
+        fb_bytes = self.B_fb.numel() * self.B_fb.element_size()
+        state_bytes = batch_size * self.d_hidden * 4
+        trace_bytes = batch_size * (self.d_hidden * self.d_in + self.d_hidden * self.d_hidden + self.d_hidden) * 4
+        return {
+            "learnable_params": float(self.count_learnable_params()),
+            "weights_kb": w_bytes / 1024.0,
+            "opt_and_grad_kb": 0.0,
+            "bptt_tape_kb": (fb_bytes + state_bytes + trace_bytes) / 1024.0,
+            "infer_total_kb": (w_bytes + state_bytes) / 1024.0,
+            "train_total_kb": (w_bytes + fb_bytes + state_bytes + trace_bytes) / 1024.0,
+        }
+
+    def flops_per_sample(self) -> int:
+        return 2 * (self.d_in * self.d_hidden + self.d_hidden * self.d_hidden + self.d_hidden * self.n_classes) + 4 * self.d_hidden
+
+    def effective_synops(self) -> int:
+        return self.d_in * self.d_hidden + self.d_hidden * self.d_hidden + self.d_hidden * self.n_classes
+
 
 def build_matched_plasticity_baselines(
     d_in: int,
@@ -381,8 +587,47 @@ def build_matched_ecg_mlp(
     seed: int = 0,
 ) -> DenseMLPClassifierBaseline:
     """Instantiate a parameter-matched (`<= 5%`) `DenseMLPClassifierBaseline` (CrossEntropy + AdamW)."""
-    w_mlp = _match_width(target_params, lambda w: DenseMLPClassifierBaseline(d_in, w, n_classes, lr=lr, seed=seed))
+    w_mlp = _match_width(
+        target_params,
+        lambda w: DenseMLPClassifierBaseline(d_in, w, n_classes, lr=lr, seed=seed),
+        max_w=2048,
+    )
     return DenseMLPClassifierBaseline(d_in, w_mlp, n_classes, lr=lr, seed=seed)
+
+
+def build_matched_ecg_baselines(
+    d_in: int,
+    n_classes: int,
+    target_params: int,
+    mlp_lr: float = 1e-3,
+    mlp_slow_lr: float = 1e-4,
+    gru_lr: float = 1e-3,
+    eprop_lr: float = 2.0e-2,
+    eprop_alpha: float = 0.80,
+    seed: int = 0,
+) -> Dict[str, nn.Module]:
+    """Instantiate parameter-matched (`<= 5%`) ECG baselines: `DenseMLP`, `DenseMLP_Slow`, `SmallGRU`, `EPropRSNN`."""
+    w_mlp = _match_width(
+        target_params,
+        lambda w: DenseMLPClassifierBaseline(d_in, w, n_classes, lr=mlp_lr, seed=seed),
+        max_w=2048,
+    )
+    w_gru = _match_width(
+        target_params,
+        lambda w: SmallGRUClassifierBaseline(d_in, w, n_classes, lr=gru_lr, seed=seed),
+        max_w=1024,
+    )
+    w_ep = _match_width(
+        target_params,
+        lambda w: EPropRSNNClassifierBaseline(d_in, w, n_classes, alpha=eprop_alpha, lr=eprop_lr, seed=seed),
+        max_w=1024,
+    )
+    return {
+        "DenseMLP": DenseMLPClassifierBaseline(d_in, w_mlp, n_classes, lr=mlp_lr, seed=seed),
+        "DenseMLP_Slow": DenseMLPClassifierBaseline(d_in, w_mlp, n_classes, lr=mlp_slow_lr, seed=seed),
+        "SmallGRU": SmallGRUClassifierBaseline(d_in, w_gru, n_classes, lr=gru_lr, seed=seed),
+        "EPropRSNN": EPropRSNNClassifierBaseline(d_in, w_ep, n_classes, alpha=eprop_alpha, lr=eprop_lr, seed=seed),
+    }
 
 
 class SoftMoEBaseline(nn.Module):
@@ -793,17 +1038,22 @@ class SmallGRUBaseline(nn.Module):
         return 6 * (d_tot * self.d_hidden + self.d_hidden * self.d_hidden) + 2 * self.d_hidden * self.d_out
 
 
-def _match_width(target_params: int, builder: Callable[[int], nn.Module], min_w: int = 2, max_w: int = 256) -> int:
-    """Find hidden width whose parameter count is closest to `target_params` (ensures <= 5% parity)."""
-    best_w, best_diff = min_w, 10**9
-    for w in range(min_w, max_w + 1):
-        n_p = sum(p.numel() for p in builder(w).parameters())
-        diff = abs(n_p - target_params)
-        if diff < best_diff:
-            best_diff = diff
-            best_w = w
-        if n_p > target_params + best_diff:
-            break
+def _match_width(target_params: int, builder: Callable[[int], nn.Module], min_w: int = 2, max_w: int = 2048) -> int:
+    """Binary-search monotonic hidden width closest to `target_params` (ensures <= 5% parity even at 10k-100k)."""
+    lo, hi = min_w, max_w
+    while lo < hi:
+        mid = (lo + hi) // 2
+        n_p = sum(p.numel() for p in builder(mid).parameters())
+        if n_p < target_params:
+            lo = mid + 1
+        else:
+            hi = mid
+    best_w = lo
+    best_diff = abs(sum(p.numel() for p in builder(lo).parameters()) - target_params)
+    if lo > min_w:
+        prev_diff = abs(sum(p.numel() for p in builder(lo - 1).parameters()) - target_params)
+        if prev_diff < best_diff:
+            best_w = lo - 1
     return best_w
 
 

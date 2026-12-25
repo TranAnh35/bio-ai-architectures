@@ -30,14 +30,15 @@ from __future__ import annotations
 
 import array
 import csv
+import gc
 import math
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
-from .baselines import build_matched_ecg_mlp, build_matched_plasticity_baselines
+from .baselines import build_matched_ecg_baselines, build_matched_ecg_mlp, build_matched_plasticity_baselines
 from .benchmarks import welch_t_pvalue
 from .megf10_rewiring import MEGF10SynapticRewiring, effective_rank
 from .network import TDANNet
@@ -391,6 +392,7 @@ def _extract_causal_ecg_frames(ecg_mv: torch.Tensor, num_windows: int = 10) -> t
 def load_ptbxl_streaming_cohort(
     data_dir: str | Path,
     num_windows: int = 10,
+    manifest_name: str = "cohort_manifest.csv",
 ) -> Dict[str, Any]:
     """Load real patient-disjoint PTB-XL 12-lead ECG cohort (`train` folds 1-8, `test` folds 9-10).
 
@@ -399,7 +401,7 @@ def load_ptbxl_streaming_cohort(
     compression `tanh(z / 2.0)` to all models.
     """
     root = Path(data_dir)
-    manifest = root / "cohort_manifest.csv"
+    manifest = root / manifest_name
     if not manifest.is_file():
         raise FileNotFoundError(f"PTB-XL cohort manifest not found at {manifest}")
 
@@ -707,4 +709,510 @@ def run_ptbxl_streaming_ecg_benchmark(
         "memory_breakeven_online_b1_ratio_vs_mlp": tdan_b1 / max(mlp_b1, 1e-9),
         "memory_breakeven_batch_ratio_vs_mlp": tdan_kb / max(mlp_kb, 1e-9),
         "p_values_macro_f1": pvals,
+    }
+
+
+def _build_clinical_ward_index_blocks(
+    y_train: torch.Tensor,
+    seed: int,
+    passes_per_ward: int = 6,
+    batch_size: int = 10,
+) -> List[List[torch.Tensor]]:
+    """Build 4-ward rotated-order batch index blocks (zero tensor duplication on GPU)."""
+    gen = torch.Generator().manual_seed(42 + seed * 17)
+    norm_idx = torch.nonzero(y_train == 0, as_tuple=False).squeeze(-1)
+    norm_idx = norm_idx[torch.randperm(norm_idx.shape[0], generator=gen)]
+    path_perm = torch.randperm(4, generator=gen)
+    path_order = [int(path_perm[i]) + 1 for i in range(4)]
+
+    wards: List[List[torch.Tensor]] = []
+    chunk_n = max(1, int(norm_idx.shape[0]) // 4)
+    for w_i, path_cls in enumerate(path_order):
+        p_idx = torch.nonzero(y_train == path_cls, as_tuple=False).squeeze(-1)
+        n_chunk = norm_idx[w_i * chunk_n : (w_i + 1) * chunk_n]
+        w_idx = torch.cat([n_chunk, p_idx], dim=0)
+        w_batches: List[torch.Tensor] = []
+        for _ in range(passes_per_ward):
+            perm_w = w_idx[torch.randperm(w_idx.shape[0], generator=gen)]
+            for start in range(0, int(perm_w.shape[0]), batch_size):
+                w_batches.append(perm_w[start : start + batch_size])
+        wards.append(w_batches)
+    return wards
+
+
+def _build_online_patient_index_blocks(
+    n_train: int,
+    seed: int,
+    num_epochs: int = 4,
+    batch_size: int = 32,
+) -> List[List[torch.Tensor]]:
+    """Build stationary hospital-arrival batch index blocks (zero tensor duplication on GPU)."""
+    gen = torch.Generator().manual_seed(1042 + seed * 31)
+    epochs: List[List[torch.Tensor]] = []
+    for _ in range(num_epochs):
+        perm = torch.randperm(n_train, generator=gen)
+        batches: List[torch.Tensor] = []
+        for start in range(0, n_train, batch_size):
+            batches.append(perm[start : start + batch_size])
+        epochs.append(batches)
+    return epochs
+
+
+def _make_one_hot_targets(
+    yb_cls: torch.Tensor,
+    n_cls: int,
+    dtype: torch.dtype,
+    smooth_eps: float = 0.0,
+) -> torch.Tensor:
+    """Create strict simplex targets `sum_c y_c == 1` on `yb_cls.device` (zero F.one_hot import needed)."""
+    bsz = yb_cls.shape[0]
+    base = smooth_eps / float(n_cls)
+    yv = torch.full((bsz, n_cls), base, device=yb_cls.device, dtype=dtype)
+    yv.scatter_(1, yb_cls.unsqueeze(-1), 1.0 - smooth_eps + base)
+    return yv
+
+
+def _cuda_warmup(dev: torch.device) -> None:
+    """Pre-initialize cuBLAS/cuDNN handles once so one-time CUDA workspaces do not skew per-model VRAM deltas."""
+    if dev.type != "cuda":
+        return
+    a = torch.randn(16, 16, device=dev)
+    _ = a @ a
+    del a
+    torch.cuda.synchronize(dev)
+    torch.cuda.empty_cache()
+
+
+def run_ptbxl_ecosystem_ecg_benchmark(
+    data_dir: str | Path,
+    manifest_name: str = "scaled_cohort_manifest.csv",
+    stream_mode: str = "online_streaming",
+    seeds: Sequence[int] = (0, 1, 2, 3, 4),
+    hidden_dim: int = 80,
+    num_branches: int = 4,
+    num_monotone_branches: int = 3,
+    branch_fan_in: Sequence[int] = (24, 60),
+    beta_nmda: float = 0.50,
+    theta_d: float = 2.0,
+    use_tripartite_mod: bool = True,
+    tdan_ablation: str = "none",
+    passes_per_ward: int = 6,
+    num_epochs: int = 8,
+    batch_size: int = 64,
+    num_windows: int = 10,
+    lr_struct: float = 0.06,
+    lr_mod: float = 0.04,
+    gamma_meta: float = 0.20,
+    eta_homeo: float = 0.002,
+    struct_protect: float = 0.10,
+    astro_dt: float = 0.16,
+    astro_kappa_gap: float = 0.40,
+    micro_gain: float = 1.35,
+    tonic_background: float = 0.35,
+    megf10_prune_fraction: float = 0.005,
+    megf10_rewire_stride: int = 197,
+    mlp_lr: float = 1e-3,
+    mlp_slow_lr: float = 1e-4,
+    gru_lr: float = 1e-3,
+    gru_fast_lr: float = 3e-3,
+    eprop_lr: float = 8.0e-2,
+    eprop_alpha: float = 0.80,
+    models_to_run: Optional[Sequence[str]] = None,
+    device: str = "auto",
+    cohort_override: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Task 10 — GPU-Scaled Cortical Ecosystem TDAN vs Peer (`EPropRSNN`) & ML (`DenseMLP`, `SmallGRU`) on PTB-XL.
+
+    Evaluates strictly parameter-matched (`<= 5%`) models ONE AT A TIME on GPU with explicit
+    `del` + `gc.collect()` + `torch.cuda.empty_cache()` isolation so `delta_peak_vram_mb` is
+    uncontaminated by other models or optimizer states:
+      - `TDAN_Ecosystem`: Hybrid Basal NMDA + dCaAP, QuadraticDivisiveSoftWTA, Bias Metaplasticity,
+        Excitable Ca2+, and MEGF10 rewiring (ZERO Backprop/AdamW/softmax/cross_entropy).
+      - `TDAN_ResonantMSE`: Iso-hyperparameter v1 operator control sharing IDENTICAL hyperparameters
+        to `TDAN_Ecosystem` and toggling ONLY `(num_monotone_branches=0, readout_mode="ei_divisive",
+        bias_metaplasticity=False)` so operator-level gain is cleanly unconfounded.
+      - `EPropRSNN`: Canonical online `O(1)`-VRAM e-prop RNN (Bellec et al., Nat. Comm. 2020) with
+        softmax cross-entropy broadcast error.
+      - `DenseMLP` (`lr=1e-3`), `DenseMLP_Slow` (`lr=1e-4`), `SmallGRU` (`lr=1e-3`), and
+        `SmallGRU_3e3` (`lr=3e-3`, compensating for 10x fewer BPTT optimizer steps).
+    """
+    if stream_mode not in ("continual_wards", "online_streaming"):
+        raise ValueError(f"Unsupported stream_mode '{stream_mode}'; expected 'continual_wards' or 'online_streaming'")
+
+    if device == "auto":
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        dev = torch.device(device)
+
+    cohort = (
+        cohort_override
+        if cohort_override is not None
+        else load_ptbxl_streaming_cohort(data_dir, num_windows=num_windows, manifest_name=manifest_name)
+    )
+    # Keep a single copy of train/test tensors on device and slice by index (zero 8x epoch duplication!)
+    x_train: torch.Tensor = cohort["x_train"].to(device=dev)  # [N_tr, T, 36]
+    y_train: torch.Tensor = cohort["y_train"].to(device=dev)  # [N_tr]
+    x_test: torch.Tensor = cohort["x_test"].to(device=dev)  # [N_te, T, 36]
+    y_test: torch.Tensor = cohort["y_test"].to(device=dev)  # [N_te]
+
+    n_tr, t_win, d_in = x_train.shape
+    n_te = x_test.shape[0]
+    n_cls = len(PTBXL_CLASSES)
+    fan_in_list = [min(int(branch_fan_in[0]), d_in), min(int(branch_fan_in[1]), hidden_dim)]
+    rewire_stride = int(megf10_rewire_stride)
+
+    default_order = (
+        "TDAN_Ecosystem",
+        "TDAN_ResonantMSE",
+        "EPropRSNN",
+        "DenseMLP",
+        "DenseMLP_Slow",
+        "SmallGRU",
+        "SmallGRU_3e3",
+    )
+    models_order = tuple(default_order if models_to_run is None else models_to_run)
+    for m_name in models_order:
+        if m_name not in default_order:
+            raise ValueError(f"Unknown model '{m_name}'; expected subset of {default_order}")
+
+    # Determine target parameter count once on CPU without leaving any GPU tensors allocated
+    probe_tdan = TDANNet(
+        dims=[d_in, hidden_dim, n_cls],
+        num_branches=num_branches,
+        branch_fan_in=fan_in_list,
+        num_astrocytes=max(n_cls, 8),
+        topology="ring",
+        theta_d=theta_d,
+        beta_theta=0.20,
+        use_tripartite_mod=use_tripartite_mod,
+        ablation=tdan_ablation,
+        num_monotone_branches=num_monotone_branches,
+        beta_nmda=beta_nmda,
+        readout_mode="divisive_wta",
+        bias_metaplasticity=True,
+        seed=0,
+    )
+    target_p = probe_tdan.count_learnable_params()
+    del probe_tdan
+
+    _cuda_warmup(dev)
+
+    per_seed: Dict[str, List[Dict[str, float]]] = {m: [] for m in models_order}
+    resources: Dict[str, Dict[str, float]] = {}
+
+    def _build_single_model(name: str, seed: int) -> Tuple[Any, Optional[MEGF10SynapticRewiring]]:
+        if name in ("TDAN_Ecosystem", "TDAN_ResonantMSE"):
+            is_eco = name == "TDAN_Ecosystem"
+            # Iso-hyperparameter control: ONLY the 3 Phase-2 ecosystem operators differ!
+            net = TDANNet(
+                dims=[d_in, hidden_dim, n_cls],
+                num_branches=num_branches,
+                branch_fan_in=fan_in_list,
+                num_astrocytes=max(n_cls, 8),
+                topology="ring",
+                theta_d=theta_d,
+                beta_theta=0.20,
+                use_tripartite_mod=use_tripartite_mod,
+                dale_layer0=False,
+                ablation=tdan_ablation,
+                lr_struct=lr_struct,
+                lr_mod=lr_mod if use_tripartite_mod else 0.0,
+                lambda_e=0.70,
+                gamma_meta=gamma_meta,
+                eta_homeo=eta_homeo,
+                lambda_mod_decay=0.015,
+                lambda_kp=0.04,
+                c_cap=0.05,
+                struct_protect=struct_protect,
+                micro_gain=micro_gain,
+                tonic_background=tonic_background,
+                astro_dt=astro_dt,
+                astro_kappa_gap=astro_kappa_gap,
+                shared_batch_astrocyte=False,
+                num_monotone_branches=num_monotone_branches if is_eco else 0,
+                beta_nmda=beta_nmda,
+                readout_mode="divisive_wta" if is_eco else "ei_divisive",
+                sigma_wta=0.25,
+                eps_wta=0.25,
+                bias_metaplasticity=is_eco,
+                seed=seed,
+            ).to(device=dev)
+            rew = MEGF10SynapticRewiring(
+                net=net,
+                beta_utility=0.10,
+                eps_slope=1e-4,
+                alpha_sat=1.0,
+                maturity_steps=30,
+                prune_fraction=megf10_prune_fraction,
+                bias_relax=0.15,
+                activity_weighted_regrow=False,
+                ca_boost=0.20,
+                layer_indices=[0, 1],
+                seed=seed * 19 + 5,
+            )
+            return net, rew
+
+        g_lr = gru_fast_lr if name == "SmallGRU_3e3" else gru_lr
+        ml_map = build_matched_ecg_baselines(
+            d_in=d_in,
+            n_classes=n_cls,
+            target_params=target_p,
+            mlp_lr=mlp_lr,
+            mlp_slow_lr=mlp_slow_lr,
+            gru_lr=g_lr,
+            eprop_lr=eprop_lr,
+            eprop_alpha=eprop_alpha,
+            seed=seed,
+        )
+        key = "SmallGRU" if name == "SmallGRU_3e3" else name
+        chosen = ml_map[key].to(device=dev)
+        del ml_map
+        return chosen, None
+
+    for seed in seeds:
+        if stream_mode == "continual_wards":
+            idx_blocks = _build_clinical_ward_index_blocks(
+                cohort["y_train"], seed=seed, passes_per_ward=passes_per_ward, batch_size=batch_size
+            )
+        else:
+            idx_blocks = _build_online_patient_index_blocks(
+                n_train=n_tr, seed=seed, num_epochs=num_epochs, batch_size=batch_size
+            )
+        dev_blocks = [[sl.to(device=dev) for sl in blk] for blk in idx_blocks]
+
+        for name in models_order:
+            if dev.type == "cuda":
+                gc.collect()
+                torch.cuda.empty_cache()
+                torch.cuda.synchronize(dev)
+                base_vram_bytes = int(torch.cuda.memory_allocated(dev))
+                torch.cuda.reset_peak_memory_stats(dev)
+            else:
+                base_vram_bytes = 0
+
+            mdl, rew = _build_single_model(name, seed=seed)
+            t_start = time.perf_counter()
+            total_frames = 0
+            optimizer_steps = 0
+            mdl.train()
+
+            for blk in dev_blocks:
+                for sl in blk:
+                    xb_seq = x_train.index_select(0, sl)
+                    yb_cls = y_train.index_select(0, sl)
+                    bsz = xb_seq.shape[0]
+                    if isinstance(mdl, TDANNet):
+                        if name == "TDAN_Ecosystem":
+                            yv = _make_one_hot_targets(yb_cls, n_cls=n_cls, dtype=xb_seq.dtype, smooth_eps=0.0)
+                        else:
+                            yv = torch.full((bsz, n_cls), -0.20, device=dev, dtype=xb_seq.dtype)
+                            yv.scatter_(1, yb_cls.unsqueeze(-1), 0.80)
+                        mdl.reset_state(batch_size=bsz, reset_traces=True)
+                        for t in range(t_win):
+                            total_frames += 1
+                            optimizer_steps += 1
+                            _, ins, sts, psis, cas = mdl.forward_step(xb_seq[:, t, :], update_astrocytes=True)
+                            _, dvs, das = mdl.plasticity.compute_apical_local_errors(
+                                mdl.dendrite_layers, sts, target=yv
+                            )
+                            mdl.plasticity.update_traces(mdl.dendrite_layers, ins, sts, dvs, das)
+                            ca_arg = [c.mean(dim=0).unsqueeze(-1) for c in cas]
+                            psi_arg = [p.mean(dim=0).unsqueeze(-1) for p in psis]
+                            mdl.plasticity.consolidate_with_ca(
+                                mdl.dendrite_layers, ca_states=ca_arg, psi_states=psi_arg
+                            )
+                            if rew is not None and megf10_prune_fraction > 0.0:
+                                rew.observe(mdl, ins, sts)
+                                if total_frames % rewire_stride == 0:
+                                    rew.rewire_step(mdl, ca_states=cas)
+                    elif name in ("SmallGRU", "SmallGRU_3e3"):
+                        mdl.learn_sequence_step(xb_seq, yb_cls)
+                        total_frames += t_win
+                        optimizer_steps += 1
+                    elif name == "EPropRSNN":
+                        mdl.reset_state(batch_size=bsz)
+                        for t in range(t_win):
+                            mdl.learn_step(xb_seq[:, t, :], yb_cls)
+                            total_frames += 1
+                            optimizer_steps += 1
+                    else:
+                        for t in range(t_win):
+                            mdl.learn_step(xb_seq[:, t, :], yb_cls)
+                            total_frames += 1
+                            optimizer_steps += 1
+
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+                abs_peak_bytes = int(torch.cuda.max_memory_allocated(dev))
+                abs_peak_vram_mb = float(abs_peak_bytes) / (1024.0 * 1024.0)
+                delta_peak_vram_mb = float(max(0, abs_peak_bytes - base_vram_bytes)) / (1024.0 * 1024.0)
+            else:
+                abs_peak_vram_mb = 0.0
+                delta_peak_vram_mb = 0.0
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            ms_per_step = elapsed_ms / float(max(1, total_frames))
+
+            mdl.eval()
+            with torch.no_grad():
+                if isinstance(mdl, TDANNet):
+                    mdl.reset_state(batch_size=n_te, reset_traces=False)
+                    accum = torch.zeros(n_te, n_cls, device=dev, dtype=x_test.dtype)
+                    last_sts = None
+                    for t in range(t_win):
+                        out_t, _, sts_t, _, _ = mdl.forward_step(x_test[:, t, :], update_astrocytes=True)
+                        accum = accum + out_t
+                        last_sts = sts_t
+                    y_pred = accum.argmax(dim=-1)
+                    assert last_sts is not None
+                    dorm_cnt = sum(float((st.d_prime.abs().mean(dim=0) < 0.05).float().sum()) for st in last_sts)
+                    br_tot = sum(float(st.d_prime.shape[1] * st.d_prime.shape[2]) for st in last_sts)
+                    dorm = dorm_cnt / max(1.0, br_tot)
+                    erank = effective_rank(last_sts[0].r_basal)
+                elif name in ("SmallGRU", "SmallGRU_3e3", "EPropRSNN"):
+                    logits_te = mdl.predict_sequence_logits(x_test)
+                    y_pred = logits_te.argmax(dim=-1)
+                    dorm = mdl.dormant_unit_ratio(x_test, threshold=0.01)
+                    erank = effective_rank(mdl.hidden_representation(x_test))
+                else:
+                    accum = torch.zeros(n_te, n_cls, device=dev, dtype=x_test.dtype)
+                    for t in range(t_win):
+                        accum = accum + mdl.predict_logits(x_test[:, t, :])
+                    y_pred = accum.argmax(dim=-1)
+                    dorm = mdl.dormant_unit_ratio(x_test[:, -1, :], threshold=0.01)
+                    erank = effective_rank(mdl.hidden_representation(x_test[:, -1, :]))
+
+            mf1 = macro_f1_score(y_test, y_pred, num_classes=n_cls)
+            acc = float((y_pred == y_test).float().mean())
+            rew_tot = float(rew.total_rewired()) if rew is not None else 0.0
+
+            per_seed[name].append(
+                {
+                    "macro_f1": mf1,
+                    "accuracy": acc,
+                    "dormant_ratio": dorm,
+                    "effective_rank": erank,
+                    "wall_ms_per_step": ms_per_step,
+                    "delta_peak_vram_mb": delta_peak_vram_mb,
+                    "peak_vram_mb": abs_peak_vram_mb,
+                    "optimizer_steps": float(optimizer_steps),
+                    "total_rewired": rew_tot,
+                }
+            )
+
+            if seed == seeds[0]:
+                seq_audit = t_win if name in ("SmallGRU", "SmallGRU_3e3") else 1
+                mem_b = mdl.memory_audit(batch_size=batch_size, seq_len=seq_audit)
+                mem_1 = mdl.memory_audit(batch_size=1, seq_len=seq_audit)
+                extra_kb = (rew.memory_bytes() / 1024.0) if rew is not None else 0.0
+                resources[name] = {
+                    "learnable_params": float(mdl.count_learnable_params()),
+                    "train_total_kb": float(mem_b["train_total_kb"]) + extra_kb,
+                    "online_b1_train_kb": float(mem_1["train_total_kb"]) + extra_kb,
+                    "infer_total_kb": float(mem_1["infer_total_kb"]),
+                    "megf10_kb": extra_kb,
+                    "flops_per_sample": float(mdl.flops_per_sample()),
+                    "effective_synops": float(mdl.effective_synops()),
+                    "optimizer_steps": float(optimizer_steps),
+                }
+
+            # Explicitly release every model & optimizer before constructing the next model!
+            del mdl, rew
+            if dev.type == "cuda":
+                gc.collect()
+                torch.cuda.empty_cache()
+
+    summary: Dict[str, Dict[str, float]] = {}
+    for name in models_order:
+        rows = per_seed[name]
+        n = float(len(rows))
+        summary[name] = {
+            k: sum(r[k] for r in rows) / n
+            for k in (
+                "macro_f1",
+                "accuracy",
+                "dormant_ratio",
+                "effective_rank",
+                "wall_ms_per_step",
+                "delta_peak_vram_mb",
+                "peak_vram_mb",
+                "optimizer_steps",
+                "total_rewired",
+            )
+        }
+        m_f1 = summary[name]["macro_f1"]
+        summary[name]["macro_f1_std"] = math.sqrt(sum((r["macro_f1"] - m_f1) ** 2 for r in rows) / max(1.0, n - 1.0))
+        resources[name]["delta_peak_vram_mb"] = summary[name]["delta_peak_vram_mb"]
+        resources[name]["peak_vram_mb"] = summary[name]["peak_vram_mb"]
+
+    pvals: Dict[str, float] = {}
+    if "TDAN_Ecosystem" in per_seed:
+        eco_f1 = [r["macro_f1"] for r in per_seed["TDAN_Ecosystem"]]
+        for opp in models_order:
+            if opp != "TDAN_Ecosystem":
+                pvals[f"TDAN_Ecosystem_vs_{opp}"] = welch_t_pvalue(eco_f1, [r["macro_f1"] for r in per_seed[opp]])
+
+    eco_mean = summary.get("TDAN_Ecosystem", {}).get("macro_f1", 0.0)
+    res_mean = summary.get("TDAN_ResonantMSE", {}).get("macro_f1", 0.0)
+    mlp_slow_mean = summary.get("DenseMLP_Slow", {}).get("macro_f1", 0.0)
+    gru_mean = summary.get("SmallGRU", {}).get("macro_f1", 0.0)
+    gru3_mean = summary.get("SmallGRU_3e3", {}).get("macro_f1", 0.0)
+
+    config: Dict[str, Any] = {
+        "manifest_name": manifest_name,
+        "stream_mode": stream_mode,
+        "hidden_dim": int(hidden_dim),
+        "num_branches": int(num_branches),
+        "num_monotone_branches": int(num_monotone_branches),
+        "branch_fan_in": list(fan_in_list),
+        "beta_nmda": float(beta_nmda),
+        "theta_d": float(theta_d),
+        "use_tripartite_mod": bool(use_tripartite_mod),
+        "tdan_ablation": tdan_ablation,
+        "passes_per_ward": int(passes_per_ward),
+        "num_epochs": int(num_epochs),
+        "batch_size": int(batch_size),
+        "num_windows": int(num_windows),
+        "lr_struct": float(lr_struct),
+        "lr_mod": float(lr_mod),
+        "gamma_meta": float(gamma_meta),
+        "eta_homeo": float(eta_homeo),
+        "struct_protect": float(struct_protect),
+        "astro_dt": float(astro_dt),
+        "astro_kappa_gap": float(astro_kappa_gap),
+        "micro_gain": float(micro_gain),
+        "tonic_background": float(tonic_background),
+        "megf10_prune_fraction": float(megf10_prune_fraction),
+        "megf10_rewire_stride": int(rewire_stride),
+        "mlp_lr": float(mlp_lr),
+        "mlp_slow_lr": float(mlp_slow_lr),
+        "gru_lr": float(gru_lr),
+        "gru_fast_lr": float(gru_fast_lr),
+        "eprop_lr": float(eprop_lr),
+        "eprop_alpha": float(eprop_alpha),
+        "iso_hyperparameter_resonant_control": True,
+        "isolated_gpu_vram_measurement": True,
+    }
+
+    return {
+        "suite": f"Task10_PTBXL_Ecosystem_{stream_mode}",
+        "config": config,
+        "manifest_name": manifest_name,
+        "stream_mode": stream_mode,
+        "device": str(dev),
+        "seeds": list(seeds),
+        "n_train": int(n_tr),
+        "n_test": int(n_te),
+        "n_train_patients": cohort["n_train_patients"],
+        "n_test_patients": cohort["n_test_patients"],
+        "patient_overlap": cohort["patient_overlap"],
+        "classes": list(PTBXL_CLASSES),
+        "summary": summary,
+        "per_seed": per_seed,
+        "resources": resources,
+        "p_values_macro_f1": pvals,
+        "iso_protocol_delta_vs_resonant_mse": eco_mean - res_mean,
+        "ratio_vs_dense_mlp_slow": (eco_mean / mlp_slow_mean) if mlp_slow_mean > 0.0 else 0.0,
+        "ratio_vs_small_gru": (eco_mean / gru_mean) if gru_mean > 0.0 else 0.0,
+        "ratio_vs_small_gru_3e3": (eco_mean / gru3_mean) if gru3_mean > 0.0 else 0.0,
+        "delta_vs_tdan_v1_continual_0146": eco_mean - 0.146,
     }
