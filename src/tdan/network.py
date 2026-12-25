@@ -59,7 +59,18 @@ class _DelayedEligibilityBuffer:
 
 
 class LinearEMAAstrocyte(nn.Module):
-    """Fair ablation control (`wo_excitable_ca`): 1-var Linear EMA with matched `kappa_ne` & optional linear diffusion."""
+    """Fair ablation control (`wo_excitable_ca`): 1-var or 2-timescale Linear EMA with optional linear diffusion.
+
+    When `ema_eta_slow is None`, preserves exact v1.0 1-variable Linear EMA behavior.
+    When `ema_eta_slow` is provided (e.g. `eta=0.25` [tau_fast=4 epochs=2m], `ema_eta_slow=0.025`
+    [tau_slow=40 epochs=20m]), maintains two purely linear leaky integrators `(c_fast, c_slow)` so
+    the ablation serves as a non-strawman 2-timescale linear control ("2-Timescale Linear-Nonlinear
+    Decoupling" falsification test):
+      - `ema_two_scale_mode == "dual_bank"`: alternates fast/slow territories across the `A` nodes,
+        giving downstream tripartite `W_mod` simultaneous access to both linear timescales.
+      - `ema_two_scale_mode == "bandpass"`: computes `clamp(c_fast - ema_adapt_alpha * c_slow, 0, 1)`,
+        the direct 2-pole linear adaptation analog of excitable `(c, r)` dynamics.
+    """
 
     def __init__(
         self,
@@ -70,17 +81,30 @@ class LinearEMAAstrocyte(nn.Module):
         c_base: float = 0.15,
         kappa_ne: float = 0.5,
         kappa_gap_linear: float = 0.0,
+        ema_eta_slow: Optional[float] = None,
+        ema_two_scale_mode: str = "dual_bank",
+        ema_adapt_alpha: float = 0.65,
     ) -> None:
         super().__init__()
+        if ema_two_scale_mode not in ("dual_bank", "bandpass"):
+            raise ValueError(
+                f"ema_two_scale_mode must be 'dual_bank' or 'bandpass', got '{ema_two_scale_mode}'"
+            )
         self.num_astrocytes = int(num_astrocytes)
         self.eta = float(eta)
         self.alpha_mod = float(alpha_mod)
         self.c_base = float(c_base)
         self.kappa_ne = float(kappa_ne)
         self.kappa_gap_linear = float(kappa_gap_linear)
+        self.ema_eta_slow = None if ema_eta_slow is None else float(ema_eta_slow)
+        self.ema_two_scale_mode = str(ema_two_scale_mode)
+        self.ema_adapt_alpha = float(ema_adapt_alpha)
         lap = build_cx43_laplacian(num_astrocytes=self.num_astrocytes, topology=topology)
         self.register_buffer("laplacian", lap)
+        slow_mask = (torch.arange(self.num_astrocytes, dtype=torch.int64) % 2) == 1
+        self.register_buffer("slow_mask", slow_mask)
         self.register_buffer("ca", torch.zeros(1, self.num_astrocytes), persistent=False)
+        self.register_buffer("ca_fast", torch.zeros(1, self.num_astrocytes), persistent=False)
         self.register_buffer("ref", torch.zeros(1, self.num_astrocytes), persistent=False)
 
     def reset_state(
@@ -92,6 +116,7 @@ class LinearEMAAstrocyte(nn.Module):
         dev = self.ca.device if device is None else device
         dtp = self.ca.dtype if dtype is None else dtype
         self.ca = torch.zeros(batch_size, self.num_astrocytes, device=dev, dtype=dtp)
+        self.ca_fast = torch.zeros(batch_size, self.num_astrocytes, device=dev, dtype=dtp)
         self.ref = torch.zeros(batch_size, self.num_astrocytes, device=dev, dtype=dtp)
         return AstrocyteState(c=self.ca, r=self.ref, mod_gain=self.modulation_gain(self.ca))
 
@@ -110,11 +135,27 @@ class LinearEMAAstrocyte(nn.Module):
             if s_t.ndim == 1:
                 s_t = s_t.unsqueeze(-1)
             drive = drive + self.kappa_ne * s_t
-        c_next = (1.0 - self.eta) * self.ca + self.eta * drive
+        if self.ema_eta_slow is None:
+            c_next = (1.0 - self.eta) * self.ca + self.eta * drive
+            if self.kappa_gap_linear > 0.0 and self.num_astrocytes > 1:
+                lap = self.laplacian.to(device=micro_input.device, dtype=micro_input.dtype)
+                c_next = c_next - self.kappa_gap_linear * (self.ca @ lap.t())
+            self.ca = torch.clamp(c_next, min=0.0, max=1.0).detach()
+            return AstrocyteState(c=self.ca, r=self.ref, mod_gain=self.modulation_gain(self.ca))
+
+        c_fast_next = (1.0 - self.eta) * self.ca_fast + self.eta * drive
+        c_slow_next = (1.0 - self.ema_eta_slow) * self.ref + self.ema_eta_slow * drive
         if self.kappa_gap_linear > 0.0 and self.num_astrocytes > 1:
             lap = self.laplacian.to(device=micro_input.device, dtype=micro_input.dtype)
-            c_next = c_next - self.kappa_gap_linear * (self.ca @ lap.t())
-        self.ca = torch.clamp(c_next, min=0.0, max=1.0).detach()
+            c_fast_next = c_fast_next - self.kappa_gap_linear * (self.ca_fast @ lap.t())
+            c_slow_next = c_slow_next - self.kappa_gap_linear * (self.ref @ lap.t())
+        self.ca_fast = torch.clamp(c_fast_next, min=0.0, max=1.0).detach()
+        self.ref = torch.clamp(c_slow_next, min=0.0, max=1.0).detach()
+        if self.ema_two_scale_mode == "dual_bank":
+            sm = self.slow_mask.to(device=micro_input.device).unsqueeze(0)
+            self.ca = torch.where(sm, self.ref, self.ca_fast).detach()
+        else:
+            self.ca = torch.clamp(self.ca_fast - self.ema_adapt_alpha * self.ref, min=0.0, max=1.0).detach()
         return AstrocyteState(c=self.ca, r=self.ref, mod_gain=self.modulation_gain(self.ca))
 
 
@@ -214,7 +255,11 @@ class TDANLayer(nn.Module):
         astro_kappa_ne: float = 0.50,
         ema_eta: float = 0.06,
         ema_kappa_gap_linear: float = 0.05,
+        ema_eta_slow: Optional[float] = None,
+        ema_two_scale_mode: str = "dual_bank",
+        ema_adapt_alpha: float = 0.65,
         contiguous_territory: bool = True,
+        excitatory_microdomain: bool = False,
         num_monotone_branches: int = 0,
         beta_nmda: float = 0.50,
         readout_mode: str = "ei_divisive",
@@ -229,6 +274,7 @@ class TDANLayer(nn.Module):
         self.num_astrocytes = int(num_astrocytes)
         self.pool_size = pool_size if d_out >= pool_size else 1
         self.contiguous_territory = bool(contiguous_territory)
+        self.excitatory_microdomain = bool(excitatory_microdomain)
 
         # Strict parameter-parity adjustment for `wo_tripartite_synapse` (always within <= 5%!)
         eff_branches = num_branches
@@ -293,6 +339,9 @@ class TDANLayer(nn.Module):
                 c_base=astro_c_base,
                 kappa_ne=astro_kappa_ne,
                 kappa_gap_linear=ema_kappa_gap_linear,
+                ema_eta_slow=ema_eta_slow,
+                ema_two_scale_mode=ema_two_scale_mode,
+                ema_adapt_alpha=ema_adapt_alpha,
             )
         else:
             self.astrocyte = ExcitableAstrocyteSyncytium(
@@ -341,14 +390,15 @@ class TDANLayer(nn.Module):
         return self.astrocyte.modulation_gain(ca)
 
     def sense_microdomains(self, d_branch: torch.Tensor) -> torch.Tensor:
-        """Pure local microdomain Glutamate sensing: `I_a(t) = (1/|T_a|) sum_{(i,k) in T_a} |d_{ik}(t)|`."""
+        """Pure local microdomain Glutamate sensing: `mean_{(i,k) in T_a} |d_{ik}|` (or `max(0, d_{ik})` excitatory)."""
         bsz = d_branch.shape[0]
-        flat_abs = d_branch.abs().reshape(bsz, -1)
+        act = torch.clamp(d_branch, min=0.0) if self.excitatory_microdomain else d_branch.abs()
+        flat_act = act.reshape(bsz, -1)
         idx = self.branch_to_astro.to(device=d_branch.device, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
-        sums = flat_abs.new_zeros(bsz, self.num_astrocytes)
-        counts = flat_abs.new_zeros(bsz, self.num_astrocytes)
-        sums.scatter_add_(dim=1, index=idx, src=flat_abs)
-        counts.scatter_add_(dim=1, index=idx, src=torch.ones_like(flat_abs))
+        sums = flat_act.new_zeros(bsz, self.num_astrocytes)
+        counts = flat_act.new_zeros(bsz, self.num_astrocytes)
+        sums.scatter_add_(dim=1, index=idx, src=flat_act)
+        counts.scatter_add_(dim=1, index=idx, src=torch.ones_like(flat_act))
         return sums / torch.clamp(counts, min=1.0)
 
     def step_astrocyte(
@@ -401,6 +451,11 @@ class TDANNet(nn.Module):
         astro_kappa_ne: float = 0.50,
         ema_eta: float = 0.06,
         ema_kappa_gap_linear: float = 0.05,
+        ema_eta_slow: Optional[float] = None,
+        ema_two_scale_mode: str = "dual_bank",
+        ema_adapt_alpha: float = 0.65,
+        share_upstream_microdomain: bool = True,
+        excitatory_microdomain: bool = False,
         num_monotone_branches: int | Sequence[int] = 0,
         beta_nmda: float = 0.50,
         readout_mode: str = "ei_divisive",
@@ -425,6 +480,8 @@ class TDANNet(nn.Module):
         self.tonic_background = float(tonic_background)
         self.cue_node_only = bool(cue_node_only)
         self.shared_batch_astrocyte = bool(shared_batch_astrocyte)
+        self.share_upstream_microdomain = bool(share_upstream_microdomain)
+        self.excitatory_microdomain = bool(excitatory_microdomain)
         self.num_astrocytes = int(num_astrocytes)
         self._delayed_buf: Optional[_DelayedEligibilityBuffer] = None
 
@@ -497,6 +554,10 @@ class TDANNet(nn.Module):
                     astro_kappa_ne=astro_kappa_ne,
                     ema_eta=ema_eta,
                     ema_kappa_gap_linear=ema_kappa_gap_linear,
+                    ema_eta_slow=ema_eta_slow,
+                    ema_two_scale_mode=ema_two_scale_mode,
+                    ema_adapt_alpha=ema_adapt_alpha,
+                    excitatory_microdomain=excitatory_microdomain,
                     num_monotone_branches=k_mono,
                     beta_nmda=beta_nmda,
                     readout_mode=layer_readout_mode,
@@ -622,7 +683,11 @@ class TDANNet(nn.Module):
                 raw_micro = lyr.sense_microdomains(st.d)  # [B, A]
                 if idx == 0:
                     upstream_micro = raw_micro
-                elif upstream_micro is not None and raw_micro.shape[1] == upstream_micro.shape[1]:
+                elif (
+                    self.share_upstream_microdomain
+                    and upstream_micro is not None
+                    and raw_micro.shape[1] == upstream_micro.shape[1]
+                ):
                     # Downstream cortical readout territory shares local sensory column drive
                     raw_micro = upstream_micro
                 if self.shared_batch_astrocyte:
@@ -945,6 +1010,9 @@ class TDANNet(nn.Module):
             if hasattr(lyr.astrocyte, "laplacian"):
                 lap = lyr.astrocyte.laplacian
                 buffer_bytes += lap.numel() * lap.element_size()
+            if hasattr(lyr.astrocyte, "slow_mask") and getattr(lyr.astrocyte, "ema_eta_slow", None) is not None:
+                sm = lyr.astrocyte.slow_mask
+                buffer_bytes += sm.numel() * sm.element_size()
 
         fb_bytes = sum(p.numel() * p.element_size() for p in self.plasticity.feedback_weights) + sum(
             p.numel() * p.element_size() for p in self.plasticity.feedback_mod_weights
@@ -964,7 +1032,10 @@ class TDANNet(nn.Module):
                 trace_bytes += dend.e_film_beta.numel() * dend.e_film_beta.element_size()
 
         astro_b = 1 if self.shared_batch_astrocyte else batch_size
-        astro_bytes = sum(2 * astro_b * lyr.num_astrocytes * 4 for lyr in self.layers)
+        astro_bytes = sum(
+            (3 if getattr(lyr.astrocyte, "ema_eta_slow", None) is not None else 2) * astro_b * lyr.num_astrocytes * 4
+            for lyr in self.layers
+        )
 
         # Full honest live workspace in `learn_step` / `tag_eligibility`:
         # 7 branch tensors (a, a_mod, psi, theta_eff, d, d_prime, delta_a)

@@ -10,6 +10,7 @@ from .models import (
     EPropRSNNClassifierBaseline,
     EWCMLPBaseline,
     FastWeightsFiLMBaseline,
+    FastWeightsFiLMClassifierBaseline,
     SmallGRUBaseline,
     SmallGRUClassifierBaseline,
     SoftMoEBaseline,
@@ -18,6 +19,8 @@ from .models import (
     build_matched_ecg_baselines,
     build_matched_ecg_mlp,
     build_matched_plasticity_baselines,
+    build_matched_sleep_baselines,
+    warmup_cuda_baselines,
 )
 
 __all__ = [
@@ -28,6 +31,7 @@ __all__ = [
     "EPropRSNNClassifierBaseline",
     "EWCMLPBaseline",
     "FastWeightsFiLMBaseline",
+    "FastWeightsFiLMClassifierBaseline",
     "SmallGRUBaseline",
     "SmallGRUClassifierBaseline",
     "SoftMoEBaseline",
@@ -36,4 +40,6 @@ __all__ = [
     "build_matched_ecg_baselines",
     "build_matched_ecg_mlp",
     "build_matched_plasticity_baselines",
+    "build_matched_sleep_baselines",
+    "warmup_cuda_baselines",
 ]

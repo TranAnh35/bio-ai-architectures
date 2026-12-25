@@ -406,6 +406,42 @@ class SmallGRUClassifierBaseline(nn.Module):
         self.opt.step()
         return logits_seq.mean(dim=1).detach()
 
+    def learn_tbptt_chunk(
+        self,
+        x_chunk: torch.Tensor,
+        y_chunk: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
+        h_init: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stateful Truncated BPTT over a chunk `[B, T_chunk, D]` with detached hidden carry-over."""
+        bsz, t_len, _ = x_chunk.shape
+        self.opt.zero_grad()
+        out, h_next = self.gru(x_chunk, None if h_init is None else h_init.detach())
+        logits = self.head(out)  # [B, T_chunk, C]
+        flat_logits = logits.reshape(bsz * t_len, self.n_classes)
+        flat_y = y_chunk.reshape(bsz * t_len)
+        if valid_mask is None:
+            loss = F.cross_entropy(flat_logits, flat_y)
+        else:
+            per_step = F.cross_entropy(flat_logits, flat_y, reduction="none")
+            m = valid_mask.reshape(bsz * t_len).to(dtype=per_step.dtype)
+            denom = m.sum().clamp(min=1.0)
+            loss = (per_step * m).sum() / denom
+        loss.backward()
+        self.opt.step()
+        return logits.detach(), h_next.detach()
+
+    @torch.no_grad()
+    def predict_night_logits(self, x_seq: torch.Tensor) -> torch.Tensor:
+        """Frozen-weight streaming inference over a full night `[B, T_night, D]` -> `[B, T_night, C]`."""
+        logits_seq, _ = self.forward_sequence(x_seq)
+        return logits_seq
+
+    @torch.no_grad()
+    def predict_night_logits_and_hidden(self, x_seq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Frozen-weight streaming inference returning BOTH `[B, T_night, C]` logits and `[B, T_night, H]` hidden."""
+        return self.forward_sequence(x_seq)
+
     def count_learnable_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
@@ -508,6 +544,58 @@ class EPropRSNNClassifierBaseline(nn.Module):
         return logits
 
     @torch.no_grad()
+    def learn_step_masked(
+        self,
+        x_t: torch.Tensor,
+        class_idx: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Online O(1)-VRAM e-prop step masking padded tail epochs in variable-length whole nights."""
+        logits = self._step_eprop(x_t)
+        probs = F.softmax(logits, dim=-1)
+        y_oh = F.one_hot(class_idx, num_classes=self.n_classes).to(dtype=logits.dtype)
+        err = y_oh - probs
+        if valid_mask is not None:
+            m = valid_mask.to(device=logits.device, dtype=logits.dtype)
+            denom = m.sum().clamp(min=1.0)
+            err = err * m.unsqueeze(-1)
+            inv_n = 1.0 / denom
+        else:
+            inv_n = logits.new_tensor(1.0 / float(x_t.shape[0]))
+        L_h = F.linear(err, self.B_fb)
+
+        d_wout = torch.einsum("bo,bh->oh", err, self.h_state) * inv_n - self.weight_decay * self.W_out
+        d_bout = err.sum(dim=0) * inv_n - self.weight_decay * self.b_out
+        d_win = torch.einsum("bh,bhi->hi", L_h, self.e_in) * inv_n - self.weight_decay * self.W_in
+        d_wrec = torch.einsum("bh,bhj->hj", L_h, self.e_rec) * inv_n - self.weight_decay * self.W_rec
+        d_brec = (L_h * self.e_b).sum(dim=0) * inv_n - self.weight_decay * self.b_rec
+
+        self.W_out.add_(torch.clamp(d_wout, -1.0, 1.0), alpha=self.lr)
+        self.b_out.add_(torch.clamp(d_bout, -1.0, 1.0), alpha=self.lr)
+        self.W_in.add_(torch.clamp(d_win, -1.0, 1.0), alpha=self.lr)
+        self.W_rec.add_(torch.clamp(d_wrec, -1.0, 1.0), alpha=self.lr)
+        self.b_rec.add_(torch.clamp(d_brec, -1.0, 1.0), alpha=self.lr)
+        return logits
+
+    @torch.no_grad()
+    def predict_night_logits(self, x_seq: torch.Tensor) -> torch.Tensor:
+        """Frozen-weight streaming inference over a full night `[B, T_night, D]` -> `[B, T_night, C]`."""
+        outs, _ = self.predict_night_logits_and_hidden(x_seq)
+        return outs
+
+    @torch.no_grad()
+    def predict_night_logits_and_hidden(self, x_seq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Frozen-weight streaming inference returning BOTH `[B, T_night, C]` logits and `[B, T_night, H]` hidden."""
+        bsz, t_len, _ = x_seq.shape
+        self.reset_state(batch_size=bsz)
+        outs = x_seq.new_empty(bsz, t_len, self.n_classes)
+        h_seq = x_seq.new_empty(bsz, t_len, self.d_hidden)
+        for t in range(t_len):
+            outs[:, t, :] = self._step_eprop(x_seq[:, t, :])
+            h_seq[:, t, :] = self.h_state
+        return outs, h_seq
+
+    @torch.no_grad()
     def predict_sequence_logits(self, x_seq: torch.Tensor) -> torch.Tensor:
         bsz, t_len, _ = x_seq.shape
         self.reset_state(batch_size=bsz)
@@ -593,6 +681,214 @@ def build_matched_ecg_mlp(
         max_w=2048,
     )
     return DenseMLPClassifierBaseline(d_in, w_mlp, n_classes, lr=lr, seed=seed)
+
+
+class FastWeightsFiLMClassifierBaseline(nn.Module):
+    """Equal-parameter Outer-Product Fast Weights + Learnable-Decay Signed FiLM multi-class classifier.
+
+    Trained with stateful Truncated BPTT + `CrossEntropyLoss` + `AdamW` across streaming whole nights,
+    giving `FastWeightsFiLM` full fair multi-class capability on Sleep-EDF without any regression handicap.
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        n_classes: int,
+        lr: float = 1e-3,
+        seed: int = 0,
+    ) -> None:
+        super().__init__()
+        torch.manual_seed(seed)
+        self.d_in = int(d_in)
+        self.d_hidden = int(d_hidden)
+        self.n_classes = int(n_classes)
+        self.fc1 = nn.Linear(d_in, d_hidden)
+        self.film_gamma = nn.Linear(d_in, d_hidden)
+        self.film_beta = nn.Linear(d_in, d_hidden)
+        self.head = nn.Linear(d_hidden, n_classes)
+        self.eta_ctx_logit = nn.Parameter(torch.tensor(-2.6))
+        self.lam_fast_logit = nn.Parameter(torch.tensor(1.8))
+        self.eta_fast_logit = nn.Parameter(torch.tensor(-2.5))
+        self.register_buffer("ctx_state", torch.zeros(1, d_in), persistent=False)
+        self.register_buffer("fast_A", torch.zeros(1, d_hidden, d_hidden), persistent=False)
+        self.opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=1e-3)
+
+    def reset_state(self, batch_size: int = 1) -> None:
+        dev, dtp = self.fc1.weight.device, self.fc1.weight.dtype
+        self.ctx_state = torch.zeros(batch_size, self.d_in, device=dev, dtype=dtp)
+        self.fast_A = torch.zeros(batch_size, self.d_hidden, self.d_hidden, device=dev, dtype=dtp)
+
+    def _step_core(
+        self,
+        x: torch.Tensor,
+        ctx_prev: torch.Tensor,
+        fast_prev: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        eta_c = torch.sigmoid(self.eta_ctx_logit)
+        lam_a = torch.sigmoid(self.lam_fast_logit)
+        eta_a = 0.25 * torch.sigmoid(self.eta_fast_logit)
+        ctx_next = (1.0 - eta_c) * ctx_prev + eta_c * x
+        h_lin = self.fc1(x)
+        gamma = torch.clamp(1.0 + self.film_gamma(ctx_next), min=-3.0, max=3.0)
+        beta = self.film_beta(ctx_next)
+        h_mod = F.relu(gamma * h_lin + beta)
+        h_fast = h_mod + 0.25 * torch.bmm(fast_prev, h_mod.unsqueeze(-1)).squeeze(-1)
+        h_norm = h_fast / (h_fast.norm(dim=-1, keepdim=True) + 1.0)
+        fast_next = lam_a * fast_prev + eta_a * torch.bmm(h_norm.unsqueeze(-1), h_norm.unsqueeze(1))
+        logits = self.head(h_fast)
+        return logits, h_fast, ctx_next, fast_next
+
+    def learn_tbptt_chunk(
+        self,
+        x_chunk: torch.Tensor,
+        y_chunk: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Stateful Truncated BPTT over a chunk `[B, T_chunk, D]` carrying detached `(ctx_state, fast_A)`."""
+        bsz, t_len, _ = x_chunk.shape
+        if self.ctx_state.shape[0] != bsz or self.ctx_state.device != x_chunk.device:
+            self.reset_state(batch_size=bsz)
+        ctx = self.ctx_state.detach()
+        fast = self.fast_A.detach()
+        self.opt.zero_grad()
+        logits_list = []
+        for t in range(t_len):
+            lg, _, ctx, fast = self._step_core(x_chunk[:, t, :], ctx, fast)
+            logits_list.append(lg)
+        logits_seq = torch.stack(logits_list, dim=1)
+        flat_logits = logits_seq.reshape(bsz * t_len, self.n_classes)
+        flat_y = y_chunk.reshape(bsz * t_len)
+        if valid_mask is None:
+            loss = F.cross_entropy(flat_logits, flat_y)
+        else:
+            per_step = F.cross_entropy(flat_logits, flat_y, reduction="none")
+            m = valid_mask.reshape(bsz * t_len).to(dtype=per_step.dtype)
+            loss = (per_step * m).sum() / m.sum().clamp(min=1.0)
+        loss.backward()
+        self.opt.step()
+        self.ctx_state = ctx.detach()
+        self.fast_A = fast.detach()
+        return logits_seq.detach()
+
+    @torch.no_grad()
+    def predict_night_logits(self, x_seq: torch.Tensor) -> torch.Tensor:
+        outs, _ = self.predict_night_logits_and_hidden(x_seq)
+        return outs
+
+    @torch.no_grad()
+    def predict_night_logits_and_hidden(self, x_seq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Frozen-weight streaming inference returning BOTH `[B, T_night, C]` logits and `[B, T_night, H]` hidden."""
+        bsz, t_len, _ = x_seq.shape
+        self.reset_state(batch_size=bsz)
+        ctx, fast = self.ctx_state, self.fast_A
+        outs = x_seq.new_empty(bsz, t_len, self.n_classes)
+        h_seq = x_seq.new_empty(bsz, t_len, self.d_hidden)
+        for t in range(t_len):
+            lg, h_t, ctx, fast = self._step_core(x_seq[:, t, :], ctx, fast)
+            outs[:, t, :] = lg
+            h_seq[:, t, :] = h_t
+        self.ctx_state = ctx
+        self.fast_A = fast
+        return outs, h_seq
+
+    @torch.no_grad()
+    def hidden_representation(self, x_seq: torch.Tensor) -> torch.Tensor:
+        inp = x_seq if x_seq.ndim == 3 else x_seq.unsqueeze(1)
+        bsz, t_len, _ = inp.shape
+        self.reset_state(batch_size=bsz)
+        ctx, fast = self.ctx_state, self.fast_A
+        h_last = inp.new_zeros(bsz, self.d_hidden)
+        for t in range(t_len):
+            _, h_last, ctx, fast = self._step_core(inp[:, t, :], ctx, fast)
+        return h_last
+
+    @torch.no_grad()
+    def dormant_unit_ratio(self, x_seq: torch.Tensor, threshold: float = 0.01) -> float:
+        h = self.hidden_representation(x_seq)
+        return float((h.abs().mean(dim=0) < threshold).float().mean())
+
+    def count_learnable_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+    def memory_audit(self, batch_size: int = 1, seq_len: int = 64) -> Dict[str, float]:
+        extra = batch_size * (self.d_hidden * self.d_hidden + self.d_in) * 4
+        return _adamw_memory_audit(
+            self, batch_size, seq_len, self.d_hidden + self.d_in, bptt_unroll=(seq_len > 1), extra_state_bytes=extra
+        )
+
+    def flops_per_sample(self) -> int:
+        return (
+            2 * (self.d_in * self.d_hidden + 2 * self.d_in * self.d_hidden + self.d_hidden * self.n_classes)
+            + 4 * self.d_hidden * self.d_hidden
+        )
+
+    def effective_synops(self) -> int:
+        return 3 * self.d_in * self.d_hidden + self.d_hidden * self.n_classes + self.d_hidden * self.d_hidden
+
+
+def warmup_cuda_baselines(device: torch.device) -> None:
+    """Pre-initialize cuBLAS, cuDNN RNN, autograd, and AdamW handles once so isolated VRAM deltas are uncontaminated."""
+    if device.type != "cuda":
+        return
+    g = nn.GRU(8, 8, batch_first=True).to(device=device)
+    head = nn.Linear(8, 5).to(device=device)
+    opt = torch.optim.AdamW(list(g.parameters()) + list(head.parameters()), lr=1e-3)
+    x = torch.randn(2, 4, 8, device=device)
+    y = torch.zeros(8, dtype=torch.long, device=device)
+    opt.zero_grad()
+    out, _ = g(x)
+    loss = F.cross_entropy(head(out).reshape(8, 5), y)
+    loss.backward()
+    opt.step()
+    del g, head, opt, x, y, out, loss
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+
+
+def build_matched_sleep_baselines(
+    d_in: int,
+    n_classes: int,
+    target_params: int,
+    mlp_lr: float = 1e-3,
+    mlp_slow_lr: float = 2e-4,
+    gru_lr: float = 2e-3,
+    gru_t128_fast_lr: float = 4e-3,
+    eprop_lr: float = 4.0e-2,
+    eprop_alpha: float = 0.85,
+    film_lr: float = 2e-3,
+    seed: int = 0,
+) -> Dict[str, nn.Module]:
+    """Instantiate parameter-matched (`<= 5%`) Sleep-EDF baselines (`DenseMLP`, `SmallGRU`, `EPropRSNN`, `FastWeightsFiLM`)."""
+    w_mlp = _match_width(
+        target_params,
+        lambda w: DenseMLPClassifierBaseline(d_in, w, n_classes, lr=mlp_lr, seed=seed),
+        max_w=2048,
+    )
+    w_gru = _match_width(
+        target_params,
+        lambda w: SmallGRUClassifierBaseline(d_in, w, n_classes, lr=gru_lr, seed=seed),
+        max_w=1024,
+    )
+    w_ep = _match_width(
+        target_params,
+        lambda w: EPropRSNNClassifierBaseline(d_in, w, n_classes, alpha=eprop_alpha, lr=eprop_lr, seed=seed),
+        max_w=1024,
+    )
+    w_film = _match_width(
+        target_params,
+        lambda w: FastWeightsFiLMClassifierBaseline(d_in, w, n_classes, lr=film_lr, seed=seed),
+        max_w=1024,
+    )
+    return {
+        "DenseMLP": DenseMLPClassifierBaseline(d_in, w_mlp, n_classes, lr=mlp_lr, seed=seed),
+        "DenseMLP_Slow": DenseMLPClassifierBaseline(d_in, w_mlp, n_classes, lr=mlp_slow_lr, seed=seed),
+        "SmallGRU_T64": SmallGRUClassifierBaseline(d_in, w_gru, n_classes, lr=gru_lr, seed=seed),
+        "SmallGRU_T128": SmallGRUClassifierBaseline(d_in, w_gru, n_classes, lr=gru_lr, seed=seed),
+        "SmallGRU_T128_4e3": SmallGRUClassifierBaseline(d_in, w_gru, n_classes, lr=gru_t128_fast_lr, seed=seed),
+        "EPropRSNN": EPropRSNNClassifierBaseline(d_in, w_ep, n_classes, alpha=eprop_alpha, lr=eprop_lr, seed=seed),
+        "FastWeightsFiLM": FastWeightsFiLMClassifierBaseline(d_in, w_film, n_classes, lr=film_lr, seed=seed),
+    }
 
 
 def build_matched_ecg_baselines(

@@ -153,6 +153,7 @@ class MEGF10SynapticRewiring:
         net: TDANNet,
         layer_inputs: Sequence[torch.Tensor],
         basal_states: Sequence[BasalState],
+        valid_mask: Optional[torch.Tensor] = None,
     ) -> None:
         """Update local synaptic utility EMA, age, and presynaptic axon activity (ZERO autograd)."""
         keep = 1.0 - self.beta_utility
@@ -162,6 +163,12 @@ class MEGF10SynapticRewiring:
             st_m = self.states[idx]
             x_l = layer_inputs[idx].to(device=dend.W.device, dtype=dend.W.dtype)
             d_prime = basal_states[idx].d_prime.to(device=dend.W.device, dtype=dend.W.dtype)  # [B, H, K]
+            if valid_mask is not None:
+                vm = valid_mask.to(device=dend.W.device, dtype=torch.bool)
+                x_l = x_l[vm]
+                d_prime = d_prime[vm]
+                if x_l.shape[0] == 0:
+                    continue
 
             if st_m.utility.device != dend.W.device or st_m.utility.dtype != dend.W.dtype:
                 st_m.utility = st_m.utility.to(device=dend.W.device, dtype=dend.W.dtype)
