@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
-from .astrocyte_ca import AstrocyteState, ExcitableAstrocyteSyncytium, build_cx43_laplacian
+from .astrocyte_ca import (
+    AstrocyteState,
+    ExcitableAstrocyteSyncytium,
+    HeterogeneousAstrocyteProfile,
+    build_cx43_laplacian,
+    build_heterogeneous_astrocyte_profile,
+)
 from .dendrite import BasalState, DendriticLayer, DendriticNMDAUnit, EIDivisiveNorm, QuadraticDivisiveSoftWTA
 from .in_silico_knockouts import (
     run_all_task7_in_silico_knockouts,
@@ -27,6 +33,7 @@ __all__ = [
     "DendriticNMDAUnit",
     "EIDivisiveNorm",
     "ExcitableAstrocyteSyncytium",
+    "HeterogeneousAstrocyteProfile",
     "LayerMEGF10State",
     "LayerPlasticityTrace",
     "MEGF10SynapticRewiring",
@@ -35,6 +42,7 @@ __all__ = [
     "TDANNet",
     "ThreeFactorSynapticPlasticity",
     "build_cx43_laplacian",
+    "build_heterogeneous_astrocyte_profile",
     "capture_gate",
     "dormant_branch_ratio",
     "effective_rank",

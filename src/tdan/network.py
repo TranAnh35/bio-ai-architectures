@@ -32,7 +32,12 @@ from typing import Dict, List, Optional, Sequence
 import torch
 import torch.nn as nn
 
-from .astrocyte_ca import AstrocyteState, ExcitableAstrocyteSyncytium, build_cx43_laplacian
+from .astrocyte_ca import (
+    AstrocyteState,
+    ExcitableAstrocyteSyncytium,
+    HeterogeneousAstrocyteProfile,
+    build_cx43_laplacian,
+)
 from .dendrite import BasalState, DendriticLayer
 from .plasticity import LayerPlasticityTrace, ThreeFactorSynapticPlasticity
 
@@ -253,6 +258,10 @@ class TDANLayer(nn.Module):
         astro_kappa_gap: float = 0.65,
         astro_c_base: float = 0.15,
         astro_kappa_ne: float = 0.50,
+        astro_refractory_mode: str = "symmetric",
+        astro_k_inact: Optional[float | Sequence[float]] = None,
+        astro_k_rec: Optional[float | Sequence[float]] = None,
+        astro_profile: Optional[HeterogeneousAstrocyteProfile] = None,
         ema_eta: float = 0.06,
         ema_kappa_gap_linear: float = 0.05,
         ema_eta_slow: Optional[float] = None,
@@ -352,6 +361,10 @@ class TDANLayer(nn.Module):
                 tau_ref=astro_tau_ref,
                 c_base=astro_c_base,
                 kappa_ne=astro_kappa_ne,
+                refractory_mode=astro_refractory_mode,
+                k_inact=astro_k_inact,
+                k_rec=astro_k_rec,
+                heterogeneous_profile=astro_profile,
             )
 
         total_branches = d_out * eff_branches
@@ -449,6 +462,10 @@ class TDANNet(nn.Module):
         astro_kappa_gap: float = 0.65,
         astro_c_base: float = 0.15,
         astro_kappa_ne: float = 0.50,
+        astro_refractory_mode: str = "symmetric",
+        astro_k_inact: Optional[float | Sequence[float]] = None,
+        astro_k_rec: Optional[float | Sequence[float]] = None,
+        astro_profile: Optional[HeterogeneousAstrocyteProfile] = None,
         ema_eta: float = 0.06,
         ema_kappa_gap_linear: float = 0.05,
         ema_eta_slow: Optional[float] = None,
@@ -552,6 +569,10 @@ class TDANNet(nn.Module):
                     astro_kappa_gap=astro_kappa_gap,
                     astro_c_base=astro_c_base,
                     astro_kappa_ne=astro_kappa_ne,
+                    astro_refractory_mode=astro_refractory_mode,
+                    astro_k_inact=astro_k_inact,
+                    astro_k_rec=astro_k_rec,
+                    astro_profile=astro_profile,
                     ema_eta=ema_eta,
                     ema_kappa_gap_linear=ema_kappa_gap_linear,
                     ema_eta_slow=ema_eta_slow,
@@ -1001,18 +1022,19 @@ class TDANNet(nn.Module):
         """
         _ = seq_len  # Strictly O(1) in sequence length (zero BPTT activation tape!)
         weight_bytes = sum(p.numel() * p.element_size() for lyr in self.layers for p in lyr.dendrite.parameters())
-        # Include ALL registered buffers (branch_idx, dale_signs, branch_dale_signs, branch_to_astro, laplacian)
+        # Include ALL registered static buffers (dendrite buffers, branch_to_astro, and all static astrocyte buffers)
+        dynamic_astro_names = {"ca", "ref", "ca_fast"}
         buffer_bytes = 0
         for lyr in self.layers:
             for buf in lyr.dendrite.buffers():
                 buffer_bytes += buf.numel() * buf.element_size()
             buffer_bytes += lyr.branch_to_astro.numel() * lyr.branch_to_astro.element_size()
-            if hasattr(lyr.astrocyte, "laplacian"):
-                lap = lyr.astrocyte.laplacian
-                buffer_bytes += lap.numel() * lap.element_size()
-            if hasattr(lyr.astrocyte, "slow_mask") and getattr(lyr.astrocyte, "ema_eta_slow", None) is not None:
-                sm = lyr.astrocyte.slow_mask
-                buffer_bytes += sm.numel() * sm.element_size()
+            for name, buf in lyr.astrocyte.named_buffers():
+                if name in dynamic_astro_names:
+                    continue
+                if name == "slow_mask" and getattr(lyr.astrocyte, "ema_eta_slow", None) is None:
+                    continue
+                buffer_bytes += buf.numel() * buf.element_size()
 
         fb_bytes = sum(p.numel() * p.element_size() for p in self.plasticity.feedback_weights) + sum(
             p.numel() * p.element_size() for p in self.plasticity.feedback_mod_weights
@@ -1087,8 +1109,10 @@ class TDANNet(nn.Module):
                 total += 8 * d.d_out
             else:
                 total += (2 * lyr.pool_size + 5) * d.d_out
-            # Astrocyte ODE (Cx43 Laplacian matvec 2*A^2 + Hill SERCA + CICR + refractory 18*A)
-            total += 2 * lyr.num_astrocytes * lyr.num_astrocytes + 18 * lyr.num_astrocytes
+            # Astrocyte ODE (Cx43 Laplacian matvec 2*A^2 + Hill SERCA + CICR + refractory 18*A;
+            # +4*A for bilinear Li-Rinzel mass-action refractory `k_inact*c*(1-r) - k_rec*r`)
+            ode_ops_per_node = 22 if getattr(lyr.astrocyte, "refractory_mode", "symmetric") == "asymmetric" else 18
+            total += 2 * lyr.num_astrocytes * lyr.num_astrocytes + ode_ops_per_node * lyr.num_astrocytes
         return int(total)
 
     def effective_synops(self) -> int:

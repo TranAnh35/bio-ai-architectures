@@ -57,13 +57,16 @@ def _apply_ip3r2_ko(net: TDANNet) -> None:
     for lyr in net.layers:
         astro = lyr.astrocyte
         if isinstance(astro, ExcitableAstrocyteSyncytium):
-            astro.theta_cicr = 1.0e4
-            astro.gamma_cicr = 0.0
-            astro.sig0 = 0.0
-            astro.inv_sig_span = 1.0
+            astro.ablate_ip3r2()
 
 
-def _eval_single_neuron_tdan_xor(mode: str, seed: int) -> float:
+def _eval_single_neuron_tdan_xor(
+    mode: str,
+    seed: int,
+    astro_refractory_mode: str = "symmetric",
+    astro_k_inact: Optional[float] = None,
+    astro_k_rec: Optional[float] = None,
+) -> float:
     """Evaluate a REAL 1-neuron `TDANNet` (`dims=[2, 1], K=1`, live astrocyte attached, trained with 3-factor
     local `learn_step`) on Boolean XOR across 3 genuine biological interventions:
       - `mode == 'intact'`: intact Dale-compliant dCaAP branch + intact excitable astrocyte
@@ -91,6 +94,9 @@ def _eval_single_neuron_tdan_xor(mode: str, seed: int) -> float:
         lambda_kp=0.0,
         c_cap=0.0,
         tonic_background=0.21,
+        astro_refractory_mode=astro_refractory_mode,
+        astro_k_inact=astro_k_inact,
+        astro_k_rec=astro_k_rec,
         seed=seed,
     )
     with torch.no_grad():
