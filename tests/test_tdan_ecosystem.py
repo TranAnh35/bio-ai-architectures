@@ -650,3 +650,57 @@ def test_gate8_dual_regime_microlab_double_dissociation_and_ablations() -> None:
     )
     assert sum(bias_norms_c0["TDAN_Ecosystem"]) < sum(bias_norms_c0["wo_BiasMeta"])
     assert not math.isnan(means_sev["TDAN_Ecosystem"]) and means_sev["TDAN_Ecosystem"] >= 0.85
+
+
+def test_divisive_softwta_lean_step_size_descent_and_overshoot_boundary() -> None:
+    """Empirical check of Lean Theorem 5 (`TDAN_Divisive_SoftWTA_Simplex_and_Descent`):
+    1. Every step `0 < eta < 2 * eps_q / 5` strictly decreases `L_div(v) = -sum y_i ln p_i(v)` across
+       adversarial negative-orthant potentials (`v_c in [-10, -2]`) AND confident-wrong states (`p_wrong > 0.99`).
+    2. A large step `eta >> 2 * eps_q / 5` can overshoot `L_div`, confirming the step-size bound is substantive.
+    """
+    eps_q = 0.25
+    wta = QuadraticDivisiveSoftWTA(sigma_wta=0.25, eps_q=eps_q).double()
+    eta_safe = 0.99 * (2.0 * eps_q / 5.0)
+    gen = torch.Generator().manual_seed(2026)
+
+    # 1. Negative-orthant potentials v_c in [-10, -2] (100% strict decrease at eta = 0.99 * 2*eps_q/5)
+    v_neg = -2.0 - 8.0 * torch.rand(32, 5, generator=gen, dtype=torch.float64)
+    lbl = torch.randint(0, 5, (32,), generator=gen)
+    y = torch.zeros(32, 5, dtype=torch.float64)
+    y[torch.arange(32), lbl] = 1.0
+    p0, _, _, sv0 = wta.forward_with_stats(v_neg)
+    dv0 = wta.local_entropy_error(v_neg, p0, y, sqrt_v=sv0)
+    l0 = -(y * torch.log(p0)).sum(dim=-1)
+    p1 = wta(v_neg + eta_safe * dv0)
+    l1 = -(y * torch.log(p1)).sum(dim=-1)
+    assert bool((l1 < l0).all()), "Lean Theorem 5 step bound failed on negative-orthant potentials"
+
+    # 2. Confident-wrong states (p_wrong > 0.99): strict decrease at eta_safe, overshoot possible for huge eta
+    v_wrong = torch.tensor([[6.0, -3.0, -3.0, -3.0, -3.0]], dtype=torch.float64)
+    y_wrong = torch.tensor([[0.0, 1.0, 0.0, 0.0, 0.0]], dtype=torch.float64)
+    pw0, _, _, svw0 = wta.forward_with_stats(v_wrong)
+    assert float(pw0[0, 0]) > 0.99
+    dvw = wta.local_entropy_error(v_wrong, pw0, y_wrong, sqrt_v=svw0)
+    lw0 = float(-(y_wrong * torch.log(pw0)).sum())
+    lw_safe = float(-(y_wrong * torch.log(wta(v_wrong + eta_safe * dvw))).sum())
+    assert lw_safe < lw0, "Lean Theorem 5 step bound failed on confident-wrong state"
+
+    # Overshoot demonstration well above 2*eps_q/5 near a low-loss state
+    v_near = torch.tensor([[0.0, 0.2, 0.0]], dtype=torch.float64)
+    y_near = torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float64)
+    pn0, _, _, svn0 = wta.forward_with_stats(v_near)
+    dvn = wta.local_entropy_error(v_near, pn0, y_near, sqrt_v=svn0)
+    ln0 = float(-(y_near * torch.log(pn0)).sum())
+    ln_safe = float(-(y_near * torch.log(wta(v_near + eta_safe * dvn))).sum())
+    assert ln_safe < ln0
+    # Construct a balanced 2-class state where an excessive step overshoots past the optimum
+    v_bal = torch.tensor([[0.0, 0.0]], dtype=torch.float64)
+    y_bal = torch.tensor([[0.6, 0.4]], dtype=torch.float64)
+    pb0, _, _, svb0 = wta.forward_with_stats(v_bal)
+    dvb = wta.local_entropy_error(v_bal, pb0, y_bal, sqrt_v=svb0)
+    lb0 = float(-(y_bal * torch.log(pb0)).sum())
+    lb_safe = float(-(y_bal * torch.log(wta(v_bal + eta_safe * dvb))).sum())
+    lb_overshoot = float(-(y_bal * torch.log(wta(v_bal + 20.0 * dvb))).sum())
+    assert lb_safe < lb0 and lb_overshoot > lb0, (
+        f"Expected safe decrease and large-step overshoot: lb0={lb0}, safe={lb_safe}, overshoot={lb_overshoot}"
+    )

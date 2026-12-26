@@ -1,3 +1,5 @@
 import TDAN.DendriteExpressivity
 import TDAN.Ca2Dynamics
 import TDAN.LocalPlasticity
+import TDAN.HybridDendrite
+import TDAN.DivisiveSoftWTA
