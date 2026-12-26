@@ -34,7 +34,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
-from .astrocyte_ca import ExcitableAstrocyteSyncytium, build_cx43_laplacian
+from .astrocyte_ca import (
+    ExcitableAstrocyteSyncytium,
+    build_cx43_laplacian,
+    build_heterogeneous_astrocyte_profile,
+)
 
 OUTER_INDICES = (0, 1, 2, 3, 4, 7, 8, 11, 12, 13, 14, 15)
 INNER_INDICES = (5, 6, 9, 10)
@@ -154,14 +158,20 @@ def extract_grid_dff(
     return (patches - f0) / f0
 
 
-def _fit_ols_1d(x_tr: torch.Tensor, y_tr: torch.Tensor) -> Tuple[float, float]:
-    """Closed-form 1D affine readout `y_hat = slope * x + intercept` fit strictly on train split."""
+def _fit_ols_1d(x_tr: torch.Tensor, y_tr: torch.Tensor, positive_slope: bool = False) -> Tuple[float, float]:
+    """Closed-form 1D affine readout `y_hat = slope * x + intercept` fit strictly on train split.
+
+    When `positive_slope=True`, enforces `slope >= 1e-9` (strictly positive 2-DOF physiological readout)
+    so no model can artificially invert sign on negatively correlated or null surrogate traces.
+    """
     xm = x_tr.mean()
     ym = y_tr.mean()
     dx = x_tr - xm
     dy = y_tr - ym
     denom = float((dx * dx).sum()) + 1e-12
     slope = float((dx * dy).sum()) / denom
+    if positive_slope and slope < 1e-9:
+        slope = 1e-9
     intercept = float(ym) - slope * float(xm)
     return slope, intercept
 
@@ -702,6 +712,157 @@ def run_excitable_ca_1d(
     return c_hist, r_hist
 
 
+def run_multi_timescale_linear_ema_bank(
+    drive: torch.Tensor,
+    *,
+    num_nodes: int = 6,
+    eta_fast: float = 0.20,
+    eta_slow: float = 0.005,
+) -> torch.Tensor:
+    """Strictly causal unweighted mean of `A` log-spaced linear EMA filters (multi-compartment linear control).
+
+    Rules out the hypothesis that merely averaging multiple linear timescales (`eta_a` mapped along
+    anatomical depth `s_a = a / max(1, A - 1)`) accounts for population astrocyte Ca2+ dynamics.
+    """
+    if drive.ndim != 1:
+        raise ValueError(f"Expected 1D drive [T], got {tuple(drive.shape)}")
+    if num_nodes < 1:
+        raise ValueError(f"num_nodes must be >= 1, got {num_nodes}")
+    if not (0.0 < eta_fast <= 1.0 and 0.0 < eta_slow <= 1.0):
+        raise ValueError(f"eta_fast and eta_slow must lie in (0, 1], got {eta_fast}, {eta_slow}")
+
+    denom = float(max(1, num_nodes - 1))
+    etas_list = [
+        float(eta_fast * ((eta_slow / eta_fast) ** (0.5 if num_nodes == 1 else float(a) / denom)))
+        for a in range(num_nodes)
+    ]
+    etas = torch.tensor(etas_list, device=drive.device, dtype=drive.dtype)
+    one_minus = 1.0 - etas
+    t_len = drive.shape[0]
+    out = torch.empty_like(drive)
+    state = drive.new_zeros((num_nodes,))
+    for t in range(t_len):
+        state = one_minus * state + etas * drive[t]
+        out[t] = state.mean()
+    return out
+
+
+def run_heterogeneous_static_ln(
+    drive: torch.Tensor,
+    *,
+    num_nodes: int = 6,
+    alpha_rise: float = 0.20,
+    alpha_decay: float = 0.04,
+    gain_range: Tuple[float, float] = (6.0, 14.0),
+    theta_range: Tuple[float, float] = (0.08, 0.40),
+) -> torch.Tensor:
+    """Strictly causal heterogeneous multi-compartment Static-LN baseline (unweighted population mean).
+
+    Applies `A` static zero-anchored sigmoidal thresholds stratified along `s_a = a / max(1, A - 1)`
+    to a causal Linear 2-Pole filter output, with ZERO regenerative CICR feedback and ZERO refractory
+    inactivation `(1 - r)`.
+    """
+    if drive.ndim != 1:
+        raise ValueError(f"Expected 1D drive [T], got {tuple(drive.shape)}")
+    if num_nodes < 1:
+        raise ValueError(f"num_nodes must be >= 1, got {num_nodes}")
+    if gain_range[0] <= 0.0 or gain_range[1] <= 0.0 or theta_range[0] <= 0.0 or theta_range[1] <= 0.0:
+        raise ValueError(f"gain_range and theta_range must be > 0, got {gain_range}, {theta_range}")
+
+    lin_x = run_linear_two_pole(drive, alpha_rise=alpha_rise, alpha_decay=alpha_decay, adapt_gain=0.0)
+    denom = float(max(1, num_nodes - 1))
+    gs_list: List[float] = []
+    ths_list: List[float] = []
+    sig0_list: List[float] = []
+    inv_span_list: List[float] = []
+    for a in range(num_nodes):
+        s = 0.5 if num_nodes == 1 else float(a) / denom
+        g_a = float(gain_range[0] + (gain_range[1] - gain_range[0]) * s)
+        th_a = float(theta_range[0] + (theta_range[1] - theta_range[0]) * s)
+        prod = g_a * th_a
+        sig0_a = 0.0 if prod > 700.0 else 1.0 / (1.0 + math.exp(prod))
+        gs_list.append(g_a)
+        ths_list.append(th_a)
+        sig0_list.append(sig0_a)
+        inv_span_list.append(1.0 / max(1.0 - sig0_a, 1e-12))
+
+    gs = torch.tensor(gs_list, device=drive.device, dtype=drive.dtype)
+    ths = torch.tensor(ths_list, device=drive.device, dtype=drive.dtype)
+    sig0 = torch.tensor(sig0_list, device=drive.device, dtype=drive.dtype)
+    inv_span = torch.tensor(inv_span_list, device=drive.device, dtype=drive.dtype)
+
+    # [T, A] zero-anchored static sigmoid readout -> strictly unweighted mean over A
+    resp = torch.clamp((torch.sigmoid(gs * (lin_x.unsqueeze(-1) - ths)) - sig0) * inv_span, min=0.0)
+    return resp.mean(dim=-1)
+
+
+def run_excitable_ca_population(
+    drive: torch.Tensor,
+    *,
+    num_astrocytes: int = 6,
+    dt: float = 0.05,
+    v_serca: float = 0.58,
+    k_serca: float = 0.24,
+    lambda_leak: float = 0.20,
+    kappa_gap: float = 0.15,
+    theta_range: Tuple[float, float] = (0.20, 0.72),
+    g_range: Tuple[float, float] = (6.0, 14.0),
+    k_rec_range: Tuple[float, float] = (0.10, 0.035),
+    rho_range: Tuple[float, float] = (45.0, 15.0),
+    gamma_cicr_base: float = 1.25,
+    scale_in: float = 1.4,
+    refractory_mode: str = "asymmetric",
+    tau_ref: float = 7.0,
+    enable_refractory: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Run an `A`-compartment heterogeneous `ExcitableAstrocyteSyncytium` causally during `eval()`.
+
+    Population readout is strictly locked to the **unweighted mean** `c_bar(t) = (1/A) sum_a c_a(t)`
+    (zero learnable per-node readout weights, exact 2-DOF parity with single-compartment baselines).
+    """
+    if drive.ndim != 1:
+        raise ValueError(f"Expected 1D drive [T], got {tuple(drive.shape)}")
+    profile = build_heterogeneous_astrocyte_profile(
+        num_astrocytes=num_astrocytes,
+        theta_range=theta_range,
+        g_range=g_range,
+        k_rec_range=k_rec_range,
+        rho_range=rho_range,
+        gamma_cicr_base=gamma_cicr_base,
+        lambda_leak=lambda_leak,
+    )
+    sync = ExcitableAstrocyteSyncytium(
+        num_astrocytes=num_astrocytes,
+        topology="line",
+        dt=dt,
+        v_serca=v_serca,
+        k_serca=k_serca,
+        lambda_leak=lambda_leak,
+        kappa_gap=kappa_gap,
+        tau_ref=tau_ref,
+        refractory_mode=refractory_mode,
+        heterogeneous_profile=profile,
+    ).to(device=drive.device, dtype=drive.dtype)
+    sync.eval()
+
+    u_seq = torch.clamp(drive * scale_in, min=0.0, max=3.0).view(-1, 1).expand(-1, num_astrocytes)
+    t_len = u_seq.shape[0]
+    c_hist = torch.empty(t_len, device=drive.device, dtype=drive.dtype)
+    r_hist = torch.empty(t_len, device=drive.device, dtype=drive.dtype)
+    c = drive.new_zeros((1, num_astrocytes))
+    r = drive.new_zeros((1, num_astrocytes))
+    zero_r = drive.new_zeros((1, num_astrocytes))
+    with torch.no_grad():
+        for t in range(t_len):
+            r_in = r if enable_refractory else zero_r
+            st = sync.step_functional(c, r_in, micro_input=u_seq[t : t + 1])
+            c = st.c
+            r = st.r if enable_refractory else zero_r
+            c_hist[t] = c[0].mean()
+            r_hist[t] = r[0].mean()
+    return c_hist, r_hist
+
+
 def default_l1_model_grids() -> Dict[str, List[Dict[str, Any]]]:
     """Equal-budget hyperparameter search grids for all 5 models (selected strictly on train folds)."""
     return {
@@ -800,7 +961,247 @@ def _simulate_l1_model(model_name: str, drive: torch.Tensor, cfg: Dict[str, Any]
             enable_refractory=True,
         )
         return c_hist
+    if model_name == "multi_ema_bank":
+        return run_multi_timescale_linear_ema_bank(
+            drive,
+            num_nodes=int(cfg.get("num_nodes", 6)),
+            eta_fast=float(cfg["eta_fast"]),
+            eta_slow=float(cfg["eta_slow"]),
+        )
+    if model_name == "hetero_static_ln":
+        return run_heterogeneous_static_ln(
+            drive,
+            num_nodes=int(cfg.get("num_nodes", 6)),
+            alpha_rise=float(cfg["alpha_rise"]),
+            alpha_decay=float(cfg["alpha_decay"]),
+            gain_range=tuple(cfg["gain_range"]),
+            theta_range=tuple(cfg["theta_range"]),
+        )
+    if model_name == "hetero_wo_refractory":
+        c_hist, _ = run_excitable_ca_population(
+            drive,
+            num_astrocytes=int(cfg.get("num_astrocytes", 6)),
+            dt=float(cfg["dt"]),
+            kappa_gap=float(cfg.get("kappa_gap", 0.15)),
+            theta_range=tuple(cfg["theta_range"]),
+            g_range=tuple(cfg["g_range"]),
+            k_rec_range=tuple(cfg["k_rec_range"]),
+            rho_range=tuple(cfg["rho_range"]),
+            gamma_cicr_base=float(cfg.get("gamma_cicr_base", 1.25)),
+            scale_in=float(cfg["scale_in"]),
+            refractory_mode="asymmetric",
+            enable_refractory=False,
+        )
+        return c_hist
+    if model_name == "tdan_asymmetric_hetero":
+        c_hist, _ = run_excitable_ca_population(
+            drive,
+            num_astrocytes=int(cfg.get("num_astrocytes", 6)),
+            dt=float(cfg["dt"]),
+            kappa_gap=float(cfg.get("kappa_gap", 0.15)),
+            theta_range=tuple(cfg["theta_range"]),
+            g_range=tuple(cfg["g_range"]),
+            k_rec_range=tuple(cfg["k_rec_range"]),
+            rho_range=tuple(cfg["rho_range"]),
+            gamma_cicr_base=float(cfg.get("gamma_cicr_base", 1.25)),
+            scale_in=float(cfg["scale_in"]),
+            refractory_mode="asymmetric",
+            enable_refractory=True,
+        )
+        return c_hist
     raise ValueError(f"Unknown L1 model '{model_name}'")
+
+
+def _simulate_l1_model_batch(
+    model_name: str,
+    drives: List[torch.Tensor],
+    cfg: Dict[str, Any],
+) -> List[torch.Tensor]:
+    """Batch-vectorize strictly independent causal simulations across `B = len(drives)` sessions.
+
+    Zero cross-session coupling: every session `b` occupies an independent batch row `b` of `[B, ...]`
+    and is sliced cleanly to its exact native length `[:T_b]` (bit-identical to single-session calls).
+    """
+    if len(drives) <= 1:
+        return [_simulate_l1_model(model_name, d, cfg) for d in drives]
+
+    ref = drives[0]
+    bsz = len(drives)
+    lens = [int(d.shape[0]) for d in drives]
+    t_max = max(lens)
+    u_pad = ref.new_zeros((t_max, bsz))
+    for i, d in enumerate(drives):
+        u_pad[: lens[i], i] = d.to(device=ref.device, dtype=ref.dtype)
+
+    if model_name == "linear_ema":
+        eta = float(cfg["eta"])
+        om = 1.0 - eta
+        out = ref.new_empty((t_max, bsz))
+        c_vec = ref.new_zeros((bsz,))
+        for t in range(t_max):
+            c_vec = om * c_vec + eta * u_pad[t]
+            out[t] = c_vec
+        return [out[: lens[i], i].clone() for i in range(bsz)]
+
+    if model_name == "linear_2pole":
+        ar = float(cfg["alpha_rise"])
+        ad = float(cfg["alpha_decay"])
+        ag = float(cfg["adapt_gain"])
+        aa = float(cfg["alpha_adapt"])
+        om_r, om_d, om_a = 1.0 - ar, 1.0 - ad, 1.0 - aa
+        out = ref.new_empty((t_max, bsz))
+        z = ref.new_zeros((bsz,))
+        x = ref.new_zeros((bsz,))
+        w = ref.new_zeros((bsz,))
+        for t in range(t_max):
+            z_n = om_r * z + ar * u_pad[t]
+            x_n = om_d * x + ad * (z - ag * w)
+            w_n = om_a * w + aa * x
+            z, x, w = z_n, x_n, w_n
+            out[t] = x
+        return [out[: lens[i], i].clone() for i in range(bsz)]
+
+    if model_name == "static_ln":
+        ar = float(cfg["alpha_rise"])
+        ad = float(cfg["alpha_decay"])
+        g_nl = float(cfg["gain_nl"])
+        th_nl = float(cfg["theta_nl"])
+        om_r, om_d = 1.0 - ar, 1.0 - ad
+        lin_x = ref.new_empty((t_max, bsz))
+        z = ref.new_zeros((bsz,))
+        x = ref.new_zeros((bsz,))
+        for t in range(t_max):
+            z_n = om_r * z + ar * u_pad[t]
+            x_n = om_d * x + ad * z
+            z, x = z_n, x_n
+            lin_x[t] = x
+        sig0 = 1.0 / (1.0 + math.exp(g_nl * th_nl))
+        inv_span = 1.0 / max(1.0 - sig0, 1e-12)
+        out = torch.clamp((torch.sigmoid(g_nl * (lin_x - th_nl)) - sig0) * inv_span, min=0.0)
+        return [out[: lens[i], i].clone() for i in range(bsz)]
+
+    if model_name == "multi_ema_bank":
+        num_nodes = int(cfg.get("num_nodes", 6))
+        ef = float(cfg["eta_fast"])
+        es = float(cfg["eta_slow"])
+        denom = float(max(1, num_nodes - 1))
+        etas = torch.tensor(
+            [float(ef * ((es / ef) ** (0.5 if num_nodes == 1 else float(a) / denom))) for a in range(num_nodes)],
+            device=ref.device,
+            dtype=ref.dtype,
+        ).unsqueeze(0)
+        om = 1.0 - etas
+        out = ref.new_empty((t_max, bsz))
+        state = ref.new_zeros((bsz, num_nodes))
+        for t in range(t_max):
+            state = om * state + etas * u_pad[t].unsqueeze(-1)
+            out[t] = state.mean(dim=-1)
+        return [out[: lens[i], i].clone() for i in range(bsz)]
+
+    if model_name == "hetero_static_ln":
+        num_nodes = int(cfg.get("num_nodes", 6))
+        ar = float(cfg["alpha_rise"])
+        ad = float(cfg["alpha_decay"])
+        gain_range = tuple(cfg["gain_range"])
+        theta_range = tuple(cfg["theta_range"])
+        om_r, om_d = 1.0 - ar, 1.0 - ad
+        lin_x = ref.new_empty((t_max, bsz))
+        z = ref.new_zeros((bsz,))
+        x = ref.new_zeros((bsz,))
+        for t in range(t_max):
+            z_n = om_r * z + ar * u_pad[t]
+            x_n = om_d * x + ad * z
+            z, x = z_n, x_n
+            lin_x[t] = x
+        denom = float(max(1, num_nodes - 1))
+        gs_l, ths_l, sig0_l, inv_l = [], [], [], []
+        for a in range(num_nodes):
+            s = 0.5 if num_nodes == 1 else float(a) / denom
+            g_a = float(gain_range[0] + (gain_range[1] - gain_range[0]) * s)
+            th_a = float(theta_range[0] + (theta_range[1] - theta_range[0]) * s)
+            prod = g_a * th_a
+            s0 = 0.0 if prod > 700.0 else 1.0 / (1.0 + math.exp(prod))
+            gs_l.append(g_a)
+            ths_l.append(th_a)
+            sig0_l.append(s0)
+            inv_l.append(1.0 / max(1.0 - s0, 1e-12))
+        gs = torch.tensor(gs_l, device=ref.device, dtype=ref.dtype)
+        ths = torch.tensor(ths_l, device=ref.device, dtype=ref.dtype)
+        sig0 = torch.tensor(sig0_l, device=ref.device, dtype=ref.dtype)
+        inv_span = torch.tensor(inv_l, device=ref.device, dtype=ref.dtype)
+        resp = torch.clamp((torch.sigmoid(gs * (lin_x.unsqueeze(-1) - ths)) - sig0) * inv_span, min=0.0)
+        out = resp.mean(dim=-1)
+        return [out[: lens[i], i].clone() for i in range(bsz)]
+
+    if model_name in ("tdan_excitable", "wo_refractory"):
+        enable_ref = model_name == "tdan_excitable"
+        sync = ExcitableAstrocyteSyncytium(
+            num_astrocytes=1,
+            topology="line",
+            dt=float(cfg["dt"]),
+            v_serca=0.58,
+            k_serca=0.24,
+            lambda_leak=0.20,
+            g_cicr=14.0,
+            theta_cicr=float(cfg["theta_cicr"]),
+            gamma_cicr=1.25,
+            kappa_gap=0.0,
+            tau_ref=float(cfg.get("tau_ref", 7.0)),
+        ).to(device=ref.device, dtype=ref.dtype)
+        sync.eval()
+        u_seq = torch.clamp(u_pad * float(cfg["scale_in"]), min=0.0, max=3.0).unsqueeze(-1)
+        c_hist = ref.new_empty((t_max, bsz))
+        c = ref.new_zeros((bsz, 1))
+        r = ref.new_zeros((bsz, 1))
+        zero_r = ref.new_zeros((bsz, 1))
+        with torch.no_grad():
+            for t in range(t_max):
+                r_in = r if enable_ref else zero_r
+                st = sync.step_functional(c, r_in, micro_input=u_seq[t])
+                c = st.c
+                r = st.r if enable_ref else zero_r
+                c_hist[t] = c[:, 0]
+        return [c_hist[: lens[i], i].clone() for i in range(bsz)]
+
+    if model_name in ("tdan_asymmetric_hetero", "hetero_wo_refractory"):
+        enable_ref = model_name == "tdan_asymmetric_hetero"
+        num_a = int(cfg.get("num_astrocytes", 6))
+        profile = build_heterogeneous_astrocyte_profile(
+            num_astrocytes=num_a,
+            theta_range=tuple(cfg["theta_range"]),
+            g_range=tuple(cfg["g_range"]),
+            k_rec_range=tuple(cfg["k_rec_range"]),
+            rho_range=tuple(cfg["rho_range"]),
+            gamma_cicr_base=float(cfg.get("gamma_cicr_base", 1.25)),
+            lambda_leak=0.20,
+        )
+        sync = ExcitableAstrocyteSyncytium(
+            num_astrocytes=num_a,
+            topology="line",
+            dt=float(cfg["dt"]),
+            v_serca=0.58,
+            k_serca=0.24,
+            lambda_leak=0.20,
+            kappa_gap=float(cfg.get("kappa_gap", 0.15)),
+            refractory_mode="asymmetric",
+            heterogeneous_profile=profile,
+        ).to(device=ref.device, dtype=ref.dtype)
+        sync.eval()
+        u_seq = torch.clamp(u_pad * float(cfg["scale_in"]), min=0.0, max=3.0).unsqueeze(-1).expand(-1, -1, num_a)
+        c_hist = ref.new_empty((t_max, bsz))
+        c = ref.new_zeros((bsz, num_a))
+        r = ref.new_zeros((bsz, num_a))
+        zero_r = ref.new_zeros((bsz, num_a))
+        with torch.no_grad():
+            for t in range(t_max):
+                r_in = r if enable_ref else zero_r
+                st = sync.step_functional(c, r_in, micro_input=u_seq[t])
+                c = st.c
+                r = st.r if enable_ref else zero_r
+                c_hist[t] = c.mean(dim=-1)
+        return [c_hist[: lens[i], i].clone() for i in range(bsz)]
+
+    return [_simulate_l1_model(model_name, d, cfg) for d in drives]
 
 
 def _rmse(y_true: torch.Tensor, y_pred: torch.Tensor) -> float:
@@ -820,12 +1221,24 @@ def _evoked_peak_delta(trace: torch.Tensor, win_start: int, win_end: int, pre_le
     return peak - pre_base
 
 
+def _interval_summary(vals: List[float]) -> Dict[str, float]:
+    if not vals:
+        return {"count": 0, "min_s": float("nan"), "median_s": float("nan"), "max_s": float("nan")}
+    s = sorted(vals)
+    n = len(s)
+    med = s[n // 2] if (n % 2 == 1) else 0.5 * (s[n // 2 - 1] + s[n // 2])
+    return {"count": n, "min_s": s[0], "median_s": med, "max_s": s[-1]}
+
+
 def evaluate_multimodal_l1_cohort(
     sessions: List[Dict[str, Any]],
     model_grids: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     warmup_frac: float = 0.05,
+    model_names: Optional[Tuple[str, ...]] = None,
+    target_model: str = "tdan_excitable",
+    positive_slope: bool = False,
 ) -> Dict[str, Any]:
-    """Strictly causal Leave-One-Group-Out (mouse/session) L1 evaluation across all 5 matched models.
+    """Strictly causal Leave-One-Group-Out (mouse/session) L1 evaluation across matched models.
 
     Every session dict must contain:
       - `session_id`: str
@@ -834,20 +1247,30 @@ def evaluate_multimodal_l1_cohort(
     Optional keys:
       - `group_id`: str (defaults to `session_id`; set to mouse ID to prevent cross-session mouse leakage)
       - `pulse_windows`: List[Tuple[int, int]] (for repeated-stimulus refractory desensitization tracking)
+      - `frame_rate`: float (Hz, for reporting actual inter-pulse gaps in seconds)
+      - `opto_frames_ds`: List[int] (for reporting actual consecutive & preceding inter-pulse gaps)
 
     Hyperparameters and 1D affine readout `(slope, intercept)` are selected STRICTLY on `train` groups
     (`group_id != test_group`) and evaluated untouched on held-out `test_group` sessions. Statistical
-    significance for `beats_all_four_baselines_p05` is computed at the independent **group (mouse)
-    level** (`n = num_groups`) to prevent pseudoreplication across same-mouse sessions.
+    significance is computed at the independent **group (mouse) level** (`n = num_groups`) to prevent
+    pseudoreplication across same-mouse sessions. Desensitization error uses per-session MAE
+    `mean_i(|pred_i - target_i|)` as primary metric (plus cohort-mean diff for ADR-003 comparison).
     """
     if len(sessions) < 2:
         raise ValueError(f"Need at least 2 sessions for out-of-sample cohort evaluation, got {len(sessions)}")
 
     grids = default_l1_model_grids() if model_grids is None else model_grids
-    model_names = ("tdan_excitable", "wo_refractory", "static_ln", "linear_2pole", "linear_ema")
-    for m in model_names:
+    active_models = (
+        ("tdan_excitable", "wo_refractory", "static_ln", "linear_2pole", "linear_ema")
+        if model_names is None
+        else tuple(model_names)
+    )
+    if target_model not in active_models:
+        raise ValueError(f"target_model '{target_model}' not in model_names {active_models}")
+    for m in active_models:
         if m not in grids or not grids[m]:
-            raise ValueError(f"Missing non-empty grid for required baseline '{m}'")
+            raise ValueError(f"Missing non-empty grid for required model '{m}'")
+    baselines = tuple(m for m in active_models if m != target_model)
 
     groups = [str(s.get("group_id", s["session_id"])) for s in sessions]
     unique_groups = sorted(set(groups))
@@ -855,19 +1278,22 @@ def evaluate_multimodal_l1_cohort(
         raise ValueError("Need at least 2 distinct groups for Leave-One-Group-Out validation")
 
     # Precompute deterministic strictly causal model responses per session x config (zero cross-session coupling)
+    drives = [s["drive"] for s in sessions]
     precomputed: Dict[str, List[List[torch.Tensor]]] = {}
-    for m in model_names:
-        precomputed[m] = [
-            [_simulate_l1_model(m, s["drive"], cfg) for cfg in grids[m]]
-            for s in sessions
-        ]
+    for m in active_models:
+        per_cfg = [_simulate_l1_model_batch(m, drives, cfg) for cfg in grids[m]]
+        precomputed[m] = [[per_cfg[c_idx][s_idx] for c_idx in range(len(grids[m]))] for s_idx in range(len(sessions))]
 
-    r2_scores: Dict[str, List[float]] = {m: [] for m in model_names}
-    pearson_scores: Dict[str, List[float]] = {m: [] for m in model_names}
-    rmse_scores: Dict[str, List[float]] = {m: [] for m in model_names}
+    r2_scores: Dict[str, List[float]] = {m: [] for m in active_models}
+    pearson_scores: Dict[str, List[float]] = {m: [] for m in active_models}
+    rmse_scores: Dict[str, List[float]] = {m: [] for m in active_models}
     per_session: List[Dict[str, Any]] = []
-    desens_ratios: Dict[str, List[float]] = {m: [] for m in model_names}
+    desens_ratios: Dict[str, List[float]] = {m: [] for m in active_models}
     desens_target: List[float] = []
+    desens_groups: List[str] = []
+    probe_pair_gaps_s: List[float] = []
+    prev_pulse_gaps_s: List[float] = []
+    consecutive_opto_gaps_s: List[float] = []
 
     for test_idx, sess in enumerate(sessions):
         test_grp = groups[test_idx]
@@ -875,12 +1301,22 @@ def evaluate_multimodal_l1_cohort(
         y_te_full = sess["target_ca"]
         wu_te = min(30, int(y_te_full.shape[0] * warmup_frac))
         y_te = y_te_full[wu_te:]
+        eff_fs = float(sess.get("frame_rate", 1.0))
+        if not math.isfinite(eff_fs) or eff_fs <= 0.0:
+            eff_fs = 1.0
 
         sess_rec: Dict[str, Any] = {
             "session_id": str(sess["session_id"]),
             "group_id": test_grp,
             "length": int(y_te_full.shape[0]),
         }
+
+        opto_ds = sess.get("opto_frames_ds")
+        if opto_ds and len(opto_ds) >= 2:
+            for k in range(len(opto_ds) - 1):
+                gap_s = float(opto_ds[k + 1] - opto_ds[k]) / eff_fs
+                if gap_s > 0.0:
+                    consecutive_opto_gaps_s.append(gap_s)
 
         p_wins = sess.get("pulse_windows")
         valid_pair = False
@@ -889,13 +1325,25 @@ def evaluate_multimodal_l1_cohort(
         if p_wins and len(p_wins) >= 2:
             w0_s, w0_e = p_wins[0]
             w1_s, w1_e = p_wins[1]
+            pair_gap_s = float(w1_s - w0_s) / eff_fs
+            probe_pair_gaps_s.append(pair_gap_s)
+            sess_rec["probe_pair_gap_s"] = pair_gap_s
+            if opto_ds:
+                prevs = [f for f in opto_ds if f < w1_s]
+                if prevs:
+                    prev_gap_s = float(w1_s - max(prevs)) / eff_fs
+                    prev_pulse_gaps_s.append(prev_gap_s)
+                    sess_rec["prev_pulse_gap_s"] = prev_gap_s
             t_delta0 = _evoked_peak_delta(y_te_full, w0_s, w0_e)
             t_delta1 = _evoked_peak_delta(y_te_full, w1_s, w1_e)
             if t_delta0 > 1e-4:
                 valid_pair = True
-                desens_target.append(max(0.0, t_delta1) / t_delta0)
+                t_ratio = max(0.0, t_delta1) / t_delta0
+                desens_target.append(t_ratio)
+                desens_groups.append(test_grp)
+                sess_rec["desens_target"] = t_ratio
 
-        for m in model_names:
+        for m in active_models:
             best_tr_r2 = -1e18
             best_cfg_idx = 0
             best_sl, best_ic = 1.0, 0.0
@@ -909,7 +1357,7 @@ def evaluate_multimodal_l1_cohort(
                     ys_tr.append(yj[wuj:])
                 x_cat = torch.cat(xs_tr)
                 y_cat = torch.cat(ys_tr)
-                sl, ic = _fit_ols_1d(x_cat, y_cat)
+                sl, ic = _fit_ols_1d(x_cat, y_cat, positive_slope=positive_slope)
                 tr_r2, _ = _r2_and_pearson(y_cat, sl * x_cat + ic)
                 if tr_r2 > best_tr_r2:
                     best_tr_r2 = tr_r2
@@ -926,70 +1374,124 @@ def evaluate_multimodal_l1_cohort(
             sess_rec[f"r2_{m}"] = r2_v
             sess_rec[f"pearson_{m}"] = pr_v
             sess_rec[f"rmse_{m}"] = rm_v
+            sess_rec[f"cfg_idx_{m}"] = best_cfg_idx
+            sess_rec[f"slope_{m}"] = best_sl
 
             if valid_pair and p_wins:
                 w0_s, w0_e = p_wins[0]
                 w1_s, w1_e = p_wins[1]
                 p_delta0 = _evoked_peak_delta(pred_full, w0_s, w0_e)
                 p_delta1 = _evoked_peak_delta(pred_full, w1_s, w1_e)
-                if p_delta0 > 1e-4:
-                    desens_ratios[m].append(max(0.0, p_delta1) / p_delta0)
-                else:
-                    desens_ratios[m].append(1.0)
+                p_ratio = (max(0.0, p_delta1) / p_delta0) if p_delta0 > 1e-4 else 1.0
+                desens_ratios[m].append(p_ratio)
+                sess_rec[f"desens_{m}"] = p_ratio
 
         per_session.append(sess_rec)
 
     nf = float(len(sessions))
     summary: Dict[str, Any] = {
+        "target_model": target_model,
+        "model_names": active_models,
+        "positive_slope": positive_slope,
         "num_sessions": len(sessions),
         "num_groups": len(unique_groups),
+        "probe_pair_gap_s_stats": _interval_summary(probe_pair_gaps_s),
+        "prev_pulse_gap_s_stats": _interval_summary(prev_pulse_gaps_s),
+        "consecutive_opto_gap_s_stats": _interval_summary(consecutive_opto_gaps_s),
         "sessions": per_session,
     }
     # Aggregate per-group (per-mouse) mean scores to prevent pseudoreplication across same-mouse sessions
-    group_r2: Dict[str, List[float]] = {m: [] for m in model_names}
-    group_pearson: Dict[str, List[float]] = {m: [] for m in model_names}
+    group_r2: Dict[str, List[float]] = {m: [] for m in active_models}
+    group_pearson: Dict[str, List[float]] = {m: [] for m in active_models}
     for grp in unique_groups:
         g_idx = [i for i, g in enumerate(groups) if g == grp]
         ng = float(len(g_idx))
-        for m in model_names:
+        for m in active_models:
             group_r2[m].append(sum(r2_scores[m][i] for i in g_idx) / ng)
             group_pearson[m].append(sum(pearson_scores[m][i] for i in g_idx) / ng)
 
-    for m in model_names:
+    for m in active_models:
         summary[f"r2_{m}_mean"] = sum(r2_scores[m]) / nf
         summary[f"pearson_{m}_mean"] = sum(pearson_scores[m]) / nf
         summary[f"rmse_{m}_mean"] = sum(rmse_scores[m]) / nf
         summary[f"r2_{m}_group_mean"] = sum(group_r2[m]) / float(len(unique_groups))
         summary[f"pearson_{m}_group_mean"] = sum(group_pearson[m]) / float(len(unique_groups))
 
-    for baseline in ("linear_ema", "linear_2pole", "static_ln", "wo_refractory"):
-        summary[f"r2_gain_vs_{baseline}"] = summary["r2_tdan_excitable_mean"] - summary[f"r2_{baseline}_mean"]
-        summary[f"p_r2_vs_{baseline}"] = paired_t_pvalue(r2_scores["tdan_excitable"], r2_scores[baseline])
-        summary[f"p_pearson_vs_{baseline}"] = paired_t_pvalue(
-            pearson_scores["tdan_excitable"], pearson_scores[baseline]
+    for baseline in baselines:
+        summary[f"r2_gain_vs_{baseline}"] = summary[f"r2_{target_model}_mean"] - summary[f"r2_{baseline}_mean"]
+        summary[f"r2_gain_group_vs_{baseline}"] = (
+            summary[f"r2_{target_model}_group_mean"] - summary[f"r2_{baseline}_group_mean"]
         )
-        summary[f"p_r2_group_vs_{baseline}"] = paired_t_pvalue(group_r2["tdan_excitable"], group_r2[baseline])
+        summary[f"pearson_gain_vs_{baseline}"] = (
+            summary[f"pearson_{target_model}_mean"] - summary[f"pearson_{baseline}_mean"]
+        )
+        summary[f"pearson_gain_group_vs_{baseline}"] = (
+            summary[f"pearson_{target_model}_group_mean"] - summary[f"pearson_{baseline}_group_mean"]
+        )
+        summary[f"p_r2_vs_{baseline}"] = paired_t_pvalue(r2_scores[target_model], r2_scores[baseline])
+        summary[f"p_pearson_vs_{baseline}"] = paired_t_pvalue(pearson_scores[target_model], pearson_scores[baseline])
+        summary[f"p_r2_group_vs_{baseline}"] = paired_t_pvalue(group_r2[target_model], group_r2[baseline])
         summary[f"p_pearson_group_vs_{baseline}"] = paired_t_pvalue(
-            group_pearson["tdan_excitable"], group_pearson[baseline]
+            group_pearson[target_model], group_pearson[baseline]
+        )
+        summary[f"group_wins_r2_vs_{baseline}"] = sum(
+            1 for a, c in zip(group_r2[target_model], group_r2[baseline]) if a > c
+        )
+        summary[f"group_wins_pearson_vs_{baseline}"] = sum(
+            1 for a, c in zip(group_pearson[target_model], group_pearson[baseline]) if a > c
         )
 
     if desens_target:
         nd = float(len(desens_target))
+        summary["desensitization_count"] = len(desens_target)
         summary["desensitization_ratio_target"] = sum(desens_target) / nd
-        for m in model_names:
-            summary[f"desensitization_ratio_{m}"] = sum(desens_ratios[m]) / nd
-            summary[f"desensitization_err_{m}"] = abs(
-                summary[f"desensitization_ratio_{m}"] - summary["desensitization_ratio_target"]
+        desens_abs_errs: Dict[str, List[float]] = {}
+        desens_group_mae: Dict[str, List[float]] = {}
+        desens_unique_groups = sorted(set(desens_groups))
+        for m in active_models:
+            mean_m = sum(desens_ratios[m]) / nd
+            abs_errs_m = [abs(p - t) for p, t in zip(desens_ratios[m], desens_target)]
+            mae_m = sum(abs_errs_m) / nd
+            cohort_diff_m = abs(mean_m - summary["desensitization_ratio_target"])
+            desens_abs_errs[m] = abs_errs_m
+            desens_group_mae[m] = [
+                sum(abs_errs_m[i] for i, g in enumerate(desens_groups) if g == grp)
+                / float(sum(1 for g in desens_groups if g == grp))
+                for grp in desens_unique_groups
+            ]
+            summary[f"desensitization_ratio_{m}"] = mean_m
+            summary[f"desensitization_mae_{m}"] = mae_m
+            summary[f"desensitization_cohort_diff_{m}"] = cohort_diff_m
+            # Primary desensitization error is per-session MAE (eliminates +/- cancellation)
+            summary[f"desensitization_err_{m}"] = mae_m
+        for baseline in baselines:
+            summary[f"p_desens_mae_vs_{baseline}"] = paired_t_pvalue(
+                desens_abs_errs[target_model], desens_abs_errs[baseline]
+            )
+            summary[f"p_desens_mae_group_vs_{baseline}"] = paired_t_pvalue(
+                desens_group_mae[target_model], desens_group_mae[baseline]
             )
 
-    # Gate significance strictly on independent group (mouse) level to avoid pseudoreplication!
+    # Strict independent group (mouse) level gate across ALL baselines
     beats_all = all(
-        summary[f"r2_gain_vs_{b}"] > 0.0
-        and (summary["r2_tdan_excitable_group_mean"] - summary[f"r2_{b}_group_mean"]) > 0.0
+        summary[f"r2_gain_group_vs_{b}"] > 0.0
+        and summary[f"pearson_gain_group_vs_{b}"] > 0.0
         and summary[f"p_r2_group_vs_{b}"] < 0.05
-        for b in ("linear_ema", "linear_2pole", "static_ln", "wo_refractory")
+        for b in baselines
     )
-    summary["beats_all_four_baselines_p05"] = beats_all
+    summary["beats_all_baselines_p05"] = beats_all
+    if target_model == "tdan_excitable" and set(baselines) == {
+        "linear_ema",
+        "linear_2pole",
+        "static_ln",
+        "wo_refractory",
+    }:
+        summary["beats_all_four_baselines_p05"] = all(
+            summary[f"r2_gain_vs_{b}"] > 0.0
+            and summary[f"r2_gain_group_vs_{b}"] > 0.0
+            and summary[f"p_r2_group_vs_{b}"] < 0.05
+            for b in baselines
+        )
     return summary
 
 
@@ -1352,4 +1854,390 @@ def run_duss2026_l1_validation(
     res["conditions"] = tuple(conditions)
     res["fidelity_grade"] = "L1" if res["beats_all_four_baselines_p05"] else "L2"
     return res
+
+
+# =============================================================================
+# Task 14 — Asymmetric Li-Rinzel Heterogeneous Population L1 Challenge (Duss 2026)
+# =============================================================================
+
+TASK14_MODEL_NAMES: Tuple[str, ...] = (
+    "tdan_asymmetric_hetero",
+    "hetero_wo_refractory",
+    "hetero_static_ln",
+    "multi_ema_bank",
+    "tdan_excitable",
+    "wo_refractory",
+    "static_ln",
+    "linear_2pole",
+    "linear_ema",
+)
+
+TASK14_BASELINE_NAMES: Tuple[str, ...] = tuple(m for m in TASK14_MODEL_NAMES if m != "tdan_asymmetric_hetero")
+
+
+def default_asymmetric_l1_model_grids() -> Dict[str, List[Dict[str, Any]]]:
+    """Equal-budget (8 configs/model) grids across all 9 models for positive-control L1 evaluation."""
+    base = default_l1_model_grids()
+    asym_cfgs = [
+        {
+            "num_astrocytes": 6,
+            "dt": dt,
+            "kappa_gap": 0.12,
+            "theta_range": th_r,
+            "g_range": (7.0, 14.0),
+            "k_rec_range": kr_r,
+            "rho_range": rho_r,
+            "scale_in": sc,
+        }
+        for dt, th_r, kr_r, rho_r, sc in (
+            (0.06, (0.20, 0.68), (0.10, 0.04), (35.0, 12.0), 1.0),
+            (0.06, (0.22, 0.72), (0.12, 0.05), (45.0, 15.0), 1.2),
+            (0.05, (0.20, 0.70), (0.06, 0.025), (60.0, 20.0), 1.3),
+            (0.05, (0.24, 0.74), (0.08, 0.03), (60.0, 20.0), 1.2),
+            (0.08, (0.20, 0.66), (0.08, 0.03), (30.0, 10.0), 1.0),
+            (0.08, (0.24, 0.72), (0.10, 0.04), (40.0, 14.0), 1.3),
+            (0.04, (0.18, 0.65), (0.12, 0.04), (55.0, 18.0), 1.5),
+            (0.05, (0.18, 0.64), (0.14, 0.05), (45.0, 15.0), 1.1),
+        )
+    ]
+    return {
+        "linear_ema": base["linear_ema"],
+        "linear_2pole": base["linear_2pole"],
+        "static_ln": base["static_ln"],
+        "wo_refractory": base["wo_refractory"],
+        "tdan_excitable": base["tdan_excitable"],
+        "multi_ema_bank": [
+            {"num_nodes": 6, "eta_fast": ef, "eta_slow": es}
+            for ef, es in (
+                (0.30, 0.020),
+                (0.25, 0.012),
+                (0.20, 0.008),
+                (0.18, 0.005),
+                (0.15, 0.003),
+                (0.12, 0.006),
+                (0.10, 0.004),
+                (0.08, 0.002),
+            )
+        ],
+        "hetero_static_ln": [
+            {
+                "num_nodes": 6,
+                "alpha_rise": ar,
+                "alpha_decay": ad,
+                "gain_range": gr,
+                "theta_range": tr,
+            }
+            for ar, ad, gr, tr in (
+                (0.30, 0.08, (6.0, 14.0), (0.10, 0.45)),
+                (0.25, 0.06, (6.0, 14.0), (0.12, 0.50)),
+                (0.20, 0.05, (7.0, 14.0), (0.15, 0.55)),
+                (0.18, 0.04, (6.0, 12.0), (0.08, 0.40)),
+                (0.15, 0.035, (8.0, 14.0), (0.10, 0.48)),
+                (0.25, 0.05, (5.0, 12.0), (0.06, 0.35)),
+                (0.15, 0.025, (6.0, 14.0), (0.08, 0.38)),
+                (0.20, 0.06, (8.0, 14.0), (0.12, 0.42)),
+            )
+        ],
+        "hetero_wo_refractory": [dict(c) for c in asym_cfgs],
+        "tdan_asymmetric_hetero": asym_cfgs,
+    }
+
+
+def duss2026_asymmetric_l1_grids() -> Dict[str, List[Dict[str, Any]]]:
+    """Equal-budget (12 configs/model) 1 Hz biophysical grids across all 9 models for Duss et al. (2026).
+
+    Every single model — including all 3 new multi-compartment baselines (`multi_ema_bank`,
+    `hetero_static_ln`, `hetero_wo_refractory`) — gets exactly 12 biophysically principled configs
+    spanning the 1 Hz (~3 s to ~400 s) astrocyte Ca2+ & IP3R2 refractory regime.
+    """
+    asym_cfgs = [
+        {
+            "num_astrocytes": 6,
+            "dt": dt,
+            "kappa_gap": kg,
+            "theta_range": th_r,
+            "g_range": g_r,
+            "k_rec_range": kr_r,
+            "rho_range": rho_r,
+            "scale_in": sc,
+        }
+        for dt, kg, th_r, g_r, kr_r, rho_r, sc in (
+            (0.04, 0.15, (0.16, 0.65), (6.0, 14.0), (0.10, 0.04), (40.0, 12.0), 1.2),
+            (0.04, 0.15, (0.20, 0.72), (6.0, 14.0), (0.12, 0.04), (55.0, 16.0), 1.5),
+            (0.04, 0.15, (0.24, 0.78), (8.0, 14.0), (0.08, 0.03), (65.0, 20.0), 1.8),
+            (0.05, 0.15, (0.16, 0.65), (6.0, 14.0), (0.08, 0.03), (45.0, 15.0), 1.1),
+            (0.05, 0.15, (0.20, 0.72), (6.0, 14.0), (0.10, 0.035), (60.0, 18.0), 1.4),
+            (0.05, 0.15, (0.24, 0.78), (8.0, 14.0), (0.12, 0.04), (70.0, 22.0), 1.7),
+            (0.06, 0.15, (0.18, 0.68), (6.0, 14.0), (0.08, 0.03), (40.0, 12.0), 1.2),
+            (0.06, 0.15, (0.22, 0.74), (7.0, 14.0), (0.10, 0.035), (55.0, 16.0), 1.5),
+            (0.06, 0.15, (0.15, 0.60), (5.0, 12.0), (0.12, 0.04), (50.0, 14.0), 1.0),
+            (0.08, 0.12, (0.18, 0.68), (6.0, 14.0), (0.06, 0.025), (35.0, 10.0), 1.1),
+            (0.08, 0.12, (0.22, 0.74), (7.0, 14.0), (0.08, 0.03), (50.0, 15.0), 1.4),
+            (0.03, 0.15, (0.18, 0.68), (6.0, 14.0), (0.14, 0.05), (65.0, 20.0), 1.6),
+        )
+    ]
+    return {
+        "linear_ema": [
+            {"eta": e} for e in (0.006, 0.01, 0.015, 0.02, 0.03, 0.045, 0.06, 0.08, 0.12, 0.18, 0.25, 0.35)
+        ],
+        "linear_2pole": [
+            {"alpha_rise": ar, "alpha_decay": ad, "adapt_gain": ag, "alpha_adapt": aa}
+            for ar, ad, ag, aa in (
+                (0.25, 0.04, 0.0, 0.005),
+                (0.20, 0.03, 0.0, 0.005),
+                (0.15, 0.02, 0.0, 0.005),
+                (0.12, 0.015, 0.0, 0.005),
+                (0.30, 0.06, 0.0, 0.005),
+                (0.18, 0.025, 0.0, 0.005),
+                (0.25, 0.04, 0.35, 0.005),
+                (0.20, 0.03, 0.45, 0.004),
+                (0.15, 0.02, 0.55, 0.003),
+                (0.20, 0.04, 0.65, 0.003),
+                (0.15, 0.03, 0.75, 0.002),
+                (0.18, 0.035, 0.85, 0.002),
+            )
+        ],
+        "static_ln": [
+            {"alpha_rise": ar, "alpha_decay": ad, "gain_nl": g, "theta_nl": th}
+            for ar, ad, g, th in (
+                (0.25, 0.04, 6.0, 0.12),
+                (0.20, 0.03, 8.0, 0.10),
+                (0.15, 0.02, 10.0, 0.08),
+                (0.25, 0.04, 10.0, 0.18),
+                (0.20, 0.03, 12.0, 0.15),
+                (0.15, 0.02, 12.0, 0.12),
+                (0.25, 0.05, 6.0, 0.25),
+                (0.20, 0.03, 6.0, 0.20),
+                (0.12, 0.02, 8.0, 0.15),
+                (0.18, 0.025, 14.0, 0.10),
+                (0.20, 0.04, 5.0, 0.06),
+                (0.15, 0.03, 8.0, 0.28),
+            )
+        ],
+        "multi_ema_bank": [
+            {"num_nodes": 6, "eta_fast": ef, "eta_slow": es}
+            for ef, es in (
+                (0.35, 0.020),
+                (0.30, 0.010),
+                (0.25, 0.006),
+                (0.20, 0.004),
+                (0.18, 0.0025),
+                (0.15, 0.015),
+                (0.12, 0.008),
+                (0.10, 0.004),
+                (0.08, 0.002),
+                (0.06, 0.010),
+                (0.05, 0.003),
+                (0.04, 0.008),
+            )
+        ],
+        "hetero_static_ln": [
+            {
+                "num_nodes": 6,
+                "alpha_rise": ar,
+                "alpha_decay": ad,
+                "gain_range": gr,
+                "theta_range": tr,
+            }
+            for ar, ad, gr, tr in (
+                (0.25, 0.04, (5.0, 12.0), (0.04, 0.30)),
+                (0.20, 0.03, (6.0, 14.0), (0.05, 0.35)),
+                (0.15, 0.025, (6.0, 14.0), (0.06, 0.40)),
+                (0.25, 0.05, (6.0, 14.0), (0.08, 0.45)),
+                (0.20, 0.04, (8.0, 14.0), (0.06, 0.30)),
+                (0.18, 0.03, (4.0, 10.0), (0.04, 0.25)),
+                (0.15, 0.02, (6.0, 12.0), (0.05, 0.28)),
+                (0.12, 0.02, (8.0, 14.0), (0.08, 0.38)),
+                (0.25, 0.03, (5.0, 14.0), (0.10, 0.50)),
+                (0.20, 0.025, (7.0, 14.0), (0.12, 0.55)),
+                (0.30, 0.05, (6.0, 12.0), (0.05, 0.35)),
+                (0.15, 0.035, (6.0, 14.0), (0.10, 0.60)),
+            )
+        ],
+        "wo_refractory": [
+            {"dt": dt, "theta_cicr": th, "scale_in": sc, "tau_ref": 8.0}
+            for dt, th, sc in (
+                (0.04, 0.56, 0.9),
+                (0.04, 0.56, 1.3),
+                (0.04, 0.56, 1.6),
+                (0.05, 0.56, 1.1),
+                (0.05, 0.56, 1.5),
+                (0.06, 0.56, 1.0),
+                (0.06, 0.56, 1.4),
+                (0.03, 0.56, 1.5),
+                (0.03, 0.50, 1.4),
+                (0.04, 0.50, 1.2),
+                (0.05, 0.45, 1.6),
+                (0.08, 0.50, 1.3),
+            )
+        ],
+        "tdan_excitable": [
+            {"dt": dt, "theta_cicr": th, "scale_in": sc, "tau_ref": tr}
+            for dt, th, sc, tr in (
+                (0.04, 0.56, 0.9, 8.0),
+                (0.04, 0.56, 1.3, 8.0),
+                (0.04, 0.56, 1.6, 8.0),
+                (0.05, 0.56, 1.1, 10.0),
+                (0.05, 0.56, 1.5, 10.0),
+                (0.06, 0.56, 1.0, 12.0),
+                (0.06, 0.56, 1.4, 12.0),
+                (0.03, 0.56, 1.5, 6.0),
+                (0.03, 0.50, 1.4, 6.0),
+                (0.04, 0.50, 1.2, 8.0),
+                (0.05, 0.45, 1.6, 10.0),
+                (0.08, 0.50, 1.3, 14.0),
+            )
+        ],
+        "hetero_wo_refractory": [dict(c) for c in asym_cfgs],
+        "tdan_asymmetric_hetero": asym_cfgs,
+    }
+
+
+def generate_asymmetric_lc_ne_positive_control(
+    n_sessions: int = 8,
+    t_len: int = 640,
+    seed: int = 0,
+) -> List[Dict[str, Any]]:
+    """In-family identifiability positive control for Asymmetric Heterogeneous ExcitableCa at 1 Hz.
+
+    NOTE: Ground truth is generated by `run_excitable_ca_population` with mild per-session parameter
+    jitter and observation noise (strictly an in-family identifiability check, NOT an out-of-family
+    biophysical simulator). Exercises the exact 10 s pulse / 144 s inter-pulse gap separation that
+    breaks 1-compartment symmetric `ExcitableCa`, `Multi-Timescale Linear EMA Bank`, `Heterogeneous
+    Static-LN`, and `Heterogeneous wo_Refractory`.
+    """
+    sessions: List[Dict[str, Any]] = []
+    for idx in range(n_sessions):
+        gen = torch.Generator().manual_seed(seed + 137 * idx)
+        drive = torch.rand((t_len,), generator=gen) * 0.08
+        # Weak 3 Hz-like pulse (recruits low-threshold microdomains only)
+        drive[30:40] = 0.24 + 0.02 * torch.rand((10,), generator=gen)
+        # First 5 Hz probe pulse (10 s)
+        drive[80:90] = 0.42 + 0.03 * torch.rand((10,), generator=gen)
+        # Paired 20 Hz bursts (matching Duss 2026 protocol: 2x 20 Hz bursts driving strong IP3R2 inactivation)
+        drive[170:180] = 1.30 + 0.06 * torch.rand((10,), generator=gen)
+        drive[250:260] = 1.30 + 0.06 * torch.rand((10,), generator=gen)
+        # Second 5 Hz probe pulse exactly 144 s after the second 20 Hz burst end (260 + 144 = 404)
+        drive[404:414] = 0.42 + 0.03 * torch.rand((10,), generator=gen)
+        # Sustained moderate arousal bout (480..535)
+        drive[480:535] = 0.85 + 0.05 * torch.rand((55,), generator=gen)
+        # Late recovered 5 Hz probe (600..610)
+        drive[600:610] = 0.42 + 0.03 * torch.rand((10,), generator=gen)
+
+        jitter = float(torch.randn((), generator=gen)) * 0.025
+        c_gt, _ = run_excitable_ca_population(
+            drive,
+            num_astrocytes=6,
+            dt=0.05,
+            kappa_gap=0.12,
+            theta_range=(0.20 + 0.015 * jitter, 0.70 + 0.02 * jitter),
+            g_range=(7.0, 14.0),
+            k_rec_range=(0.06 + 0.004 * jitter, 0.025),
+            rho_range=(60.0, 20.0),
+            scale_in=1.30,
+            refractory_mode="asymmetric",
+            enable_refractory=True,
+        )
+        obs_noise = 0.015 * torch.randn((t_len,), generator=gen)
+        sessions.append(
+            {
+                "session_id": f"synth_asym_mouse_{idx:02d}",
+                "group_id": f"mouse_{idx:02d}",
+                "frame_rate": 1.0,
+                "drive": drive,
+                "target_ca": c_gt + obs_noise,
+                "opto_frames_ds": [30, 80, 170, 250, 404, 600],
+                "pulse_windows": [(80, 120), (404, 444)],
+            }
+        )
+    return sessions
+
+
+def evaluate_asymmetric_l1_out_of_sample_gain(traces: torch.Tensor) -> float:
+    """Anti-Tautology contract entrypoint for Task 14 Asymmetric Heterogeneous L1 validation.
+
+    Accepts `[T, C]` (`C >= 2`) from `check_bio_metric_anti_tautology`, fits 2-DOF positive-slope
+    OLS strictly on `t < T//2`, evaluates held-out `t >= T//2`, and returns
+    `max(0, R2_asym_hetero) - max(0, max_of_all_8_baselines_R2)`.
+    """
+    if traces.ndim != 2 or traces.shape[1] < 2:
+        raise ValueError(f"Expected 2D traces [T, C>=2], got {tuple(traces.shape)}")
+    t_len = traces.shape[0]
+    split = t_len // 2
+    warmup = min(25, split // 4)
+
+    drive_raw = traces[:, 0]
+    target = traces[:, 1] if traces.shape[1] == 2 else traces[:, 1:].mean(dim=-1)
+    tr_std = float(drive_raw[:split].std()) + 1e-6
+    tr_base = float(torch.quantile(drive_raw[:split], 0.20))
+    drive = torch.clamp((drive_raw - tr_base) / tr_std, min=0.0, max=3.0)
+
+    y_tr = target[warmup:split]
+    y_te = target[split:]
+
+    def _fit_eval(sig: torch.Tensor) -> float:
+        sl, ic = _fit_ols_1d(sig[warmup:split], y_tr, positive_slope=True)
+        r2_te, _ = _r2_and_pearson(y_te, sl * sig[split:] + ic)
+        return r2_te
+
+    c_asym, _ = run_excitable_ca_population(drive, enable_refractory=True)
+    c_hnoref, _ = run_excitable_ca_population(drive, enable_refractory=False)
+    c_sym, _ = run_excitable_ca_1d(drive, enable_refractory=True)
+    c_noref, _ = run_excitable_ca_1d(drive, enable_refractory=False)
+    r2_asym = _fit_eval(c_asym)
+    base_r2s = (
+        0.0,
+        _fit_eval(c_hnoref),
+        _fit_eval(run_heterogeneous_static_ln(drive)),
+        _fit_eval(run_multi_timescale_linear_ema_bank(drive)),
+        _fit_eval(c_sym),
+        _fit_eval(c_noref),
+        _fit_eval(run_static_threshold_ln(drive, alpha_rise=0.25, alpha_decay=0.10, gain_nl=10.0, theta_nl=0.45)),
+        _fit_eval(run_linear_two_pole(drive, alpha_rise=0.25, alpha_decay=0.10, adapt_gain=0.35)),
+        _fit_eval(_run_linear_ema(drive, eta=DEFAULT_EMA_ETA)),
+    )
+    return max(0.0, r2_asym) - max(base_r2s)
+
+
+def run_duss2026_asymmetric_l1_validation(
+    bundle_path: str = "data/neuro_l1/duss2026_astrocytes_compact.pt",
+    drive_mode: str = "opto_only",
+    conditions: Tuple[str, ...] = ("A", "B"),
+    target_fs: float = 1.0,
+    desens_mae_limit: float = 0.20,
+) -> Dict[str, Any]:
+    """Run Task 14 strictly causal Leave-One-Mouse-Out challenge on Duss et al. (2026).
+
+    Compares `Asymmetric Heterogeneous ExcitableCa` (unweighted population mean readout + 2-DOF
+    positive-slope OLS) against all 8 matched baselines (including `Multi-Timescale Linear EMA Bank`,
+    `Heterogeneous Static-LN`, and `Heterogeneous wo_Refractory`) at equal grid budget (12 configs/model).
+
+    Gate 14 Hard Go/No-Go Rule: upgrades Fidelity Grade to `'L1'` ONLY IF on `ALL A+B opto_only`
+    (16/16 sessions, 4 mice) `p_r2_group < 0.05`, `r2_gain_group > 0`, AND `pearson_gain_group > 0`
+    against ALL 8 baselines AND per-session desensitization MAE `<= 0.20`; otherwise honestly
+    retains `'L2'`.
+    """
+    sessions = load_duss2026_astrocyte_sessions(
+        bundle_path=bundle_path,
+        drive_mode=drive_mode,
+        conditions=conditions,
+        target_fs=target_fs,
+    )
+    res = evaluate_multimodal_l1_cohort(
+        sessions,
+        model_grids=duss2026_asymmetric_l1_grids(),
+        model_names=TASK14_MODEL_NAMES,
+        target_model="tdan_asymmetric_hetero",
+        positive_slope=True,
+    )
+    res["drive_mode"] = drive_mode
+    res["conditions"] = tuple(conditions)
+    desens_mae = float(res.get("desensitization_mae_tdan_asymmetric_hetero", float("inf")))
+    desens_ok = math.isfinite(desens_mae) and (desens_mae <= desens_mae_limit)
+    l1_upgraded = bool(res["beats_all_baselines_p05"] and desens_ok)
+    res["desens_mae_passed"] = desens_ok
+    res["l1_upgraded"] = l1_upgraded
+    res["fidelity_grade"] = "L1" if l1_upgraded else "L2"
+    return res
+
 
