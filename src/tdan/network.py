@@ -75,6 +75,9 @@ class LinearEMAAstrocyte(nn.Module):
         giving downstream tripartite `W_mod` simultaneous access to both linear timescales.
       - `ema_two_scale_mode == "bandpass"`: computes `clamp(c_fast - ema_adapt_alpha * c_slow, 0, 1)`,
         the direct 2-pole linear adaptation analog of excitable `(c, r)` dynamics.
+      - `ema_two_scale_mode == "multi_scale"`: assigns each of the `A` territories its own log-spaced
+        linear decay rate `eta_a = eta * (ema_eta_slow / eta)^(a / max(1, A - 1))` (e.g., 5-Scale
+        Heterogeneous Linear EMA Bank matching `A = 5` astrocyte territories).
     """
 
     def __init__(
@@ -91,10 +94,14 @@ class LinearEMAAstrocyte(nn.Module):
         ema_adapt_alpha: float = 0.65,
     ) -> None:
         super().__init__()
-        if ema_two_scale_mode not in ("dual_bank", "bandpass"):
+        if ema_two_scale_mode not in ("dual_bank", "bandpass", "multi_scale"):
             raise ValueError(
-                f"ema_two_scale_mode must be 'dual_bank' or 'bandpass', got '{ema_two_scale_mode}'"
+                f"ema_two_scale_mode must be 'dual_bank', 'bandpass', or 'multi_scale', got '{ema_two_scale_mode}'"
             )
+        if not (0.0 < eta <= 1.0):
+            raise ValueError(f"eta must be in (0, 1], got {eta}")
+        if ema_eta_slow is not None and not (0.0 < ema_eta_slow <= 1.0):
+            raise ValueError(f"ema_eta_slow must be in (0, 1], got {ema_eta_slow}")
         self.num_astrocytes = int(num_astrocytes)
         self.eta = float(eta)
         self.alpha_mod = float(alpha_mod)
@@ -108,6 +115,20 @@ class LinearEMAAstrocyte(nn.Module):
         self.register_buffer("laplacian", lap)
         slow_mask = (torch.arange(self.num_astrocytes, dtype=torch.int64) % 2) == 1
         self.register_buffer("slow_mask", slow_mask)
+        if self.ema_eta_slow is not None and self.ema_two_scale_mode == "multi_scale":
+            denom = float(max(1, self.num_astrocytes - 1))
+            etas_list = [
+                float(
+                    self.eta
+                    * ((self.ema_eta_slow / self.eta) ** (0.5 if self.num_astrocytes == 1 else float(a) / denom))
+                )
+                for a in range(self.num_astrocytes)
+            ]
+            self._eta_tuple: tuple[float, ...] = tuple(etas_list)
+            self.register_buffer("eta_vec", torch.tensor(etas_list, dtype=torch.float32))
+        else:
+            self._eta_tuple = tuple(self.eta for _ in range(self.num_astrocytes))
+            self.register_buffer("eta_vec", torch.full((self.num_astrocytes,), self.eta, dtype=torch.float32))
         self.register_buffer("ca", torch.zeros(1, self.num_astrocytes), persistent=False)
         self.register_buffer("ca_fast", torch.zeros(1, self.num_astrocytes), persistent=False)
         self.register_buffer("ref", torch.zeros(1, self.num_astrocytes), persistent=False)
@@ -142,6 +163,18 @@ class LinearEMAAstrocyte(nn.Module):
             drive = drive + self.kappa_ne * s_t
         if self.ema_eta_slow is None:
             c_next = (1.0 - self.eta) * self.ca + self.eta * drive
+            if self.kappa_gap_linear > 0.0 and self.num_astrocytes > 1:
+                lap = self.laplacian.to(device=micro_input.device, dtype=micro_input.dtype)
+                c_next = c_next - self.kappa_gap_linear * (self.ca @ lap.t())
+            self.ca = torch.clamp(c_next, min=0.0, max=1.0).detach()
+            return AstrocyteState(c=self.ca, r=self.ref, mod_gain=self.modulation_gain(self.ca))
+
+        if self.ema_two_scale_mode == "multi_scale":
+            if micro_input.dtype == torch.float64:
+                ev = torch.tensor(self._eta_tuple, device=micro_input.device, dtype=torch.float64).unsqueeze(0)
+            else:
+                ev = self.eta_vec.to(device=micro_input.device, dtype=micro_input.dtype).unsqueeze(0)
+            c_next = (1.0 - ev) * self.ca + ev * drive
             if self.kappa_gap_linear > 0.0 and self.num_astrocytes > 1:
                 lap = self.laplacian.to(device=micro_input.device, dtype=micro_input.dtype)
                 c_next = c_next - self.kappa_gap_linear * (self.ca @ lap.t())
@@ -1032,7 +1065,11 @@ class TDANNet(nn.Module):
             for name, buf in lyr.astrocyte.named_buffers():
                 if name in dynamic_astro_names:
                     continue
-                if name == "slow_mask" and getattr(lyr.astrocyte, "ema_eta_slow", None) is None:
+                is_ema_multi = getattr(lyr.astrocyte, "ema_two_scale_mode", None) == "multi_scale"
+                has_ema_slow = getattr(lyr.astrocyte, "ema_eta_slow", None) is not None
+                if name == "slow_mask" and ((not has_ema_slow) or is_ema_multi):
+                    continue
+                if name == "eta_vec" and not (has_ema_slow and is_ema_multi):
                     continue
                 buffer_bytes += buf.numel() * buf.element_size()
 
@@ -1055,7 +1092,17 @@ class TDANNet(nn.Module):
 
         astro_b = 1 if self.shared_batch_astrocyte else batch_size
         astro_bytes = sum(
-            (3 if getattr(lyr.astrocyte, "ema_eta_slow", None) is not None else 2) * astro_b * lyr.num_astrocytes * 4
+            (
+                3
+                if (
+                    getattr(lyr.astrocyte, "ema_eta_slow", None) is not None
+                    and getattr(lyr.astrocyte, "ema_two_scale_mode", None) != "multi_scale"
+                )
+                else 2
+            )
+            * astro_b
+            * lyr.num_astrocytes
+            * 4
             for lyr in self.layers
         )
 
