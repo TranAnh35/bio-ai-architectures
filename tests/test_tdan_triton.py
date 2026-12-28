@@ -246,37 +246,45 @@ def test_triton_individual_kernels_direct_fp32_parity() -> None:
     # 6. Fused astrocyte step (excitable + masked rollback + homeo calibration)
     from src.tdan.core import SelfCalibratingAstrocyte
 
-    a_ref = SelfCalibratingAstrocyte(num_astrocytes=n_astro, linear_ema_control=False).to(dev)
-    a_tri = copy.deepcopy(a_ref).to(dev)
-    a_ref.reset_state(batch_size=bsz, device=dev)
-    a_tri.reset_state(batch_size=bsz, device=dev)
+    astro_ref = SelfCalibratingAstrocyte(num_astrocytes=n_astro, linear_ema_control=False).to(dev)
+    astro_tri = copy.deepcopy(astro_ref).to(dev)
+    astro_ref.reset_state(batch_size=bsz, device=dev)
+    astro_tri.reset_state(batch_size=bsz, device=dev)
     raw_d = torch.rand((bsz, n_astro), generator=gen).to(dev) * 1.5
     m_f = torch.ones((bsz,), device=dev)
     m_f[bsz // 2 :] = 0.0
     hv_m = torch.tensor(1.0, device=dev)
     inv_m = torch.tensor(1.0 / float(bsz // 2), device=dev)
-    a_ref.step(raw_d, update_homeo=True, valid_mask_f=m_f, has_valid=hv_m, inv_valid=inv_m, use_triton=False, rollback_invalid_rows=True)
+    astro_ref.step(
+        raw_d,
+        update_homeo=True,
+        valid_mask_f=m_f,
+        has_valid=hv_m,
+        inv_valid=inv_m,
+        use_triton=False,
+        rollback_invalid_rows=True,
+    )
     triton_core_astrocyte_step(
         raw_d,
-        a_tri.ca,
-        a_tri.ref,
-        a_tri.u_homeo,
-        a_tri.theta_vec,
-        a_tri.g_vec,
-        a_tri.gamma_vec,
-        a_tri.k_rec_vec,
-        a_tri.k_inact_vec,
-        a_tri.ema_eta_vec,
-        a_tri.laplacian,
+        astro_tri.ca,
+        astro_tri.ref,
+        astro_tri.u_homeo,
+        astro_tri.theta_vec,
+        astro_tri.g_vec,
+        astro_tri.gamma_vec,
+        astro_tri.k_rec_vec,
+        astro_tri.k_inact_vec,
+        astro_tri.ema_eta_vec,
+        astro_tri.laplacian,
         update_homeo=True,
         linear_ema_control=False,
         valid_mask_f=m_f,
         has_valid=hv_m,
         inv_valid=inv_m,
     )
-    assert float((a_tri.ca - a_ref.ca).abs().max()) <= 1e-5
-    assert float((a_tri.ref - a_ref.ref).abs().max()) <= 1e-5
-    assert float((a_tri.u_homeo - a_ref.u_homeo).abs().max()) <= 1e-5
+    assert float((astro_tri.ca - astro_ref.ca).abs().max()) <= 1e-5
+    assert float((astro_tri.ref - astro_ref.ref).abs().max()) <= 1e-5
+    assert float((astro_tri.u_homeo - astro_ref.u_homeo).abs().max()) <= 1e-5
 
     # 7. Fused branch bias & (g_mod, b_mod) update + ca_bar
     eb_t = torch.zeros_like(b_br)
@@ -287,7 +295,7 @@ def test_triton_individual_kernels_direct_fp32_parity() -> None:
     bm_t = b_m.clone()
     ca_bar_tri = triton_core_branch_mod_update(
         da * m_f.view(bsz, 1, 1),
-        a_tri.ca,
+        astro_tri.ca,
         terr_idx,
         psi_ref,
         th_h_ref,
@@ -306,7 +314,7 @@ def test_triton_individual_kernels_direct_fp32_parity() -> None:
         wo_tripartite=False,
         valid_mask_f=m_f,
     )
-    ca_hk_ref = a_tri.ca.index_select(1, terr_idx.reshape(-1)).view(bsz, h_dim, k_dim)
+    ca_hk_ref = astro_tri.ca.index_select(1, terr_idx.reshape(-1)).view(bsz, h_dim, k_dim)
     ca_bar_ref = (ca_hk_ref * m_f.view(bsz, 1, 1)).sum(dim=0) * inv_m
     assert float((ca_bar_tri - ca_bar_ref).abs().max()) <= 1e-5
 
