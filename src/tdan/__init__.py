@@ -9,6 +9,12 @@ from .astrocyte_ca import (
     build_cx43_laplacian,
     build_heterogeneous_astrocyte_profile,
 )
+from .core import (
+    MinimalDendriticLayer,
+    SelfCalibratingAstrocyte,
+    TDANCore,
+    TDANCoreGraphRunner,
+)
 from .dendrite import BasalState, DendriticLayer, DendriticNMDAUnit, EIDivisiveNorm, QuadraticDivisiveSoftWTA
 from .fused_runner import TRITON_AVAILABLE, TDANFusedRunner
 from .in_silico_knockouts import (
@@ -38,7 +44,11 @@ __all__ = [
     "LayerMEGF10State",
     "LayerPlasticityTrace",
     "MEGF10SynapticRewiring",
+    "MinimalDendriticLayer",
     "QuadraticDivisiveSoftWTA",
+    "SelfCalibratingAstrocyte",
+    "TDANCore",
+    "TDANCoreGraphRunner",
     "TDANFusedRunner",
     "TDANLayer",
     "TDANNet",
