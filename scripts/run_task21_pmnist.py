@@ -312,7 +312,7 @@ def _train_eval_eprop(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Task 21: Permuted Row-Sequential MNIST (~130k, 3 hidden layers)")
     parser.add_argument("--data-dir", type=str, default="data/mnist")
-    parser.add_argument("--output-dir", type=str, default="outputs/task21_pmnist_130k")
+    parser.add_argument("--output-dir", "--out_dir", dest="output_dir", type=str, default="outputs/task21_pmnist_130k")
     parser.add_argument("--seeds", type=int, default=5)
     parser.add_argument("--epochs", type=int, default=12)
     parser.add_argument("--batch-size", type=int, default=128)
