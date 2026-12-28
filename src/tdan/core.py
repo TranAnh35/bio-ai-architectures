@@ -31,7 +31,9 @@ from .triton_kernels import (
     TRITON_AVAILABLE,
     can_use_triton_for,
     triton_core_apical_feedback,
+    triton_core_astrocyte_step,
     triton_core_branch_act,
+    triton_core_branch_mod_update,
     triton_core_dendrite_fwd,
     triton_core_param_update,
     triton_core_trace_update,
@@ -259,8 +261,8 @@ class SelfCalibratingAstrocyte(nn.Module):
         c_sq = c_pos * c_pos
         j_serca = (_ASTRO_V_SERCA * c_sq) / (_ASTRO_K_SERCA * _ASTRO_K_SERCA + c_sq)
         j_leak = _ASTRO_LAMBDA_LEAK * c_pos
-        # Elementwise Cx43 dissipative Laplacian diffusion: -kappa * (c L) where L = D - A >= 0
-        j_diff = (c_pos.unsqueeze(-1) * lap.unsqueeze(0)).sum(dim=1)
+        # Cx43 dissipative Laplacian diffusion: -kappa * (c @ L) where L = D - A >= 0
+        j_diff = torch.matmul(c_pos, lap)
 
         dc = j_cicr - j_serca - j_leak - _ASTRO_KAPPA_GAP * j_diff
         # Canonical Li-Rinzel (1994) linear mass-action inactivation (strict convex CFL <= 0.85)
@@ -282,11 +284,41 @@ class SelfCalibratingAstrocyte(nn.Module):
         valid_mask_f: Optional[torch.Tensor] = None,
         has_valid: float | torch.Tensor = 1.0,
         inv_valid: Optional[float | torch.Tensor] = None,
+        use_triton: bool = False,
+        rollback_invalid_rows: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Advance `(ca, ref)` in-place from raw territory drive `[B, A]`, returning `(ca, psi)`."""
         bsz = int(raw_drive.shape[0])
         if self.ca.shape[0] != bsz or self.ca.device != raw_drive.device or self.ca.dtype != raw_drive.dtype:
             self.reset_state(batch_size=bsz, device=raw_drive.device, dtype=raw_drive.dtype)
+        if can_use_triton_for(raw_drive, use_triton) and self.num_astrocytes <= 16:
+            triton_core_astrocyte_step(
+                raw_drive,
+                self.ca,
+                self.ref,
+                self.u_homeo,
+                self.theta_vec,
+                self.g_vec,
+                self.gamma_vec,
+                self.k_rec_vec,
+                self.k_inact_vec,
+                self.ema_eta_vec,
+                self.laplacian,
+                update_homeo=update_homeo,
+                linear_ema_control=self.linear_ema_control,
+                valid_mask_f=valid_mask_f,
+                rollback_invalid_rows=rollback_invalid_rows,
+                has_valid=has_valid,
+                inv_valid=inv_valid,
+                homeo_sigma0=_ASTRO_HOMEO_SIGMA0,
+                homeo_eta=_ASTRO_HOMEO_ETA,
+                dt=_ASTRO_DT,
+                v_serca=_ASTRO_V_SERCA,
+                k_serca=_ASTRO_K_SERCA,
+                lambda_leak=_ASTRO_LAMBDA_LEAK,
+                kappa_gap=_ASTRO_KAPPA_GAP,
+            )
+            return self.ca, self.current_psi()
         u_tilde = self.calibrate_drive(
             raw_drive,
             update_homeo=update_homeo,
@@ -295,6 +327,11 @@ class SelfCalibratingAstrocyte(nn.Module):
             inv_valid=inv_valid,
         )
         c_next, r_next, psi = self.step_functional(self.ca, self.ref, u_tilde)
+        if rollback_invalid_rows and valid_mask_f is not None:
+            m_col = valid_mask_f.to(device=self.ca.device, dtype=self.ca.dtype).unsqueeze(-1)
+            self.ca.copy_(m_col * c_next + (1.0 - m_col) * self.ca)
+            self.ref.copy_(m_col * r_next + (1.0 - m_col) * self.ref)
+            return self.ca, self.current_psi()
         self.ca.copy_(c_next)
         self.ref.copy_(r_next)
         return self.ca, psi
@@ -417,7 +454,7 @@ class MinimalDendriticLayer(nn.Module):
         """Aggregate mean absolute branch activity `|d_act|` into per-astrocyte territory drive `[B, A]`."""
         flat_mag = d_act.abs().reshape(d_act.shape[0], -1)  # [B, H*K]
         w_avg = self.territory_avg_mat.to(device=d_act.device, dtype=d_act.dtype)  # [H*K, A]
-        return (flat_mag.unsqueeze(-1) * w_avg.unsqueeze(0)).sum(dim=1)
+        return torch.matmul(flat_mag, w_avg)
 
     def forward_step(
         self,
@@ -427,6 +464,7 @@ class MinimalDendriticLayer(nn.Module):
         valid_mask_f: Optional[torch.Tensor] = None,
         has_valid: float | torch.Tensor = 1.0,
         inv_valid: Optional[float | torch.Tensor] = None,
+        rollback_invalid_rows: bool = False,
     ) -> BranchForwardState:
         bsz = int(x.shape[0])
         is_dense = self.branch_fan_in == self.d_in
@@ -534,6 +572,8 @@ class MinimalDendriticLayer(nn.Module):
                     valid_mask_f=valid_mask_f,
                     has_valid=has_valid,
                     inv_valid=inv_valid,
+                    use_triton=use_triton,
+                    rollback_invalid_rows=rollback_invalid_rows,
                 )
 
         return BranchForwardState(
@@ -724,6 +764,7 @@ class TDANCore(nn.Module):
         valid_mask_f: Optional[torch.Tensor] = None,
         has_valid: float | torch.Tensor = 1.0,
         inv_valid: Optional[float | torch.Tensor] = None,
+        rollback_invalid_rows: bool = False,
     ) -> Tuple[torch.Tensor, List[BranchForwardState]]:
         """Run 1 causal forward step across all layers (live astrocyte `(c, r)` runs in `eval()` too)."""
         h = x
@@ -738,6 +779,7 @@ class TDANCore(nn.Module):
                 valid_mask_f=valid_mask_f,
                 has_valid=has_valid,
                 inv_valid=inv_valid,
+                rollback_invalid_rows=rollback_invalid_rows,
             )
             states.append(st)
             h = st.out
@@ -824,14 +866,6 @@ class TDANCore(nn.Module):
             has_valid = (valid_sum > 0.0).to(dtype=x.dtype)
             inv_valid = has_valid / torch.clamp(valid_sum, min=1.0)
 
-        # Snapshot pre-step astrocyte states for exact masked rollback of padded rows
-        saved_astro: List[Tuple[torch.Tensor, torch.Tensor]] = []
-        if valid_mask is not None and update_astrocytes:
-            for lyr in self.layers:
-                if lyr.astrocyte.ca.shape[0] != bsz or lyr.astrocyte.ca.device != x.device or lyr.astrocyte.ca.dtype != x.dtype:
-                    lyr.astrocyte.reset_state(batch_size=bsz, device=x.device, dtype=x.dtype)
-                saved_astro.append((lyr.astrocyte.ca.clone(), lyr.astrocyte.ref.clone()))
-
         out, states = self.forward_step(
             x,
             update_astrocytes=update_astrocytes,
@@ -839,13 +873,8 @@ class TDANCore(nn.Module):
             valid_mask_f=mask_f,
             has_valid=has_valid,
             inv_valid=inv_valid,
+            rollback_invalid_rows=(valid_mask is not None and update_astrocytes),
         )
-
-        if valid_mask is not None and update_astrocytes:
-            m_col = mask_f.unsqueeze(-1)  # [B, 1]
-            for lyr, (c_old, r_old) in zip(self.layers, saved_astro):
-                lyr.astrocyte.ca.copy_(m_col * lyr.astrocyte.ca + (1.0 - m_col) * c_old)
-                lyr.astrocyte.ref.copy_(m_col * lyr.astrocyte.ref + (1.0 - m_col) * r_old)
 
         delta_vs, delta_as = self._compute_local_errors(states, target, valid_mask_f=mask_f)
 
@@ -884,26 +913,42 @@ class TDANCore(nn.Module):
                 g_w = (da_gain.unsqueeze(-1) * x_b).sum(dim=0) * inv_valid
                 tr.e_w.mul_(decay_eff).add_(g_w)
 
-            g_b_br = da.sum(dim=0) * inv_valid
             g_b_so = dv.sum(dim=0) * inv_valid
-            tr.e_b_branch.mul_(decay_eff).add_(g_b_br)
             tr.e_b_soma.mul_(decay_eff).add_(g_b_so)
+            lyr.b_soma.add_(has_valid * lr_w * (tr.e_b_soma / (1.0 + _GAMMA_META * lyr.b_soma * lyr.b_soma)))
 
-            if self.ablation != "wo_tripartite":
-                dg_mod = (da * (1.0 - st.tanh_half * st.tanh_half) * st.psi * st.a_pre).sum(dim=0) * inv_valid
-                db_mod = (da * st.psi).sum(dim=0) * inv_valid
-                tr.e_g_mod.mul_(decay_eff).add_(dg_mod)
-                tr.e_b_mod.mul_(decay_eff).add_(db_mod)
-
-            # 2. Astrocyte-gated consolidation + Benna-Fusi metaplasticity + Turrigiano homeostasis
-            ca_hk = lyr.current_ca_hk(bsz, x.device, x.dtype)
-            if mask_f is not None:
-                ca_bar = (ca_hk * mask_f.view(bsz, 1, 1)).sum(dim=0) * inv_valid
-            else:
-                ca_bar = ca_hk.mean(dim=0)
             fb = self._get_feedback(idx)
 
             if use_triton:
+                if (
+                    lyr.astrocyte.ca.shape[0] != bsz
+                    or lyr.astrocyte.ca.device != x.device
+                    or lyr.astrocyte.ca.dtype != x.dtype
+                ):
+                    lyr.astrocyte.reset_state(batch_size=bsz, device=x.device, dtype=x.dtype)
+                ca_bar = triton_core_branch_mod_update(
+                    da,
+                    lyr.astrocyte.ca,
+                    lyr.territory_idx,
+                    st.psi,
+                    st.tanh_half,
+                    st.a_pre,
+                    tr.e_b_branch,
+                    lyr.b_branch,
+                    tr.e_g_mod,
+                    lyr.g_mod,
+                    tr.e_b_mod,
+                    lyr.b_mod,
+                    has_valid=has_valid,
+                    inv_valid=inv_valid,
+                    decay_eff=decay_eff,
+                    lr_w=lr_w,
+                    lr_m=lr_m,
+                    wo_tripartite=(self.ablation == "wo_tripartite"),
+                    valid_mask_f=mask_f,
+                    gamma_meta=_GAMMA_META,
+                    lambda_mod_decay=_LAMBDA_MOD_DECAY,
+                )
                 triton_core_param_update(
                     lyr.W,
                     fb,
@@ -918,6 +963,20 @@ class TDANCore(nn.Module):
                     lambda_kp=_LAMBDA_KP,
                 )
             else:
+                g_b_br = da.sum(dim=0) * inv_valid
+                tr.e_b_branch.mul_(decay_eff).add_(g_b_br)
+                if self.ablation != "wo_tripartite":
+                    dg_mod = (da * (1.0 - st.tanh_half * st.tanh_half) * st.psi * st.a_pre).sum(dim=0) * inv_valid
+                    db_mod = (da * st.psi).sum(dim=0) * inv_valid
+                    tr.e_g_mod.mul_(decay_eff).add_(dg_mod)
+                    tr.e_b_mod.mul_(decay_eff).add_(db_mod)
+
+                # 2. Astrocyte-gated consolidation + Benna-Fusi metaplasticity + Turrigiano homeostasis
+                ca_hk = lyr.current_ca_hk(bsz, x.device, x.dtype)
+                if mask_f is not None:
+                    ca_bar = (ca_hk * mask_f.view(bsz, 1, 1)).sum(dim=0) * inv_valid
+                else:
+                    ca_bar = ca_hk.mean(dim=0)
                 p_struct = (1.0 - _STRUCT_PROTECT * ca_bar).unsqueeze(-1)  # [H, K, 1]
 
                 w_sq = lyr.W * lyr.W
@@ -931,18 +990,15 @@ class TDANCore(nn.Module):
                 # Kolen-Pollack local feedback update (zero weight transport!)
                 fb.add_(has_valid * lr_w * p_struct * (tr.e_w - _LAMBDA_KP * fb))
 
-            # Bias updates with Benna-Fusi metaplasticity
-            lyr.b_branch.add_(has_valid * lr_w * (tr.e_b_branch / (1.0 + _GAMMA_META * lyr.b_branch * lyr.b_branch)))
-            lyr.b_soma.add_(has_valid * lr_w * (tr.e_b_soma / (1.0 + _GAMMA_META * lyr.b_soma * lyr.b_soma)))
-
-            # Compact tripartite branch gain & excitability updates
-            if self.ablation != "wo_tripartite":
-                lyr.g_mod.add_(
-                    has_valid * lr_m * (tr.e_g_mod / (1.0 + _GAMMA_META * lyr.g_mod * lyr.g_mod) - _LAMBDA_MOD_DECAY * lyr.g_mod)
-                )
-                lyr.b_mod.add_(
-                    has_valid * lr_m * (tr.e_b_mod / (1.0 + _GAMMA_META * lyr.b_mod * lyr.b_mod) - _LAMBDA_MOD_DECAY * lyr.b_mod)
-                )
+                # Bias & compact tripartite branch gain/excitability updates
+                lyr.b_branch.add_(has_valid * lr_w * (tr.e_b_branch / (1.0 + _GAMMA_META * lyr.b_branch * lyr.b_branch)))
+                if self.ablation != "wo_tripartite":
+                    lyr.g_mod.add_(
+                        has_valid * lr_m * (tr.e_g_mod / (1.0 + _GAMMA_META * lyr.g_mod * lyr.g_mod) - _LAMBDA_MOD_DECAY * lyr.g_mod)
+                    )
+                    lyr.b_mod.add_(
+                        has_valid * lr_m * (tr.e_b_mod / (1.0 + _GAMMA_META * lyr.b_mod * lyr.b_mod) - _LAMBDA_MOD_DECAY * lyr.b_mod)
+                    )
 
         return out
 
@@ -1060,20 +1116,19 @@ class TDANCoreGraphRunner:
             m_buf = torch.ones((bsz,), device=device, dtype=torch.bool) if has_mask else None
             out_buf = torch.zeros((bsz, self.net.dims[-1]), device=device, dtype=dtype)
         else:
-            x_buf = torch.zeros((bsz, chunk_len, self.net.dims[0]), device=device, dtype=dtype)
-            t_buf = torch.zeros((bsz, chunk_len, self.net.dims[-1]), device=device, dtype=dtype)
-            m_buf = torch.ones((bsz, chunk_len), device=device, dtype=torch.bool) if has_mask else None
-            out_buf = torch.zeros((bsz, chunk_len, self.net.dims[-1]), device=device, dtype=dtype)
+            # Time-major [T_chunk, B, D] layout keeps every slice `x_buf[step_i]` strictly contiguous (zero-copy!)
+            x_buf = torch.zeros((chunk_len, bsz, self.net.dims[0]), device=device, dtype=dtype)
+            t_buf = torch.zeros((chunk_len, bsz, self.net.dims[-1]), device=device, dtype=dtype)
+            m_buf = torch.ones((chunk_len, bsz), device=device, dtype=torch.bool) if has_mask else None
+            out_buf = torch.zeros((chunk_len, bsz, self.net.dims[-1]), device=device, dtype=dtype)
 
         def _run_body() -> None:
             if chunk_len == 1:
                 out_buf.copy_(self.net.learn_step_masked(x_buf, t_buf, valid_mask=m_buf))
             else:
                 for step_i in range(chunk_len):
-                    m_i = None if m_buf is None else m_buf[:, step_i]
-                    out_buf[:, step_i, :].copy_(
-                        self.net.learn_step_masked(x_buf[:, step_i, :], t_buf[:, step_i, :], valid_mask=m_i)
-                    )
+                    m_i = None if m_buf is None else m_buf[step_i]
+                    out_buf[step_i].copy_(self.net.learn_step_masked(x_buf[step_i], t_buf[step_i], valid_mask=m_i))
 
         assert self._stream is not None
         self._stream.wait_stream(torch.cuda.current_stream(device))
@@ -1140,10 +1195,10 @@ class TDANCoreGraphRunner:
                 )
             return torch.stack(outs, dim=1)
         entry = self._get_or_capture(bsz, chunk_len, valid_mask_chunk is not None, x_chunk.device, x_chunk.dtype)
-        entry["x_buf"].copy_(x_chunk)  # type: ignore[union-attr]
-        entry["t_buf"].copy_(target_chunk)  # type: ignore[union-attr]
+        entry["x_buf"].copy_(x_chunk.transpose(0, 1))  # type: ignore[union-attr]
+        entry["t_buf"].copy_(target_chunk.transpose(0, 1))  # type: ignore[union-attr]
         if valid_mask_chunk is not None:
-            entry["m_buf"].copy_(valid_mask_chunk)  # type: ignore[union-attr]
+            entry["m_buf"].copy_(valid_mask_chunk.transpose(0, 1))  # type: ignore[union-attr]
         entry["graph"].replay()  # type: ignore[union-attr]
-        return entry["out_buf"]  # type: ignore[return-value]
+        return entry["out_buf"].transpose(0, 1)  # type: ignore[union-attr,return-value]
 

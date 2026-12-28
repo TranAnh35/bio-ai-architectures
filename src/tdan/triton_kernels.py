@@ -57,6 +57,252 @@ if TRITON_AVAILABLE:
         return tl.where(x >= 0.0, t, -t)
 
     @triton.jit
+    def _tl_sigmoid(x):
+        """Version-independent, overflow-free sigmoid(x) using only `tl.exp`."""
+        ax = tl.abs(x)
+        e = tl.exp(-ax)
+        return tl.where(x >= 0.0, 1.0 / (1.0 + e), e / (1.0 + e))
+
+    @triton.jit
+    def _core_astrocyte_step_kernel(
+        raw_drive_ptr,
+        ca_ptr,
+        ref_ptr,
+        u_homeo_ptr,
+        theta_ptr,
+        g_ptr,
+        gamma_ptr,
+        k_rec_ptr,
+        k_inact_ptr,
+        ema_eta_ptr,
+        lap_ptr,
+        mask_ptr,
+        has_valid_ptr,
+        inv_valid_ptr,
+        has_valid_val,
+        inv_valid_val,
+        B,
+        A: tl.constexpr,
+        BLOCK_A: tl.constexpr,
+        BLOCK_B: tl.constexpr,
+        UPDATE_HOMEO: tl.constexpr,
+        LINEAR_EMA: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        ROLLBACK_INVALID: tl.constexpr,
+        USE_TENSOR_SCALARS: tl.constexpr,
+        HOMEO_SIGMA0: tl.constexpr,
+        HOMEO_ETA: tl.constexpr,
+        DT: tl.constexpr,
+        V_SERCA: tl.constexpr,
+        K_SERCA_SQ: tl.constexpr,
+        LAMBDA_LEAK: tl.constexpr,
+        KAPPA_GAP: tl.constexpr,
+    ):
+        """Single-launch fused homeostatic calibration + asymmetric Li-Rinzel + Cx43 + masked rollback."""
+        a_offs = tl.arange(0, BLOCK_A)
+        a_mask = a_offs < A
+
+        if USE_TENSOR_SCALARS:
+            hv = tl.load(has_valid_ptr).to(tl.float32)
+            inv_v = tl.load(inv_valid_ptr).to(tl.float32)
+        else:
+            hv = has_valid_val
+            inv_v = inv_valid_val
+
+        u_h = tl.load(u_homeo_ptr + a_offs, mask=a_mask, other=0.5).to(tl.float32)
+
+        if UPDATE_HOMEO:
+            sq_acc = tl.zeros((BLOCK_A,), dtype=tl.float32)
+            for b_start in range(0, B, BLOCK_B):
+                b_offs = b_start + tl.arange(0, BLOCK_B)
+                b_mask = b_offs < B
+                u_raw = tl.load(
+                    raw_drive_ptr + b_offs[:, None] * A + a_offs[None, :],
+                    mask=b_mask[:, None] & a_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                u_pos = tl.maximum(u_raw, 0.0)
+                if HAS_MASK:
+                    m_b = tl.load(mask_ptr + b_offs, mask=b_mask, other=0.0).to(tl.float32)
+                    sq_acc += tl.sum((u_pos * u_pos) * m_b[:, None], axis=0)
+                else:
+                    sq_acc += tl.sum(u_pos * u_pos, axis=0)
+            u_rms = tl.sqrt(sq_acc * inv_v + 1e-8)
+            u_h_cand = u_h + (u_rms - u_h) * (hv * HOMEO_ETA)
+            u_h = tl.where(hv == 0.0, u_h, u_h_cand)
+            tl.store(u_homeo_ptr + a_offs, u_h, mask=a_mask)
+
+        inv_denom = 1.0 / (HOMEO_SIGMA0 + u_h)
+
+        if LINEAR_EMA:
+            eta_vec = tl.load(ema_eta_ptr + a_offs, mask=a_mask, other=0.0).to(tl.float32)
+        else:
+            th = tl.load(theta_ptr + a_offs, mask=a_mask, other=0.5).to(tl.float32)
+            gv = tl.load(g_ptr + a_offs, mask=a_mask, other=6.0).to(tl.float32)
+            gam = tl.load(gamma_ptr + a_offs, mask=a_mask, other=1.0).to(tl.float32)
+            kr = tl.load(k_rec_ptr + a_offs, mask=a_mask, other=0.1).to(tl.float32)
+            ki = tl.load(k_inact_ptr + a_offs, mask=a_mask, other=0.2).to(tl.float32)
+            s0 = _tl_sigmoid(-gv * th)
+            inv_sp = 1.0 / tl.maximum(1.0 - s0, 1e-12)
+            lap = tl.load(
+                lap_ptr + a_offs[:, None] * A + a_offs[None, :],
+                mask=a_mask[:, None] & a_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+
+        for b_start in range(0, B, BLOCK_B):
+            b_offs = b_start + tl.arange(0, BLOCK_B)
+            b_mask = b_offs < B
+            ba_offs = b_offs[:, None] * A + a_offs[None, :]
+            ba_mask = b_mask[:, None] & a_mask[None, :]
+
+            u_raw = tl.load(raw_drive_ptr + ba_offs, mask=ba_mask, other=0.0).to(tl.float32)
+            c_old = tl.load(ca_ptr + ba_offs, mask=ba_mask, other=0.0).to(tl.float32)
+            r_old = tl.load(ref_ptr + ba_offs, mask=ba_mask, other=0.0).to(tl.float32)
+
+            u_pos = tl.maximum(u_raw, 0.0)
+            u_tilde = tl.minimum(tl.maximum(u_pos * inv_denom[None, :], 0.0), 3.0)
+            c_pos = tl.minimum(tl.maximum(c_old, 0.0), 1.0)
+            r_pos = tl.minimum(tl.maximum(r_old, 0.0), 1.0)
+
+            if LINEAR_EMA:
+                u_c = tl.minimum(tl.maximum(u_tilde, 0.0), 1.0)
+                c_cand = tl.minimum(tl.maximum((1.0 - eta_vec[None, :]) * c_pos + eta_vec[None, :] * u_c, 0.0), 1.0)
+                r_cand = tl.zeros((BLOCK_B, BLOCK_A), dtype=tl.float32)
+            else:
+                z_cicr = u_tilde + gam[None, :] * c_pos
+                sig_raw = _tl_sigmoid(gv[None, :] * (z_cicr - th[None, :]))
+                cicr_open = tl.maximum((sig_raw - s0[None, :]) * inv_sp[None, :], 0.0)
+                j_cicr = (1.0 - r_pos) * cicr_open
+                c_sq = c_pos * c_pos
+                j_serca = (V_SERCA * c_sq) / (K_SERCA_SQ + c_sq)
+                j_leak = LAMBDA_LEAK * c_pos
+                j_diff = tl.sum(c_pos[:, :, None] * lap[None, :, :], axis=1)
+                dc = j_cicr - j_serca - j_leak - KAPPA_GAP * j_diff
+                dr = ki[None, :] * c_pos * (1.0 - r_pos) - kr[None, :] * r_pos
+                c_cand = tl.minimum(tl.maximum(c_pos + DT * dc, 0.0), 1.0)
+                r_cand = tl.minimum(tl.maximum(r_pos + DT * dr, 0.0), 1.0)
+
+            if HAS_MASK and ROLLBACK_INVALID:
+                m_b = tl.load(mask_ptr + b_offs, mask=b_mask, other=0.0).to(tl.float32)
+                c_next = tl.where(m_b[:, None] > 0.0, c_cand, c_old)
+                r_next = tl.where(m_b[:, None] > 0.0, r_cand, r_old)
+            else:
+                c_next = c_cand
+                r_next = r_cand
+
+            tl.store(ca_ptr + ba_offs, c_next, mask=ba_mask)
+            tl.store(ref_ptr + ba_offs, r_next, mask=ba_mask)
+
+    @triton.jit
+    def _core_branch_mod_update_kernel(
+        da_ptr,
+        ca_a_ptr,
+        terr_idx_ptr,
+        psi_ptr,
+        tanh_half_ptr,
+        a_pre_ptr,
+        mask_ptr,
+        e_b_branch_ptr,
+        b_branch_ptr,
+        e_g_mod_ptr,
+        g_mod_ptr,
+        e_b_mod_ptr,
+        b_mod_ptr,
+        out_ca_bar_ptr,
+        has_valid_ptr,
+        inv_valid_ptr,
+        decay_eff_ptr,
+        has_valid_val,
+        inv_valid_val,
+        decay_eff_val,
+        lr_w,
+        lr_m,
+        gamma_meta,
+        lambda_mod_decay,
+        B,
+        HK,
+        A: tl.constexpr,
+        WO_TRIPARTITE: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        USE_TENSOR_SCALARS: tl.constexpr,
+        BLOCK_B: tl.constexpr,
+        BLOCK_HK: tl.constexpr,
+    ):
+        """Fuses `ca_bar` reduction + branch bias & tripartite `(g_mod, b_mod)` traces and updates into 1 kernel."""
+        pid = tl.program_id(0)
+        hk_offs = pid * BLOCK_HK + tl.arange(0, BLOCK_HK)
+        hk_mask = hk_offs < HK
+
+        terr_a = tl.load(terr_idx_ptr + hk_offs, mask=hk_mask, other=0)
+
+        sum_ca = tl.zeros((BLOCK_HK,), dtype=tl.float32)
+        sum_da = tl.zeros((BLOCK_HK,), dtype=tl.float32)
+        sum_dg = tl.zeros((BLOCK_HK,), dtype=tl.float32)
+        sum_dbm = tl.zeros((BLOCK_HK,), dtype=tl.float32)
+
+        for b_start in range(0, B, BLOCK_B):
+            b_offs = b_start + tl.arange(0, BLOCK_B)
+            b_mask = b_offs < B
+            bhk_offs = b_offs[:, None] * HK + hk_offs[None, :]
+            bhk_mask = b_mask[:, None] & hk_mask[None, :]
+
+            da_v = tl.load(da_ptr + bhk_offs, mask=bhk_mask, other=0.0).to(tl.float32)
+            ca_v = tl.load(ca_a_ptr + b_offs[:, None] * A + terr_a[None, :], mask=bhk_mask, other=0.0).to(tl.float32)
+
+            if HAS_MASK:
+                m_b = tl.load(mask_ptr + b_offs, mask=b_mask, other=0.0).to(tl.float32)
+                sum_ca += tl.sum(ca_v * m_b[:, None], axis=0)
+            else:
+                sum_ca += tl.sum(ca_v, axis=0)
+            sum_da += tl.sum(da_v, axis=0)
+
+            if not WO_TRIPARTITE:
+                psi_v = tl.load(psi_ptr + bhk_offs, mask=bhk_mask, other=0.0).to(tl.float32)
+                th_v = tl.load(tanh_half_ptr + bhk_offs, mask=bhk_mask, other=0.0).to(tl.float32)
+                ap_v = tl.load(a_pre_ptr + bhk_offs, mask=bhk_mask, other=0.0).to(tl.float32)
+                sum_dg += tl.sum(da_v * (1.0 - th_v * th_v) * psi_v * ap_v, axis=0)
+                sum_dbm += tl.sum(da_v * psi_v, axis=0)
+
+        if USE_TENSOR_SCALARS:
+            hv = tl.load(has_valid_ptr).to(tl.float32)
+            inv_v = tl.load(inv_valid_ptr).to(tl.float32)
+            dec_e = tl.load(decay_eff_ptr).to(tl.float32)
+        else:
+            hv = has_valid_val
+            inv_v = inv_valid_val
+            dec_e = decay_eff_val
+
+        ca_bar = sum_ca * inv_v
+        tl.store(out_ca_bar_ptr + hk_offs, ca_bar, mask=hk_mask)
+
+        # Branch bias trace + Benna-Fusi update
+        eb_old = tl.load(e_b_branch_ptr + hk_offs, mask=hk_mask, other=0.0).to(tl.float32)
+        bb_old = tl.load(b_branch_ptr + hk_offs, mask=hk_mask, other=0.0).to(tl.float32)
+        eb_new = tl.where(hv == 0.0, eb_old, dec_e * eb_old + sum_da * inv_v)
+        bb_cand = bb_old + hv * lr_w * (eb_new / (1.0 + gamma_meta * bb_old * bb_old))
+        bb_new = tl.where(hv == 0.0, bb_old, bb_cand)
+        tl.store(e_b_branch_ptr + hk_offs, eb_new, mask=hk_mask)
+        tl.store(b_branch_ptr + hk_offs, bb_new, mask=hk_mask)
+
+        if not WO_TRIPARTITE:
+            eg_old = tl.load(e_g_mod_ptr + hk_offs, mask=hk_mask, other=0.0).to(tl.float32)
+            gm_old = tl.load(g_mod_ptr + hk_offs, mask=hk_mask, other=0.0).to(tl.float32)
+            eg_new = tl.where(hv == 0.0, eg_old, dec_e * eg_old + sum_dg * inv_v)
+            gm_cand = gm_old + hv * lr_m * (eg_new / (1.0 + gamma_meta * gm_old * gm_old) - lambda_mod_decay * gm_old)
+            gm_new = tl.where(hv == 0.0, gm_old, gm_cand)
+            tl.store(e_g_mod_ptr + hk_offs, eg_new, mask=hk_mask)
+            tl.store(g_mod_ptr + hk_offs, gm_new, mask=hk_mask)
+
+            ebm_old = tl.load(e_b_mod_ptr + hk_offs, mask=hk_mask, other=0.0).to(tl.float32)
+            bm_old = tl.load(b_mod_ptr + hk_offs, mask=hk_mask, other=0.0).to(tl.float32)
+            ebm_new = tl.where(hv == 0.0, ebm_old, dec_e * ebm_old + sum_dbm * inv_v)
+            bm_cand = bm_old + hv * lr_m * (ebm_new / (1.0 + gamma_meta * bm_old * bm_old) - lambda_mod_decay * bm_old)
+            bm_new = tl.where(hv == 0.0, bm_old, bm_cand)
+            tl.store(e_b_mod_ptr + hk_offs, ebm_new, mask=hk_mask)
+            tl.store(b_mod_ptr + hk_offs, bm_new, mask=hk_mask)
+
+    @triton.jit
     def _core_dendrite_fwd_kernel(
         x_ptr,
         w_ptr,
@@ -674,3 +920,225 @@ def triton_core_param_update(
         USE_TENSOR_SCALAR=1 if use_tensor else 0,
         BLOCK_F=block_f,
     )
+
+
+def triton_core_astrocyte_step(
+    raw_drive: torch.Tensor,
+    ca: torch.Tensor,
+    ref: torch.Tensor,
+    u_homeo: torch.Tensor,
+    theta_vec: torch.Tensor,
+    g_vec: torch.Tensor,
+    gamma_vec: torch.Tensor,
+    k_rec_vec: torch.Tensor,
+    k_inact_vec: torch.Tensor,
+    ema_eta_vec: torch.Tensor,
+    laplacian: torch.Tensor,
+    *,
+    update_homeo: bool,
+    linear_ema_control: bool,
+    valid_mask_f: Optional[torch.Tensor] = None,
+    rollback_invalid_rows: bool = True,
+    has_valid: ScalarOrTensor = 1.0,
+    inv_valid: Optional[ScalarOrTensor] = None,
+    homeo_sigma0: float = 0.10,
+    homeo_eta: float = 0.01,
+    dt: float = 0.15,
+    v_serca: float = 0.55,
+    k_serca: float = 0.25,
+    lambda_leak: float = 0.20,
+    kappa_gap: float = 0.20,
+) -> None:
+    """Fused 1-launch homeostatic calibration + asymmetric Li-Rinzel + Cx43 + masked rollback (`A <= 16`)."""
+    if not TRITON_AVAILABLE:
+        raise RuntimeError("triton_core_astrocyte_step requires Triton on Linux CUDA GPU.")
+    raw_c = raw_drive.contiguous()
+    if not (ca.is_contiguous() and ref.is_contiguous() and u_homeo.is_contiguous()):
+        raise ValueError("ca, ref, and u_homeo must be contiguous for in-place Triton astrocyte step.")
+
+    bsz, n_astro = int(raw_c.shape[0]), int(raw_c.shape[1])
+    if n_astro > 16:
+        raise ValueError(f"triton_core_astrocyte_step supports num_astrocytes <= 16, got {n_astro}")
+    block_a = 1
+    while block_a < n_astro:
+        block_a *= 2
+    block_b = 16
+
+    has_mask = valid_mask_f is not None
+    mask_c = raw_c if not has_mask else valid_mask_f.to(dtype=torch.float32).contiguous()
+    if inv_valid is not None:
+        eff_inv: ScalarOrTensor = inv_valid
+    elif has_mask:
+        eff_inv = 1.0 / torch.clamp(mask_c.sum(), min=1.0)
+    else:
+        eff_inv = 1.0 / float(max(1, bsz))
+
+    use_tensor_scalars = isinstance(has_valid, torch.Tensor) or isinstance(eff_inv, torch.Tensor)
+    if use_tensor_scalars:
+        hv_ptr = (
+            has_valid.to(dtype=torch.float32).contiguous()
+            if isinstance(has_valid, torch.Tensor)
+            else torch.full((), float(has_valid), device=raw_c.device, dtype=torch.float32)
+        )
+        inv_ptr = (
+            eff_inv.to(dtype=torch.float32).contiguous()
+            if isinstance(eff_inv, torch.Tensor)
+            else torch.full((), float(eff_inv), device=raw_c.device, dtype=torch.float32)
+        )
+        hv_val = 0.0
+        inv_val = 0.0
+    else:
+        hv_ptr = ca
+        inv_ptr = ca
+        hv_val = float(has_valid)
+        inv_val = float(eff_inv)
+
+    _core_astrocyte_step_kernel[(1,)](
+        raw_c,
+        ca,
+        ref,
+        u_homeo,
+        theta_vec.contiguous(),
+        g_vec.contiguous(),
+        gamma_vec.contiguous(),
+        k_rec_vec.contiguous(),
+        k_inact_vec.contiguous(),
+        ema_eta_vec.contiguous(),
+        laplacian.contiguous(),
+        mask_c,
+        hv_ptr,
+        inv_ptr,
+        hv_val,
+        inv_val,
+        bsz,
+        A=n_astro,
+        BLOCK_A=block_a,
+        BLOCK_B=block_b,
+        UPDATE_HOMEO=1 if update_homeo else 0,
+        LINEAR_EMA=1 if linear_ema_control else 0,
+        HAS_MASK=1 if has_mask else 0,
+        ROLLBACK_INVALID=1 if (has_mask and rollback_invalid_rows) else 0,
+        USE_TENSOR_SCALARS=1 if use_tensor_scalars else 0,
+        HOMEO_SIGMA0=float(homeo_sigma0),
+        HOMEO_ETA=float(homeo_eta),
+        DT=float(dt),
+        V_SERCA=float(v_serca),
+        K_SERCA_SQ=float(k_serca * k_serca),
+        LAMBDA_LEAK=float(lambda_leak),
+        KAPPA_GAP=float(kappa_gap),
+    )
+
+
+def triton_core_branch_mod_update(
+    da: torch.Tensor,
+    ca_a: torch.Tensor,
+    territory_idx: torch.Tensor,
+    psi: torch.Tensor,
+    tanh_half: torch.Tensor,
+    a_pre: torch.Tensor,
+    e_b_branch: torch.Tensor,
+    b_branch: torch.Tensor,
+    e_g_mod: torch.Tensor,
+    g_mod: torch.Tensor,
+    e_b_mod: torch.Tensor,
+    b_mod: torch.Tensor,
+    *,
+    has_valid: ScalarOrTensor,
+    inv_valid: ScalarOrTensor,
+    decay_eff: ScalarOrTensor,
+    lr_w: float,
+    lr_m: float,
+    wo_tripartite: bool,
+    valid_mask_f: Optional[torch.Tensor] = None,
+    gamma_meta: float = 1.00,
+    lambda_mod_decay: float = 0.01,
+) -> torch.Tensor:
+    """Fused `ca_bar` + branch bias & tripartite `(g_mod, b_mod)` traces & updates; returns `ca_bar [H, K]`."""
+    if not TRITON_AVAILABLE:
+        raise RuntimeError("triton_core_branch_mod_update requires Triton on Linux CUDA GPU.")
+    da_c = da.contiguous()
+    ca_c = ca_a.contiguous()
+    terr_c = territory_idx.contiguous()
+    psi_c = psi.contiguous()
+    th_c = tanh_half.contiguous()
+    ap_c = a_pre.contiguous()
+
+    bsz, h_dim, k_dim = int(da_c.shape[0]), int(da_c.shape[1]), int(da_c.shape[2])
+    hk = h_dim * k_dim
+    n_astro = int(ca_c.shape[1])
+
+    has_mask = valid_mask_f is not None
+    mask_c = da_c if not has_mask else valid_mask_f.to(dtype=torch.float32).contiguous()
+    out_ca_bar = torch.empty((h_dim, k_dim), device=da_c.device, dtype=da_c.dtype)
+
+    use_tensor_scalars = (
+        isinstance(has_valid, torch.Tensor)
+        or isinstance(inv_valid, torch.Tensor)
+        or isinstance(decay_eff, torch.Tensor)
+    )
+    if use_tensor_scalars:
+        hv_ptr = (
+            has_valid.to(dtype=torch.float32).contiguous()
+            if isinstance(has_valid, torch.Tensor)
+            else torch.full((), float(has_valid), device=da_c.device, dtype=torch.float32)
+        )
+        inv_ptr = (
+            inv_valid.to(dtype=torch.float32).contiguous()
+            if isinstance(inv_valid, torch.Tensor)
+            else torch.full((), float(inv_valid), device=da_c.device, dtype=torch.float32)
+        )
+        dec_ptr = (
+            decay_eff.to(dtype=torch.float32).contiguous()
+            if isinstance(decay_eff, torch.Tensor)
+            else torch.full((), float(decay_eff), device=da_c.device, dtype=torch.float32)
+        )
+        hv_val = 0.0
+        inv_val = 0.0
+        dec_val = 0.0
+    else:
+        hv_ptr = out_ca_bar
+        inv_ptr = out_ca_bar
+        dec_ptr = out_ca_bar
+        hv_val = float(has_valid)
+        inv_val = float(inv_valid)
+        dec_val = float(decay_eff)
+
+    block_b = 16
+    block_hk = 32
+    grid = (triton.cdiv(hk, block_hk),)
+
+    _core_branch_mod_update_kernel[grid](
+        da_c,
+        ca_c,
+        terr_c,
+        psi_c,
+        th_c,
+        ap_c,
+        mask_c,
+        e_b_branch,
+        b_branch,
+        e_g_mod,
+        g_mod,
+        e_b_mod,
+        b_mod,
+        out_ca_bar,
+        hv_ptr,
+        inv_ptr,
+        dec_ptr,
+        hv_val,
+        inv_val,
+        dec_val,
+        float(lr_w),
+        float(lr_m),
+        float(gamma_meta),
+        float(lambda_mod_decay),
+        bsz,
+        hk,
+        A=n_astro,
+        WO_TRIPARTITE=1 if wo_tripartite else 0,
+        HAS_MASK=1 if has_mask else 0,
+        USE_TENSOR_SCALARS=1 if use_tensor_scalars else 0,
+        BLOCK_B=block_b,
+        BLOCK_HK=block_hk,
+    )
+    return out_ca_bar
