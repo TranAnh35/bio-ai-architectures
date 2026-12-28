@@ -40,6 +40,7 @@ from .baselines import build_matched_sleep_baselines, warmup_cuda_baselines
 from .benchmarks import welch_t_pvalue
 from .bio_validation import paired_t_pvalue
 from .continual_and_ecg import _cuda_warmup, _make_one_hot_targets, macro_f1_score
+from .fused_runner import TDANFusedRunner
 from .megf10_rewiring import MEGF10SynapticRewiring, effective_rank
 from .network import TDANNet
 
@@ -949,6 +950,13 @@ def run_sleep_edf_benchmark(
     eprop_alpha: float = 0.85,
     film_lr: float = 2e-3,
     film_chunk_len: int = 64,
+    astro_alpha_micro: float = 0.0,
+    astro_eta_micro: float = 0.15,
+    astro_m_base: float = 0.08,
+    gamma_meta_mod: float = 0.0,
+    eta_homeo_mod: float = 0.0,
+    rho_target_mod: Optional[float] = None,
+    use_fused_runner: bool = False,
     device: Optional[str | torch.device] = None,
     include_vram_curve: bool = True,
 ) -> Dict[str, Any]:
@@ -1005,6 +1013,7 @@ def run_sleep_edf_benchmark(
         n in models_order
         for n in (
             "TDAN_Asymmetric_Hetero",
+            "TDAN_DualCompartment_AsymHetero",
             "TDAN_Symmetric_Hetero",
             "TDAN_Asymmetric_Homo",
             "TDAN_Asymmetric_Hetero_wo_HybridBranch",
@@ -1055,6 +1064,7 @@ def run_sleep_edf_benchmark(
                 cur_c_base = float(ema_5scale_c_base)
             elif name in (
                 "TDAN_Asymmetric_Hetero",
+                "TDAN_DualCompartment_AsymHetero",
                 "TDAN_Asymmetric_Hetero_wo_HybridBranch",
                 "TDAN_Asymmetric_Hetero_wo_MEGF10",
             ):
@@ -1079,6 +1089,7 @@ def run_sleep_edf_benchmark(
             use_megf = (name not in ("TDAN_wo_MEGF10", "TDAN_Asymmetric_Hetero_wo_MEGF10")) and (
                 megf10_prune_fraction > 0.0
             )
+            use_dual_this = name == "TDAN_DualCompartment_AsymHetero"
             net = TDANNet(
                 dims=[d_in, hidden_dim, n_cls],
                 num_branches=num_branches,
@@ -1095,6 +1106,9 @@ def run_sleep_edf_benchmark(
                 lambda_e=lambda_e,
                 gamma_meta=gamma_meta,
                 eta_homeo=eta_homeo,
+                gamma_meta_mod=gamma_meta_mod if use_dual_this else 0.0,
+                eta_homeo_mod=eta_homeo_mod if use_dual_this else 0.0,
+                rho_target_mod=rho_target_mod if use_dual_this else None,
                 lambda_mod_decay=0.015,
                 lambda_kp=0.04,
                 c_cap=c_cap,
@@ -1109,6 +1123,9 @@ def run_sleep_edf_benchmark(
                 astro_k_inact=ki_arg,
                 astro_k_rec=kr_arg,
                 astro_profile=use_prof,
+                astro_alpha_micro=astro_alpha_micro if use_dual_this else 0.0,
+                astro_eta_micro=astro_eta_micro,
+                astro_m_base=astro_m_base,
                 ema_eta=cur_ema_fast,
                 ema_eta_slow=cur_ema_slow,
                 ema_two_scale_mode=cur_ema_mode,
@@ -1166,6 +1183,8 @@ def run_sleep_edf_benchmark(
         matched_eval_ctrls["TDAN_wo_ExcitableCa"] = "TDAN_EMA_wo_EvalCa"
     if "TDAN_Asymmetric_Hetero" in models_order:
         matched_eval_ctrls["TDAN_Asymmetric_Hetero"] = "TDAN_Asymmetric_Hetero_wo_EvalCa"
+    if "TDAN_DualCompartment_AsymHetero" in models_order:
+        matched_eval_ctrls["TDAN_DualCompartment_AsymHetero"] = "TDAN_DualCompartment_AsymHetero_wo_EvalCa"
     if "TDAN_LinearEMA_5Scale" in models_order:
         matched_eval_ctrls["TDAN_LinearEMA_5Scale"] = "TDAN_LinearEMA_5Scale_wo_EvalCa"
 
@@ -1226,6 +1245,11 @@ def run_sleep_edf_benchmark(
                     if isinstance(mdl, TDANNet):
                         is_wta = name != "TDAN_wo_SoftWTA"
                         mdl.reset_state(batch_size=bsz, reset_traces=True)
+                        runner = (
+                            TDANFusedRunner(mdl, rewirer=rew, use_cuda_graph=True)
+                            if (use_fused_runner and dev.type == "cuda")
+                            else None
+                        )
                         for t in range(t_eff):
                             mt = mb[:, t]
                             total_steps += 1
@@ -1235,17 +1259,27 @@ def run_sleep_edf_benchmark(
                             else:
                                 yv = torch.full((bsz, n_cls), -0.20, device=dev, dtype=xb.dtype)
                                 yv.scatter_(1, yb[:, t].unsqueeze(-1), 0.80)
-                            _, cas = mdl.learn_step_masked(
-                                xb[:, t, :],
-                                yv,
-                                valid_mask=mt,
-                                use_ca_gating=True,
-                                update_astrocytes=True,
-                                rewirer=rew,
-                            )
+                            if runner is not None:
+                                runner.step_train(
+                                    xb[:, t, :],
+                                    yv,
+                                    valid_mask=mt,
+                                    return_output=False,
+                                )
+                                cas = runner.last_ca_states
+                            else:
+                                _, cas = mdl.learn_step_masked(
+                                    xb[:, t, :],
+                                    yv,
+                                    valid_mask=mt,
+                                    use_ca_gating=True,
+                                    update_astrocytes=True,
+                                    rewirer=rew,
+                                )
                             if rew is not None and total_steps % megf10_rewire_stride == 0:
                                 ca_rw = [c[mt] for c in cas] if bool(mt.any()) else None
                                 rew.rewire_step(mdl, ca_states=ca_rw)
+                        del runner
                     elif name in ("SmallGRU_T64", "SmallGRU_T128", "SmallGRU_T128_4e3"):
                         c_len = 64 if name == "SmallGRU_T64" else 128
                         h_carry: Optional[torch.Tensor] = None
@@ -2032,6 +2066,13 @@ def run_sleep_continual_spectral_drift(
     eprop_alpha: float = 0.85,
     film_lr: float = 2e-3,
     film_chunk_len: int = 64,
+    astro_alpha_micro: float = 0.0,
+    astro_eta_micro: float = 0.15,
+    astro_m_base: float = 0.08,
+    gamma_meta_mod: float = 0.0,
+    eta_homeo_mod: float = 0.0,
+    rho_target_mod: Optional[float] = None,
+    use_fused_runner: bool = False,
     device: Optional[str | torch.device] = None,
 ) -> Dict[str, Any]:
     """Run Task 15 Part B: Zero-Replay Continual 4-Block Spectral-Shift Drift (Night 1 train -> Night 2 eval).
@@ -2119,6 +2160,7 @@ def run_sleep_continual_spectral_drift(
 
             k_mono = 0 if name == "TDAN_Asymmetric_Hetero_wo_HybridBranch" else num_monotone_branches
             use_megf = (name != "TDAN_Asymmetric_Hetero_wo_MEGF10") and (megf10_prune_fraction > 0.0)
+            use_dual_this = name == "TDAN_DualCompartment_AsymHetero"
             net = TDANNet(
                 dims=[d_in, hidden_dim, n_cls],
                 num_branches=num_branches,
@@ -2135,6 +2177,9 @@ def run_sleep_continual_spectral_drift(
                 lambda_e=lambda_e,
                 gamma_meta=gamma_meta,
                 eta_homeo=eta_homeo,
+                gamma_meta_mod=gamma_meta_mod if use_dual_this else 0.0,
+                eta_homeo_mod=eta_homeo_mod if use_dual_this else 0.0,
+                rho_target_mod=rho_target_mod if use_dual_this else None,
                 lambda_mod_decay=0.015,
                 lambda_kp=0.04,
                 c_cap=c_cap,
@@ -2147,6 +2192,9 @@ def run_sleep_continual_spectral_drift(
                 astro_c_base=cur_c_base,
                 astro_refractory_mode=ref_mode,
                 astro_profile=use_prof,
+                astro_alpha_micro=astro_alpha_micro if use_dual_this else 0.0,
+                astro_eta_micro=astro_eta_micro,
+                astro_m_base=astro_m_base,
                 ema_eta=cur_ema_fast,
                 ema_eta_slow=cur_ema_slow,
                 ema_two_scale_mode=cur_ema_mode,
@@ -2199,11 +2247,14 @@ def run_sleep_continual_spectral_drift(
         return chosen, None
 
     all_report_names = list(models_order)
-    include_asym_wo_eval = "TDAN_Asymmetric_Hetero" in models_order
-    if include_asym_wo_eval and "TDAN_Asymmetric_Hetero_wo_EvalCa" not in all_report_names:
-        all_report_names.insert(
-            all_report_names.index("TDAN_Asymmetric_Hetero") + 1, "TDAN_Asymmetric_Hetero_wo_EvalCa"
-        )
+    wo_eval_map: Dict[str, str] = {}
+    if "TDAN_Asymmetric_Hetero" in models_order:
+        wo_eval_map["TDAN_Asymmetric_Hetero"] = "TDAN_Asymmetric_Hetero_wo_EvalCa"
+    if "TDAN_DualCompartment_AsymHetero" in models_order:
+        wo_eval_map["TDAN_DualCompartment_AsymHetero"] = "TDAN_DualCompartment_AsymHetero_wo_EvalCa"
+    for src_m, ctrl_m in wo_eval_map.items():
+        if ctrl_m not in all_report_names:
+            all_report_names.insert(all_report_names.index(src_m) + 1, ctrl_m)
 
     per_seed: Dict[str, List[Dict[str, Any]]] = {m: [] for m in all_report_names}
 
@@ -2241,21 +2292,36 @@ def run_sleep_continual_spectral_drift(
                 for _ in range(num_epochs_per_block):
                     if isinstance(mdl, TDANNet):
                         mdl.reset_state(batch_size=bsz, reset_traces=True)
+                        runner = (
+                            TDANFusedRunner(mdl, rewirer=rew, use_cuda_graph=True)
+                            if (use_fused_runner and dev.type == "cuda")
+                            else None
+                        )
                         for t in range(t_eff):
                             mt = mb[:, t]
                             total_steps += 1
                             yv = _make_one_hot_targets(yb[:, t], n_cls=n_cls, dtype=xb.dtype)
-                            _, cas = mdl.learn_step_masked(
-                                xb[:, t, :],
-                                yv,
-                                valid_mask=mt,
-                                use_ca_gating=True,
-                                update_astrocytes=True,
-                                rewirer=rew,
-                            )
+                            if runner is not None:
+                                runner.step_train(
+                                    xb[:, t, :],
+                                    yv,
+                                    valid_mask=mt,
+                                    return_output=False,
+                                )
+                                cas = runner.last_ca_states
+                            else:
+                                _, cas = mdl.learn_step_masked(
+                                    xb[:, t, :],
+                                    yv,
+                                    valid_mask=mt,
+                                    use_ca_gating=True,
+                                    update_astrocytes=True,
+                                    rewirer=rew,
+                                )
                             if rew is not None and total_steps % megf10_rewire_stride == 0:
                                 ca_rw = [c[mt] for c in cas] if bool(mt.any()) else None
                                 rew.rewire_step(mdl, ca_states=ca_rw)
+                        del runner
                     elif name in ("SmallGRU_T64", "SmallGRU_T128", "SmallGRU_T128_4e3"):
                         c_len = 64 if name == "SmallGRU_T64" else 128
                         h_carry: Optional[torch.Tensor] = None
@@ -2306,7 +2372,7 @@ def run_sleep_continual_spectral_drift(
                     row_f1.append(float(ev["macro_f1"]))
                     dorm_b.append(float(ev["dormant_ratio"]))
                     erank_b.append(float(ev["effective_rank"]))
-                    if name == "TDAN_Asymmetric_Hetero" and include_asym_wo_eval:
+                    if name in wo_eval_map:
                         ev_wo = _eval_any_model_night_pack(
                             name, mdl, x2, y2, m2, n_cls=n_cls, d_in=d_in, force_zero_eval_ca=True
                         )
@@ -2317,7 +2383,7 @@ def run_sleep_continual_spectral_drift(
                 if b_idx == num_blocks - 1:
                     last_dorm = sum(dorm_b) / float(num_blocks)
                     last_erank = sum(erank_b) / float(num_blocks)
-                if name == "TDAN_Asymmetric_Hetero" and include_asym_wo_eval:
+                if name in wo_eval_map:
                     r_mat_wo_eval.append(row_f1_wo)
                     if b_idx == num_blocks - 1:
                         last_dorm_wo = sum(dorm_wo_b) / float(num_blocks)
@@ -2358,7 +2424,7 @@ def run_sleep_continual_spectral_drift(
             )
             per_seed[name].append(cm)
 
-            if name == "TDAN_Asymmetric_Hetero" and include_asym_wo_eval:
+            if name in wo_eval_map:
                 cm_wo = _continual_metrics(r_mat_wo_eval)
                 cm_wo.update(
                     {
@@ -2369,7 +2435,7 @@ def run_sleep_continual_spectral_drift(
                         "total_rewired": float(rew.total_rewired()) if rew is not None else 0.0,
                     }
                 )
-                per_seed["TDAN_Asymmetric_Hetero_wo_EvalCa"].append(cm_wo)
+                per_seed[wo_eval_map[name]].append(cm_wo)
 
             del mdl, rew
             if dev.type == "cuda":
@@ -2425,6 +2491,18 @@ def run_sleep_continual_spectral_drift(
             paired_pvals_f1[f"TDAN_Asymmetric_Hetero_vs_{opp}"] = paired_t_pvalue(anc_f1, opp_f1)
             pvals_forg[f"TDAN_Asymmetric_Hetero_vs_{opp}"] = welch_t_pvalue(anc_fg, opp_fg)
             paired_pvals_forg[f"TDAN_Asymmetric_Hetero_vs_{opp}"] = paired_t_pvalue(anc_fg, opp_fg)
+    for src_m, ctrl_m in wo_eval_map.items():
+        if src_m in per_seed and ctrl_m in per_seed:
+            k_pair = f"{src_m}_vs_{ctrl_m}"
+            if k_pair not in pvals_f1:
+                sf1 = [float(r["final_avg_macro_f1"]) for r in per_seed[src_m]]
+                cf1 = [float(r["final_avg_macro_f1"]) for r in per_seed[ctrl_m]]
+                sfg = [float(r["forgetting"]) for r in per_seed[src_m]]
+                cfg = [float(r["forgetting"]) for r in per_seed[ctrl_m]]
+                pvals_f1[k_pair] = welch_t_pvalue(sf1, cf1)
+                paired_pvals_f1[k_pair] = paired_t_pvalue(sf1, cf1)
+                pvals_forg[k_pair] = welch_t_pvalue(sfg, cfg)
+                paired_pvals_forg[k_pair] = paired_t_pvalue(sfg, cfg)
 
     return {
         "suite": "Task15_SleepEDF_Continual_Spectral_Shift_Drift",

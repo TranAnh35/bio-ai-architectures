@@ -129,6 +129,8 @@ class TDANFusedRunner:
             ptrs[f"L{idx}.astro.ref"] = int(lyr.astrocyte.ref.data_ptr())
             if hasattr(lyr.astrocyte, "ca_fast"):
                 ptrs[f"L{idx}.astro.ca_fast"] = int(lyr.astrocyte.ca_fast.data_ptr())
+            if hasattr(lyr.astrocyte, "micro"):
+                ptrs[f"L{idx}.astro.micro"] = int(lyr.astrocyte.micro.data_ptr())
             if idx < len(self.net.plasticity.traces):
                 tr = self.net.plasticity.traces[idx]
                 ptrs[f"L{idx}.tr.e_struct"] = int(tr.e_struct.data_ptr())
@@ -201,6 +203,7 @@ class TDANFusedRunner:
                     lyr.astrocyte.ca.clone(),
                     lyr.astrocyte.ref.clone(),
                     lyr.astrocyte.ca_fast.clone() if hasattr(lyr.astrocyte, "ca_fast") else None,
+                    lyr.astrocyte.micro.clone() if hasattr(lyr.astrocyte, "micro") else None,
                 )
             )
         for tr in self.net.plasticity.traces:
@@ -230,11 +233,13 @@ class TDANFusedRunner:
                 dend.b_branch.copy_(bb_s)
             if dend.b_soma is not None and bs_s is not None:
                 dend.b_soma.copy_(bs_s)
-            ca_s, ref_s, cf_s = snap["astro"][idx]
+            ca_s, ref_s, cf_s, mi_s = snap["astro"][idx]
             lyr.astrocyte.ca.copy_(ca_s)
             lyr.astrocyte.ref.copy_(ref_s)
             if cf_s is not None and hasattr(lyr.astrocyte, "ca_fast"):
                 lyr.astrocyte.ca_fast.copy_(cf_s)
+            if mi_s is not None and hasattr(lyr.astrocyte, "micro"):
+                lyr.astrocyte.micro.copy_(mi_s)
         for idx, p in enumerate(self.net.plasticity.feedback_weights):
             p.copy_(snap["fb"][idx])
         for idx, p in enumerate(self.net.plasticity.feedback_mod_weights):
@@ -423,6 +428,11 @@ class TDANFusedRunner:
             )
             self._cache[key] = entry
         return entry
+
+    @property
+    def last_ca_states(self) -> Optional[List[torch.Tensor]]:
+        """Return the most recent per-layer astrocyte `ca` buffers without host sync."""
+        return self._last_ca_states
 
     @torch.no_grad()
     def reset_state(self, batch_size: int = 1, reset_traces: bool = True) -> None:

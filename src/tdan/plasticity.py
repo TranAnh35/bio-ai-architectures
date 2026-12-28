@@ -107,6 +107,9 @@ class ThreeFactorSynapticPlasticity(nn.Module):
         apical_gain: float = 1.0,
         struct_protect: float = 0.0,
         bias_metaplasticity: bool = False,
+        gamma_meta_mod: float = 0.0,
+        eta_homeo_mod: float = 0.0,
+        rho_target_mod: Optional[float] = None,
         feedback_seed: int = 1234,
     ) -> None:
         super().__init__()
@@ -123,8 +126,12 @@ class ThreeFactorSynapticPlasticity(nn.Module):
             raise ValueError(f"lambda_e must be in (0, 1], got {lambda_e}")
         if gamma_meta < 0.0 or eta_homeo < 0.0 or lambda_mod_decay < 0.0 or lambda_kp < 0.0:
             raise ValueError("gamma_meta, eta_homeo, lambda_mod_decay, lambda_kp must be >= 0")
+        if gamma_meta_mod < 0.0 or eta_homeo_mod < 0.0:
+            raise ValueError("gamma_meta_mod and eta_homeo_mod must be >= 0")
         if rho_target is not None and rho_target <= 0.0:
             raise ValueError(f"rho_target must be > 0 when specified, got {rho_target}")
+        if rho_target_mod is not None and rho_target_mod <= 0.0:
+            raise ValueError(f"rho_target_mod must be > 0 when specified, got {rho_target_mod}")
         if apical_gain <= 0.0:
             raise ValueError(f"apical_gain must be > 0, got {apical_gain}")
         if not (0.0 <= c_cap < 1.0):
@@ -145,6 +152,9 @@ class ThreeFactorSynapticPlasticity(nn.Module):
         self.apical_gain = float(apical_gain)
         self.struct_protect = float(struct_protect)
         self.bias_metaplasticity = bool(bias_metaplasticity)
+        self.gamma_meta_mod = float(gamma_meta_mod)
+        self.eta_homeo_mod = float(eta_homeo_mod)
+        self.rho_target_mod = None if rho_target_mod is None else float(rho_target_mod)
 
         # Independent compact sparse apical feedback weights B^(l) & B_mod^(l) mirroring W^(l+1) / W_mod^(l+1)
         # (100% ZERO weight transport: initialized from independent RNG, never read W^(l+1) or W_mod^(l+1)!)
@@ -187,6 +197,12 @@ class ThreeFactorSynapticPlasticity(nn.Module):
         if self.rho_target is not None:
             return float(self.rho_target)
         return float(layer.theta_d * layer.theta_d)
+
+    def _rho_mod_for_layer(self, layer: DendriticLayer) -> float:
+        """Homeostatic branch L2-norm target for fast tripartite `W_mod` (defaults to `0.5 * theta_d^2`)."""
+        if self.rho_target_mod is not None:
+            return float(self.rho_target_mod)
+        return 0.5 * self._rho_for_layer(layer)
 
     @torch.no_grad()
     def reset_traces(self, layers: Sequence[DendriticLayer]) -> None:
@@ -543,11 +559,20 @@ class ThreeFactorSynapticPlasticity(nn.Module):
                 lyr.W.copy_(torch.clamp(lyr.W * signs, min=0.0) * signs)
             applied_dw.append(dw_struct)
 
-            # 2. Fast tripartite conductance weight W_mod consolidation (strictly inside Phi_cap)
+            # 2. Fast tripartite conductance weight W_mod consolidation (strictly inside Phi_cap,
+            #    with optional Benna-Fusi bidirectional metaplasticity & Turrigiano homeostatic norm scaling)
             e_m: Optional[torch.Tensor] = None
             if lyr.W_mod is not None and tr.e_mod is not None:
                 e_m = tr.e_mod.to(device=lyr.W_mod.device, dtype=lyr.W_mod.dtype)
-                dw_mod = g_branch * self.lr_mod * (e_m - self.lambda_mod_decay * lyr.W_mod)
+                wm = lyr.W_mod
+                eff_em = e_m / (1.0 + self.gamma_meta_mod * (wm * wm)) if self.gamma_meta_mod > 0.0 else e_m
+                if self.eta_homeo_mod > 0.0:
+                    rho_m = self._rho_mod_for_layer(lyr)
+                    wm_norm_sq = (wm * wm).sum(dim=-1, keepdim=True)
+                    wm_homeo = self.eta_homeo_mod * (wm_norm_sq - rho_m) * wm
+                else:
+                    wm_homeo = 0.0
+                dw_mod = g_branch * self.lr_mod * (eff_em - wm_homeo - self.lambda_mod_decay * wm)
                 lyr.W_mod.add_(dw_mod)
                 if lyr.use_dale_ei:
                     signs = lyr.branch_dale_signs.to(device=lyr.W_mod.device, dtype=lyr.W_mod.dtype)
@@ -588,7 +613,16 @@ class ThreeFactorSynapticPlasticity(nn.Module):
                 if self._has_fb_mod[idx - 1] and e_m is not None:
                     fbm = self.feedback_mod_weights[idx - 1]
                     fbm_t = fbm.to(device=w.device, dtype=w.dtype)
-                    dfbm = g_branch * self.lr_mod * (e_m - self.lambda_mod_decay * fbm_t)
+                    eff_fbm = (
+                        e_m / (1.0 + self.gamma_meta_mod * (fbm_t * fbm_t)) if self.gamma_meta_mod > 0.0 else e_m
+                    )
+                    if self.eta_homeo_mod > 0.0:
+                        rho_m = self._rho_mod_for_layer(lyr)
+                        fbm_norm_sq = (fbm_t * fbm_t).sum(dim=-1, keepdim=True)
+                        fbm_homeo = self.eta_homeo_mod * (fbm_norm_sq - rho_m) * fbm_t
+                    else:
+                        fbm_homeo = 0.0
+                    dfbm = g_branch * self.lr_mod * (eff_fbm - fbm_homeo - self.lambda_mod_decay * fbm_t)
                     fbm_next = fbm_t + dfbm
                     if lyr.use_dale_ei:
                         signs = lyr.branch_dale_signs.to(device=w.device, dtype=w.dtype)

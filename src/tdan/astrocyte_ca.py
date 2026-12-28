@@ -49,11 +49,12 @@ VALID_REFRACTORY_MODES = ("symmetric", "asymmetric")
 
 @dataclass(frozen=True)
 class AstrocyteState:
-    """Snapshot of the 2-variable excitable astrocyte state `(c, r)` and synaptic modulation gain."""
+    """Snapshot of the excitable astrocyte state `(c, r)` (+ optional microdomain `m`) and modulation gain."""
 
-    c: torch.Tensor  # [B, A] Free intracellular Ca2+ concentration in [0, 1]
+    c: torch.Tensor  # [B, A] Free intracellular somatic Ca2+ concentration in [0, 1]
     r: torch.Tensor  # [B, A] IP3R2 refractory inactivation variable in [0, 1]
-    mod_gain: torch.Tensor  # [B, A] Tripartite conductance modulation signal psi(c)
+    mod_gain: torch.Tensor  # [B, A] Tripartite conductance modulation signal psi(c, m)
+    m: Optional[torch.Tensor] = None  # [B, A] Optional perisynaptic microdomain leaky state in [0, 1]
 
 
 @dataclass(frozen=True)
@@ -239,6 +240,10 @@ class ExcitableAstrocyteSyncytium(nn.Module):
         k_inact: Optional[float | Sequence[float]] = None,
         k_rec: Optional[float | Sequence[float]] = None,
         heterogeneous_profile: Optional[HeterogeneousAstrocyteProfile] = None,
+        alpha_micro: float = 0.0,
+        eta_micro: float | Sequence[float] = 0.15,
+        m_base: float | Sequence[float] = 0.08,
+        w_micro_obs: float = 0.0,
     ) -> None:
         super().__init__()
         if num_astrocytes < 1:
@@ -251,6 +256,16 @@ class ExcitableAstrocyteSyncytium(nn.Module):
             raise ValueError("Physical constants must satisfy dt, v_serca, k_serca, lambda_leak > 0")
         if kappa_gap < 0.0:
             raise ValueError(f"kappa_gap must be >= 0, got {kappa_gap}")
+        if alpha_micro < 0.0:
+            raise ValueError(f"alpha_micro must be >= 0, got {alpha_micro}")
+        if not (0.0 <= w_micro_obs <= 1.0):
+            raise ValueError(f"w_micro_obs must be in [0, 1], got {w_micro_obs}")
+        eta_micro_vec = _expand_node_param(eta_micro, num_astrocytes, "eta_micro")
+        m_base_vec = _expand_node_param(m_base, num_astrocytes, "m_base")
+        if any(not (0.0 < em <= 1.0) for em in eta_micro_vec):
+            raise ValueError("All eta_micro entries must be in (0, 1]")
+        if any(mb < 0.0 for mb in m_base_vec):
+            raise ValueError("All m_base entries must be >= 0")
 
         if heterogeneous_profile is not None:
             g_vec = _expand_node_param(heterogeneous_profile.g_cicr, num_astrocytes, "profile.g_cicr")
@@ -345,6 +360,11 @@ class ExcitableAstrocyteSyncytium(nn.Module):
         self.tau_ref = float(tau_ref)
         self.alpha_mod = float(alpha_mod)
         self.c_base = float(sum(c_base_vec) / len(c_base_vec))
+        self.alpha_micro = float(alpha_micro)
+        self.eta_micro = float(sum(eta_micro_vec) / len(eta_micro_vec))
+        self.m_base = float(sum(m_base_vec) / len(m_base_vec))
+        self.w_micro_obs = float(w_micro_obs)
+        self.use_dual_compartment = bool(self.alpha_micro > 0.0 or self.w_micro_obs > 0.0)
         self.refractory_mode = str(refractory_mode)
         self.k_inact = float(sum(k_inact_vec) / len(k_inact_vec))
         self.k_rec = float(sum(k_rec_vec) / len(k_rec_vec))
@@ -387,9 +407,22 @@ class ExcitableAstrocyteSyncytium(nn.Module):
             self.k_inact_vec: Optional[torch.Tensor] = None
             self.k_rec_vec: Optional[torch.Tensor] = None
 
+        # Optional dual-compartment perisynaptic microdomain static rate/baseline buffers
+        self._micro_param_tuples: dict[str, tuple[float, ...]] = {
+            "eta_micro_vec": eta_micro_vec,
+            "m_base_vec": m_base_vec,
+        }
+        if self.use_dual_compartment:
+            self.register_buffer("eta_micro_vec", torch.tensor(eta_micro_vec, dtype=torch.float32).view(1, -1))
+            self.register_buffer("m_base_vec", torch.tensor(m_base_vec, dtype=torch.float32).view(1, -1))
+        else:
+            self.eta_micro_vec: Optional[torch.Tensor] = None
+            self.m_base_vec: Optional[torch.Tensor] = None
+
         # Dynamic online state buffers: persistent=False so load_state_dict() is batch-size invariant
         self.register_buffer("ca", torch.zeros(1, self.num_astrocytes), persistent=False)
         self.register_buffer("ref", torch.zeros(1, self.num_astrocytes), persistent=False)
+        self.register_buffer("micro", torch.zeros(1, self.num_astrocytes), persistent=False)
 
     def ablate_ip3r2(self) -> None:
         """Genetically ablate IP3R2 CICR release (`phi_cicr == 0`) uniformly across all territories."""
@@ -422,12 +455,17 @@ class ExcitableAstrocyteSyncytium(nn.Module):
         if self.ca.shape == (batch_size, self.num_astrocytes) and self.ca.device == dev and self.ca.dtype == dtp:
             self.ca.zero_()
             self.ref.zero_()
+            self.micro.zero_()
         else:
             self.ca = torch.zeros(batch_size, self.num_astrocytes, device=dev, dtype=dtp)
             self.ref = torch.zeros(batch_size, self.num_astrocytes, device=dev, dtype=dtp)
+            self.micro = torch.zeros(batch_size, self.num_astrocytes, device=dev, dtype=dtp)
         c_snap = self.ca.clone()
         r_snap = self.ref.clone()
-        return AstrocyteState(c=c_snap, r=r_snap, mod_gain=self.modulation_gain(c_snap))
+        m_snap = self.micro.clone() if self.use_dual_compartment else None
+        return AstrocyteState(
+            c=c_snap, r=r_snap, mod_gain=self.modulation_gain(c_snap, m=m_snap), m=m_snap
+        )
 
     def _sync_hetero_metadata_from_buffers(self) -> None:
         """Refresh float64 shadow tuples and scalar summaries from registered buffers after `load_state_dict()`."""
@@ -473,11 +511,29 @@ class ExcitableAstrocyteSyncytium(nn.Module):
             return torch.tensor(self._node_param_tuples[name], device=ref_tensor.device, dtype=torch.float64).view(1, -1)
         return buf.to(device=ref_tensor.device, dtype=ref_tensor.dtype)
 
-    def modulation_gain(self, c: torch.Tensor) -> torch.Tensor:
-        """Tripartite conductance modulation `psi(c) = tanh(alpha_mod * max(0, c - c_base))`."""
+    def _match_micro_vec(self, name: str, buf: torch.Tensor, ref_tensor: torch.Tensor) -> torch.Tensor:
+        if buf.device == ref_tensor.device and buf.dtype == ref_tensor.dtype:
+            return buf
+        if ref_tensor.dtype == torch.float64 and name in self._micro_param_tuples:
+            return torch.tensor(self._micro_param_tuples[name], device=ref_tensor.device, dtype=torch.float64).view(1, -1)
+        return buf.to(device=ref_tensor.device, dtype=ref_tensor.dtype)
+
+    def modulation_gain(self, c: torch.Tensor, m: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Tripartite conductance modulation `psi(c, m) = tanh(alpha_mod*max(0, c-c_base) + alpha_micro*max(0, m-m_base))`."""
         c_base = self.c_base if self.c_base_vec is None else self._match_vec("c_base_vec", self.c_base_vec, c)
-        excess = torch.clamp(c - c_base, min=0.0)
-        return torch.tanh(self.alpha_mod * excess)
+        arg = self.alpha_mod * torch.clamp(c - c_base, min=0.0)
+        if self.alpha_micro > 0.0 and m is not None:
+            m_base = (
+                self.m_base if self.m_base_vec is None else self._match_micro_vec("m_base_vec", self.m_base_vec, m)
+            )
+            arg = arg + self.alpha_micro * torch.clamp(m - m_base, min=0.0)
+        return torch.tanh(arg)
+
+    def observed_fluorescence(self, c: torch.Tensor, m: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Optical 2-photon compartment blend `(1 - w_micro_obs) * c + w_micro_obs * m` (Bindocci 2017)."""
+        if self.w_micro_obs <= 0.0 or m is None:
+            return c
+        return (1.0 - self.w_micro_obs) * c + self.w_micro_obs * m
 
     def cicr_gate(self, drive: torch.Tensor) -> torch.Tensor:
         """Zero-anchored CICR release gate: `phi_cicr_a(0) = 0`, saturating monotonically to `1`."""
@@ -526,8 +582,9 @@ class ExcitableAstrocyteSyncytium(nn.Module):
         r: torch.Tensor,
         micro_input: torch.Tensor,
         surprise: Optional[torch.Tensor] = None,
+        m: Optional[torch.Tensor] = None,
     ) -> AstrocyteState:
-        """Pure stateless step `(c, r, I_micro, surp) -> AstrocyteState(c', r', mod_gain)`."""
+        """Pure stateless step `(c, r, [m], I_micro, surp) -> AstrocyteState(c', r', mod_gain, [m'])`."""
         if micro_input.ndim != 2 or micro_input.shape[1] != self.num_astrocytes:
             raise ValueError(f"Expected micro_input [B, {self.num_astrocytes}], got {tuple(micro_input.shape)}")
         c_pos = torch.clamp(c, min=0.0, max=1.0)
@@ -537,12 +594,14 @@ class ExcitableAstrocyteSyncytium(nn.Module):
             self.gamma_cicr if self.gamma_cicr_vec is None else self._match_vec("gamma_cicr_vec", self.gamma_cicr_vec, c_pos)
         )
         if surprise is None:
+            ext_drive = micro_input
             drive = micro_input + gamma_c * c_pos
         else:
             surp = self._align_surprise(
                 surprise.to(device=c_pos.device, dtype=c_pos.dtype), (c_pos.shape[0], c_pos.shape[1])
             )
-            drive = micro_input + gamma_c * c_pos + self.kappa_ne * surp
+            ext_drive = micro_input + self.kappa_ne * surp
+            drive = ext_drive + gamma_c * c_pos
 
         # 1. Nonlinear Hill SERCA uptake pump + basal PMCA clearance
         c_sq = c_pos * c_pos
@@ -561,23 +620,41 @@ class ExcitableAstrocyteSyncytium(nn.Module):
         c_next = torch.clamp(c_pos + self.dt * (-serca_sink + cicr_inflow - diffusion), min=0.0, max=1.0)
         r_raw = self.refractory_step_raw(c_pos, r_pos)
         r_next = r_raw if self.refractory_mode == "asymmetric" else torch.clamp(r_raw, min=0.0, max=1.0)
-        return AstrocyteState(c=c_next, r=r_next, mod_gain=self.modulation_gain(c_next))
+
+        # 4. Optional perisynaptic microdomain subthreshold channel (convex [0, 1] invariant!)
+        m_next: Optional[torch.Tensor] = None
+        if self.use_dual_compartment:
+            m_cur = c_pos.new_zeros(c_pos.shape) if m is None else torch.clamp(m, min=0.0, max=1.0)
+            eta_m = (
+                self.eta_micro
+                if self.eta_micro_vec is None
+                else self._match_micro_vec("eta_micro_vec", self.eta_micro_vec, c_pos)
+            )
+            m_drive = torch.clamp(ext_drive, min=0.0, max=1.0)
+            m_next = (1.0 - eta_m) * m_cur + eta_m * m_drive
+
+        return AstrocyteState(
+            c=c_next, r=r_next, mod_gain=self.modulation_gain(c_next, m=m_next), m=m_next
+        )
 
     def step(
         self,
         micro_input: torch.Tensor,
         surprise: Optional[torch.Tensor] = None,
     ) -> AstrocyteState:
-        """Advance persistent `(ca, ref)` state by one step — runs identically in `train()` and `eval()`."""
+        """Advance persistent `(ca, ref, [micro])` state by one step — runs identically in `train()` and `eval()`."""
         if micro_input.ndim == 1:
             micro_input = micro_input.unsqueeze(0)
         bsz = micro_input.shape[0]
         if self.ca.shape[0] != bsz or self.ca.device != micro_input.device or self.ca.dtype != micro_input.dtype:
             self.reset_state(batch_size=bsz, device=micro_input.device, dtype=micro_input.dtype)
 
-        nxt = self.step_functional(self.ca, self.ref, micro_input=micro_input, surprise=surprise)
+        m_in = self.micro if self.use_dual_compartment else None
+        nxt = self.step_functional(self.ca, self.ref, micro_input=micro_input, surprise=surprise, m=m_in)
         self.ca.copy_(nxt.c.detach())
         self.ref.copy_(nxt.r.detach())
+        if nxt.m is not None:
+            self.micro.copy_(nxt.m.detach())
         return nxt
 
     def forward(

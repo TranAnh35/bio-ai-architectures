@@ -814,11 +814,17 @@ def run_excitable_ca_population(
     refractory_mode: str = "asymmetric",
     tau_ref: float = 7.0,
     enable_refractory: bool = True,
+    alpha_micro: float = 0.0,
+    eta_micro: float = 0.15,
+    m_base: float = 0.0,
+    w_micro_obs: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Run an `A`-compartment heterogeneous `ExcitableAstrocyteSyncytium` causally during `eval()`.
 
-    Population readout is strictly locked to the **unweighted mean** `c_bar(t) = (1/A) sum_a c_a(t)`
-    (zero learnable per-node readout weights, exact 2-DOF parity with single-compartment baselines).
+    Population readout is strictly locked to the **unweighted mean** `obs_bar(t) = (1/A) sum_a obs_a(t)`
+    where `obs_a = (1 - w_micro_obs) * c_a + w_micro_obs * m_a` (zero learnable per-node readout
+    weights, exact 2-DOF parity with single-compartment baselines; bit-identical to somatic `c_a`
+    when `w_micro_obs == 0.0`).
     """
     if drive.ndim != 1:
         raise ValueError(f"Expected 1D drive [T], got {tuple(drive.shape)}")
@@ -842,6 +848,10 @@ def run_excitable_ca_population(
         tau_ref=tau_ref,
         refractory_mode=refractory_mode,
         heterogeneous_profile=profile,
+        alpha_micro=alpha_micro,
+        eta_micro=eta_micro,
+        m_base=m_base,
+        w_micro_obs=w_micro_obs,
     ).to(device=drive.device, dtype=drive.dtype)
     sync.eval()
 
@@ -851,14 +861,20 @@ def run_excitable_ca_population(
     r_hist = torch.empty(t_len, device=drive.device, dtype=drive.dtype)
     c = drive.new_zeros((1, num_astrocytes))
     r = drive.new_zeros((1, num_astrocytes))
+    m = drive.new_full((1, num_astrocytes), float(m_base))
     zero_r = drive.new_zeros((1, num_astrocytes))
+    use_dual = (w_micro_obs > 0.0) or (alpha_micro > 0.0)
     with torch.no_grad():
         for t in range(t_len):
             r_in = r if enable_refractory else zero_r
-            st = sync.step_functional(c, r_in, micro_input=u_seq[t : t + 1])
+            st = sync.step_functional(c, r_in, micro_input=u_seq[t : t + 1], m=m if use_dual else None)
             c = st.c
             r = st.r if enable_refractory else zero_r
-            c_hist[t] = c[0].mean()
+            if use_dual and st.m is not None:
+                m = st.m
+                c_hist[t] = sync.observed_fluorescence(c, m)[0].mean()
+            else:
+                c_hist[t] = c[0].mean()
             r_hist[t] = r[0].mean()
     return c_hist, r_hist
 
@@ -993,7 +1009,7 @@ def _simulate_l1_model(model_name: str, drive: torch.Tensor, cfg: Dict[str, Any]
             enable_refractory=False,
         )
         return c_hist
-    if model_name == "tdan_asymmetric_hetero":
+    if model_name in ("tdan_asymmetric_hetero", "tdan_dual_compartment"):
         c_hist, _ = run_excitable_ca_population(
             drive,
             num_astrocytes=int(cfg.get("num_astrocytes", 6)),
@@ -1007,6 +1023,10 @@ def _simulate_l1_model(model_name: str, drive: torch.Tensor, cfg: Dict[str, Any]
             scale_in=float(cfg["scale_in"]),
             refractory_mode="asymmetric",
             enable_refractory=True,
+            alpha_micro=float(cfg.get("alpha_micro", 0.0)),
+            eta_micro=float(cfg.get("eta_micro", 0.15)),
+            m_base=float(cfg.get("m_base", 0.0)),
+            w_micro_obs=float(cfg.get("w_micro_obs", 0.0)),
         )
         return c_hist
     raise ValueError(f"Unknown L1 model '{model_name}'")
@@ -1163,9 +1183,14 @@ def _simulate_l1_model_batch(
                 c_hist[t] = c[:, 0]
         return [c_hist[: lens[i], i].clone() for i in range(bsz)]
 
-    if model_name in ("tdan_asymmetric_hetero", "hetero_wo_refractory"):
-        enable_ref = model_name == "tdan_asymmetric_hetero"
+    if model_name in ("tdan_asymmetric_hetero", "hetero_wo_refractory", "tdan_dual_compartment"):
+        enable_ref = model_name != "hetero_wo_refractory"
         num_a = int(cfg.get("num_astrocytes", 6))
+        alpha_m = float(cfg.get("alpha_micro", 0.0))
+        eta_m = float(cfg.get("eta_micro", 0.15))
+        m_b = float(cfg.get("m_base", 0.0))
+        w_m = float(cfg.get("w_micro_obs", 0.0))
+        use_dual = (w_m > 0.0) or (alpha_m > 0.0)
         profile = build_heterogeneous_astrocyte_profile(
             num_astrocytes=num_a,
             theta_range=tuple(cfg["theta_range"]),
@@ -1185,20 +1210,29 @@ def _simulate_l1_model_batch(
             kappa_gap=float(cfg.get("kappa_gap", 0.15)),
             refractory_mode="asymmetric",
             heterogeneous_profile=profile,
+            alpha_micro=alpha_m,
+            eta_micro=eta_m,
+            m_base=m_b,
+            w_micro_obs=w_m,
         ).to(device=ref.device, dtype=ref.dtype)
         sync.eval()
         u_seq = torch.clamp(u_pad * float(cfg["scale_in"]), min=0.0, max=3.0).unsqueeze(-1).expand(-1, -1, num_a)
         c_hist = ref.new_empty((t_max, bsz))
         c = ref.new_zeros((bsz, num_a))
         r = ref.new_zeros((bsz, num_a))
+        m = ref.new_full((bsz, num_a), m_b)
         zero_r = ref.new_zeros((bsz, num_a))
         with torch.no_grad():
             for t in range(t_max):
                 r_in = r if enable_ref else zero_r
-                st = sync.step_functional(c, r_in, micro_input=u_seq[t])
+                st = sync.step_functional(c, r_in, micro_input=u_seq[t], m=m if use_dual else None)
                 c = st.c
                 r = st.r if enable_ref else zero_r
-                c_hist[t] = c.mean(dim=-1)
+                if use_dual and st.m is not None:
+                    m = st.m
+                    c_hist[t] = sync.observed_fluorescence(c, m).mean(dim=-1)
+                else:
+                    c_hist[t] = c.mean(dim=-1)
         return [c_hist[: lens[i], i].clone() for i in range(bsz)]
 
     return [_simulate_l1_model(model_name, d, cfg) for d in drives]
@@ -2239,5 +2273,131 @@ def run_duss2026_asymmetric_l1_validation(
     res["l1_upgraded"] = l1_upgraded
     res["fidelity_grade"] = "L1" if l1_upgraded else "L2"
     return res
+
+
+# =============================================================================
+# Task 18 — Dual-Compartment Astrocyte (Perisynaptic Microdomain + Somatic CICR)
+# =============================================================================
+
+TASK18_MODEL_NAMES: Tuple[str, ...] = (
+    "tdan_dual_compartment",
+    "tdan_asymmetric_hetero",
+    "hetero_wo_refractory",
+    "hetero_static_ln",
+    "multi_ema_bank",
+    "tdan_excitable",
+    "wo_refractory",
+    "static_ln",
+    "linear_2pole",
+    "linear_ema",
+)
+
+
+def duss2026_dual_compartment_l1_grids() -> Dict[str, List[Dict[str, Any]]]:
+    """Equal-budget (12 configs/model) 1 Hz grids adding `tdan_dual_compartment` vs `tdan_asymmetric_hetero` + 8 baselines.
+
+    Each `tdan_dual_compartment` config pairs the exact Task 14 asymmetric heterogeneous somatic
+    CICR dynamics with a fast linear perisynaptic microdomain (`eta_micro`, `w_micro_obs`) under the
+    identical unweighted population mean readout + 2-DOF positive-slope OLS constraint.
+    """
+    grids = duss2026_asymmetric_l1_grids()
+    dual_cfgs: List[Dict[str, Any]] = []
+    # 12 biophysically grounded dual-compartment configs spanning microdomain timescales (3s..25s)
+    # and observation mixes (w_micro_obs in 0.20..0.55) with identical 12-config budget.
+    base_asym = grids["tdan_asymmetric_hetero"]
+    micro_pairs = (
+        (0.08, 0.25),
+        (0.08, 0.40),
+        (0.06, 0.50),
+        (0.12, 0.25),
+        (0.12, 0.40),
+        (0.10, 0.55),
+        (0.15, 0.30),
+        (0.15, 0.45),
+        (0.05, 0.35),
+        (0.06, 0.45),
+        (0.10, 0.35),
+        (0.04, 0.50),
+    )
+    for base_c, (eta_m, w_m) in zip(base_asym, micro_pairs):
+        cfg = dict(base_c)
+        cfg["eta_micro"] = eta_m
+        cfg["w_micro_obs"] = w_m
+        cfg["alpha_micro"] = 0.0
+        cfg["m_base"] = 0.0
+        dual_cfgs.append(cfg)
+    grids["tdan_dual_compartment"] = dual_cfgs
+    return grids
+
+
+def evaluate_dual_compartment_l1_out_of_sample_gain(traces: torch.Tensor) -> float:
+    """Anti-Tautology contract entrypoint for Task 18 Dual-Compartment Astrocyte L1 validation."""
+    if traces.ndim != 2 or traces.shape[1] < 2:
+        raise ValueError(f"Expected 2D traces [T, C>=2], got {tuple(traces.shape)}")
+    t_len = traces.shape[0]
+    split = t_len // 2
+    warmup = min(25, split // 4)
+
+    drive_raw = traces[:, 0]
+    target = traces[:, 1] if traces.shape[1] == 2 else traces[:, 1:].mean(dim=-1)
+    tr_std = float(drive_raw[:split].std()) + 1e-6
+    tr_base = float(torch.quantile(drive_raw[:split], 0.20))
+    drive = torch.clamp((drive_raw - tr_base) / tr_std, min=0.0, max=3.0)
+
+    y_tr = target[warmup:split]
+    y_te = target[split:]
+
+    def _fit_eval(sig: torch.Tensor) -> float:
+        sl, ic = _fit_ols_1d(sig[warmup:split], y_tr, positive_slope=True)
+        r2_te, _ = _r2_and_pearson(y_te, sl * sig[split:] + ic)
+        return r2_te
+
+    c_dual, _ = run_excitable_ca_population(drive, enable_refractory=True, eta_micro=0.10, w_micro_obs=0.35)
+    c_hnoref, _ = run_excitable_ca_population(drive, enable_refractory=False)
+    c_sym, _ = run_excitable_ca_1d(drive, enable_refractory=True)
+    c_noref, _ = run_excitable_ca_1d(drive, enable_refractory=False)
+    r2_dual = _fit_eval(c_dual)
+    base_r2s = (
+        0.0,
+        _fit_eval(c_hnoref),
+        _fit_eval(run_heterogeneous_static_ln(drive)),
+        _fit_eval(run_multi_timescale_linear_ema_bank(drive)),
+        _fit_eval(c_sym),
+        _fit_eval(c_noref),
+        _fit_eval(run_static_threshold_ln(drive, alpha_rise=0.25, alpha_decay=0.10, gain_nl=10.0, theta_nl=0.45)),
+        _fit_eval(run_linear_two_pole(drive, alpha_rise=0.25, alpha_decay=0.10, adapt_gain=0.35)),
+        _fit_eval(_run_linear_ema(drive, eta=DEFAULT_EMA_ETA)),
+    )
+    return max(0.0, r2_dual) - max(base_r2s)
+
+
+def run_duss2026_dual_compartment_l1_validation(
+    bundle_path: str = "data/neuro_l1/duss2026_astrocytes_compact.pt",
+    drive_mode: str = "opto_only",
+    conditions: Tuple[str, ...] = ("A", "B"),
+    target_fs: float = 1.0,
+    desens_mae_limit: float = 0.25,
+) -> Dict[str, Any]:
+    """Run Task 18 strictly causal Leave-One-Mouse-Out Dual-Compartment validation on Duss et al. (2026)."""
+    sessions = load_duss2026_astrocyte_sessions(
+        bundle_path=bundle_path,
+        drive_mode=drive_mode,
+        conditions=conditions,
+        target_fs=target_fs,
+    )
+    res = evaluate_multimodal_l1_cohort(
+        sessions,
+        model_grids=duss2026_dual_compartment_l1_grids(),
+        model_names=TASK18_MODEL_NAMES,
+        target_model="tdan_dual_compartment",
+        positive_slope=True,
+    )
+    res["drive_mode"] = drive_mode
+    res["conditions"] = tuple(conditions)
+    desens_mae = float(res.get("desensitization_mae_tdan_dual_compartment", float("inf")))
+    desens_ok = math.isfinite(desens_mae) and (desens_mae <= desens_mae_limit)
+    res["desens_mae_passed"] = desens_ok
+    return res
+
 
 

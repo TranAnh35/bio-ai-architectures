@@ -308,6 +308,10 @@ class TDANLayer(nn.Module):
         astro_k_inact: Optional[float | Sequence[float]] = None,
         astro_k_rec: Optional[float | Sequence[float]] = None,
         astro_profile: Optional[HeterogeneousAstrocyteProfile] = None,
+        astro_alpha_micro: float = 0.0,
+        astro_eta_micro: float | Sequence[float] = 0.15,
+        astro_m_base: float | Sequence[float] = 0.08,
+        astro_w_micro_obs: float = 0.0,
         ema_eta: float = 0.06,
         ema_kappa_gap_linear: float = 0.05,
         ema_eta_slow: Optional[float] = None,
@@ -411,6 +415,10 @@ class TDANLayer(nn.Module):
                 k_inact=astro_k_inact,
                 k_rec=astro_k_rec,
                 heterogeneous_profile=astro_profile,
+                alpha_micro=astro_alpha_micro,
+                eta_micro=astro_eta_micro,
+                m_base=astro_m_base,
+                w_micro_obs=astro_w_micro_obs,
             )
 
         total_branches = d_out * eff_branches
@@ -443,13 +451,15 @@ class TDANLayer(nn.Module):
         return gathered.view(bsz, self.dendrite.d_out, self.dendrite.num_branches)
 
     def current_psi(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-        """Return live astrocyte modulation `psi(c_a)` `[B, A]` (or exact `0` in `wo_eval_ca` during `eval()`)."""
+        """Return live astrocyte modulation `psi(c_a, [m_a])` `[B, A]` (or exact `0` in `wo_eval_ca` during `eval()`)."""
         if self.ablation == "wo_eval_ca" and not self.training:
             return torch.zeros(batch_size, self.num_astrocytes, device=device, dtype=dtype)
         ca = self.astrocyte.ca
         if ca.shape[0] != batch_size or ca.device != device or ca.dtype != dtype:
             self.reset_astrocyte(batch_size=batch_size, device=device, dtype=dtype)
             ca = self.astrocyte.ca
+        if getattr(self.astrocyte, "use_dual_compartment", False):
+            return self.astrocyte.modulation_gain(ca, m=self.astrocyte.micro)
         return self.astrocyte.modulation_gain(ca)
 
     def sense_microdomains(self, d_branch: torch.Tensor) -> torch.Tensor:
@@ -514,6 +524,10 @@ class TDANNet(nn.Module):
         astro_k_inact: Optional[float | Sequence[float]] = None,
         astro_k_rec: Optional[float | Sequence[float]] = None,
         astro_profile: Optional[HeterogeneousAstrocyteProfile] = None,
+        astro_alpha_micro: float = 0.0,
+        astro_eta_micro: float | Sequence[float] = 0.15,
+        astro_m_base: float | Sequence[float] = 0.08,
+        astro_w_micro_obs: float = 0.0,
         ema_eta: float = 0.06,
         ema_kappa_gap_linear: float = 0.05,
         ema_eta_slow: Optional[float] = None,
@@ -527,6 +541,9 @@ class TDANNet(nn.Module):
         sigma_wta: float = 0.25,
         eps_wta: float = 0.25,
         bias_metaplasticity: bool = False,
+        gamma_meta_mod: float = 0.0,
+        eta_homeo_mod: float = 0.0,
+        rho_target_mod: Optional[float] = None,
         seed: int = 0,
     ) -> None:
         super().__init__()
@@ -621,6 +638,10 @@ class TDANNet(nn.Module):
                     astro_k_inact=astro_k_inact,
                     astro_k_rec=astro_k_rec,
                     astro_profile=astro_profile,
+                    astro_alpha_micro=astro_alpha_micro,
+                    astro_eta_micro=astro_eta_micro,
+                    astro_m_base=astro_m_base,
+                    astro_w_micro_obs=astro_w_micro_obs,
                     ema_eta=ema_eta,
                     ema_kappa_gap_linear=ema_kappa_gap_linear,
                     ema_eta_slow=ema_eta_slow,
@@ -649,6 +670,9 @@ class TDANNet(nn.Module):
             c_cap=c_cap,
             struct_protect=struct_protect,
             bias_metaplasticity=bias_metaplasticity,
+            gamma_meta_mod=gamma_meta_mod,
+            eta_homeo_mod=eta_homeo_mod,
+            rho_target_mod=rho_target_mod,
             feedback_seed=seed * 97 + 13,
         )
 
@@ -668,6 +692,9 @@ class TDANNet(nn.Module):
             c_cap=float(overrides.get("c_cap", p.c_cap)),
             struct_protect=float(overrides.get("struct_protect", p.struct_protect)),
             bias_metaplasticity=bool(overrides.get("bias_metaplasticity", p.bias_metaplasticity)),
+            gamma_meta_mod=float(overrides.get("gamma_meta_mod", p.gamma_meta_mod)),
+            eta_homeo_mod=float(overrides.get("eta_homeo_mod", p.eta_homeo_mod)),
+            rho_target_mod=overrides.get("rho_target_mod", p.rho_target_mod),
             feedback_seed=int(overrides.get("feedback_seed", 1234)),
         )
 
@@ -914,13 +941,14 @@ class TDANNet(nn.Module):
         denom = n_val.clamp(min=1.0)
 
         # Snapshot astrocyte buffers before stepping so all-False padded tail steps are an exact no-op
-        prev_astro: List[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = []
+        prev_astro: List[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]] = []
         if update_astrocytes:
             for lyr in self.layers:
                 ca_prev = lyr.astrocyte.ca.clone()
                 ref_prev = lyr.astrocyte.ref.clone()
                 cf_prev = lyr.astrocyte.ca_fast.clone() if hasattr(lyr.astrocyte, "ca_fast") else None
-                prev_astro.append((ca_prev, ref_prev, cf_prev))
+                mi_prev = lyr.astrocyte.micro.clone() if hasattr(lyr.astrocyte, "micro") else None
+                prev_astro.append((ca_prev, ref_prev, cf_prev, mi_prev))
 
         out, ins, sts, psis, cas = self.forward_step(
             x, context_drive=context_drive, surprise=surprise, update_astrocytes=update_astrocytes
@@ -929,12 +957,14 @@ class TDANNet(nn.Module):
         if update_astrocytes:
             hv_bool = has_valid > 0.0
             for idx, lyr in enumerate(self.layers):
-                ca_prev, ref_prev, cf_prev = prev_astro[idx]
+                ca_prev, ref_prev, cf_prev, mi_prev = prev_astro[idx]
                 if lyr.astrocyte.ca.shape == ca_prev.shape:
                     lyr.astrocyte.ca.copy_(torch.where(hv_bool, lyr.astrocyte.ca, ca_prev))
                     lyr.astrocyte.ref.copy_(torch.where(hv_bool, lyr.astrocyte.ref, ref_prev))
                     if cf_prev is not None and hasattr(lyr.astrocyte, "ca_fast"):
                         lyr.astrocyte.ca_fast.copy_(torch.where(hv_bool, lyr.astrocyte.ca_fast, cf_prev))
+                    if mi_prev is not None and hasattr(lyr.astrocyte, "micro"):
+                        lyr.astrocyte.micro.copy_(torch.where(hv_bool, lyr.astrocyte.micro, mi_prev))
                     ca_prev_b = ca_prev.expand(bsz, self.num_astrocytes) if self.shared_batch_astrocyte else ca_prev
                     cas[idx] = torch.where(hv_bool, cas[idx], lyr.map_astro_to_branches(ca_prev_b))
 
@@ -1160,7 +1190,7 @@ class TDANNet(nn.Module):
         _ = seq_len  # Strictly O(1) in sequence length (zero BPTT activation tape!)
         weight_bytes = sum(p.numel() * p.element_size() for lyr in self.layers for p in lyr.dendrite.parameters())
         # Include ALL registered static buffers (dendrite buffers, branch_to_astro, and all static astrocyte buffers)
-        dynamic_astro_names = {"ca", "ref", "ca_fast"}
+        dynamic_astro_names = {"ca", "ref", "ca_fast", "micro"}
         buffer_bytes = 0
         for lyr in self.layers:
             for buf in lyr.dendrite.buffers():
@@ -1199,8 +1229,11 @@ class TDANNet(nn.Module):
             (
                 3
                 if (
-                    getattr(lyr.astrocyte, "ema_eta_slow", None) is not None
-                    and getattr(lyr.astrocyte, "ema_two_scale_mode", None) != "multi_scale"
+                    (
+                        getattr(lyr.astrocyte, "ema_eta_slow", None) is not None
+                        and getattr(lyr.astrocyte, "ema_two_scale_mode", None) != "multi_scale"
+                    )
+                    or getattr(lyr.astrocyte, "use_dual_compartment", False)
                 )
                 else 2
             )

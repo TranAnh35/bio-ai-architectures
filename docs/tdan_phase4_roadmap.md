@@ -54,8 +54,32 @@ Chạy chuẩn 5 seeds qua `notebooks/tdan_colab_runner.ipynb`, lưu theo timest
 
 | Task | Hạng mục | Hạ tầng chạy | Tiêu chí PASS cốt lõi | Trạng thái |
 | :---: | :--- | :---: | :--- | :---: |
-| **18** | Sửa 2 khuyết tật (Dual-Compartment + `W_mod` Meta) | Local + T4 | `float64 atol<=1e-8`, AST sạch, cải thiện định lượng so với `tdan-phase3`, không hồi quy B1–B4 | **PENDING** |
+| **18** | Sửa 2 khuyết tật (Dual-Compartment + `W_mod` Meta) | Local (RTX 3050) | `float64 atol<=1e-8`, AST sạch, cải thiện định lượng so với `tdan-phase3`, không hồi quy B1–B4 | **PASS (Gate 18 + ADR-009, Reviewer #2 PASS)** |
 | **19** | Fused Triton Kernel `[B, H, K, F]` | Colab Pro T4 | `atol<=1e-5`, `<= 0.30 ms/step`, mở khóa quy mô `100k–250k` params | **PENDING** |
 | **20** | Đấu trường sát thủ `100k–250k` (`SHD` + `CHB-MIT`) | Colab Pro T4 | 5 seeds, timestamped Drive `best_weights/` + `manifest.json`, Pareto 4 trục, Reviewer #2 PASS | **PENDING** |
 | **21** | Đối chứng toàn diện (`Seq/Perm-MNIST` + tái thẩm định 3 mỏ neo) | Colab Pro T4 | Chống cherry-picking, kiểm chứng mạng sâu 3–4 tầng, đối chiếu trực tiếp `tdan-phase3` | **PENDING** |
 | **22** | Lean 4 Định lý #7 & Bản thảo *NMI / Nature Comm. / PNAS* | Local | `lake build` PASS (`0 sorry / 0 axiom`), hình vẽ chuẩn tạp chí & bản thảo hoàn chỉnh | **PENDING** |
+
+---
+
+## 3. Nhật Ký Kết Quả Thực Nghiệm & Quyết Định Kiến Trúc (ADR) Giai Đoạn 4
+
+### Task 18 — Kết Quả Bác Bỏ Định Lượng (`outputs/task18_falsification.json`) & `ADR-009`
+- **Kiểm chứng Toán học & Kỹ thuật (`tests/test_tdan_dual_compartment.py`):**
+  - Differential `float64` (`atol <= 1e-8`) khớp 100% phương trình Dual-Compartment (`m_a` tách biệt rõ `c_a` dưới ngưỡng CICR, kích hoạt CICR trên ngưỡng).
+  - `W_mod` & `B_mod` Metaplasticity + Homeostatic Branch-Norm Scaling: `0.0` drift tuyệt đối khi $\Phi_{\text{cap}} = 0$, giới hạn chuẩn nhánh ổn định, khớp `float64` (`atol <= 1e-8`).
+  - `TDANFusedRunner` CUDA Graph parity: khớp số học `atol <= 1e-5` với eager và bất biến `data_ptr()` bao gồm buffer tĩnh `astro.micro`.
+  - Mạng sâu **4 tầng (`3` tầng ẩn + `1` tầng readout)** (`dims=[20, 28, 24, 20, 5]`): hội tụ `>= 90%` hoàn toàn cục bộ không Backprop/AdamW, `0.0%` dormant, góc căn chỉnh Kolen–Pollack tăng dương trên cả 3 tầng ẩn (`cos_after > cos_before` và `cos_after > 0`).
+- **Đối chiếu trực tiếp với `tdan-phase3` trên 3 điểm nghẽn:**
+  1. **Duss et al. (2026) (`16/16` phiên, 4 chuột, Leave-One-Mouse-Out, ngân sách đều 12 cấu hình/mô hình, Anti-Tautology `PASS` với `worst_null = -0.0022 <= 0.05`):**
+     - `opto_only`: `R²_sess` tăng `0.1742 -> 0.2170` (`+0.0428`, `p_R2_grp = 0.2463`), `r_sess` tăng `0.7745 -> 0.7865` (`+0.0120`), nhưng `DesMAE` tăng `0.2412 -> 0.3299` (vẫn thấp hơn nhiều so với 8 baseline `0.4623–0.5094`).
+     - `combined`: cải thiện cả 3 chỉ số so với `tdan_asymmetric_hetero` (`R²: 0.0625 -> 0.0837`, `r: 0.5559 -> 0.5843`, `DesMAE: 0.9371 -> 0.7291`), nhưng vẫn thấp hơn `linear_ema` (`0.2836 / 0.7377`) -> giữ nguyên Fidelity Grade **`L2`**.
+  2. **Sleep-EDF-20 Part A (`SC414..SC419`, 5 seeds, `10,761` params, chọn cấu hình zero-leak trên `SC410..SC413` -> khóa `dual_c3_slow_micro_balanced_meta`):**
+     - `TDAN_DualCompartment_AsymHetero`: **`MacroF1 = 0.6970 ± 0.0105`** so với `tdan-phase3` `TDAN_Asymmetric_Hetero` (`0.6784 ± 0.0120`) -> **tăng có ý nghĩa thống kê `+0.0186` (`paired p = 0.0128`, `Welch p = 0.0315`)**!
+     - **`N1` F1 tăng vọt `0.224 -> 0.289` (`+0.065`)**, gần chạm mức `2-Scale EMA` (`0.294`), xác nhận trực tiếp cơ chế khoang vi miền `m_a` cứu tín hiệu chuyển pha yếu `N1`.
+     - Biên lợi ích live eval-Ca trung bình đạt **`+0.0938`** (`0.6970` vs matched `wo_EvalCa = 0.6032 ± 0.0900`, `paired p = 0.0639` do phương sai lớn ở `wo_EvalCa`, `0.0%` dormant). Thu hẹp một nửa khoảng cách tới `2-Scale EMA` (`0.7155`, còn `-0.0185`, chủ yếu ở `REM: 0.704` vs `0.753`).
+  3. **Sleep-EDF-20 Part B Continual 4-Block Spectral-Shift (`19` bệnh nhân, 0 replay, 5 seeds):**
+     - Trung bình nhóm đảo chiều từ đảo ngược (`ADR-007`: `0.6012 < 0.6092`) sang dương **`0.5973 ± 0.0114 > wo_EvalCa 0.5708 ± 0.0576`** (`+0.0265`, quên `0.0078` vs `0.0324`), nhưng **KHÔNG có ý nghĩa thống kê** (`3/5` seeds dương, `2/5` seeds vẫn đảo ngược, `paired p ≈ 0.37`) và chủ yếu do phụ thuộc mạnh hơn vào $\psi$ lúc đánh giá khiến `wo_EvalCa` dao động (`std = 0.0576`), **không** đến từ việc tăng `FinalAvgF1` của `Full` (`0.5973` vs `TDAN_Asymmetric_Hetero 0.6012`, `paired p = 0.5250`; vs `2-Scale EMA 0.6094`).
+- **`ADR-009` (Ghi nhận trung thực giới hạn còn lại sau Task 18):**
+  - Dual-Compartment + `W_mod` Metaplasticity mang lại **cải thiện thực chất có ý nghĩa thống kê trên Sleep-EDF Part A** (`+0.0186 MacroF1 / paired p = 0.0128`, `+0.065 N1`) và cải thiện nhất quán `R²`/`r` trên `Duss 2026` (`opto_only` & `combined`).
+  - Đồng thời ghi nhận trung thực 4 giới hạn không che giấu: (i) trên `Duss opto_only`, trộn tuyến tính `w_micro_obs` làm tăng `DesMAE` lên `0.3299 > 0.25` (đánh đổi giữa nhạy kích thích yếu và độ chai xung quang học); (ii) trên `Sleep-EDF Part A` quy mô nhỏ `10,761` params (`~10.8k`), `TDAN_DualCompartment_AsymHetero` (`0.6970`) vẫn kém `2-Scale EMA` (`0.7155`) `-0.0185`; (iii) trên `Part B`, `FinalAvgF1` (`0.5973`) không cải thiện so với `Asymmetric_Hetero` (`0.6012`) và hiệu ứng đảo chiều `Full > wo_EvalCa` mới chỉ đạt ở mức trung bình (`3/5` seeds, `paired p ≈ 0.37`); (iv) nút thắt tốc độ kernel & quy mô tham số `100k–250k` sẽ được giải quyết ở Task 19–20 trên Colab Pro T4.
