@@ -22,6 +22,13 @@ from .models import (
     build_matched_sleep_baselines,
     warmup_cuda_baselines,
 )
+from .scaled_models import (
+    ScaledDenseMLP,
+    ScaledEPropRSNN,
+    ScaledGRU,
+    build_matched_scaled_baselines,
+    match_scaled_width,
+)
 
 __all__ = [
     "CBPBaseline",
@@ -32,6 +39,9 @@ __all__ = [
     "EWCMLPBaseline",
     "FastWeightsFiLMBaseline",
     "FastWeightsFiLMClassifierBaseline",
+    "ScaledDenseMLP",
+    "ScaledEPropRSNN",
+    "ScaledGRU",
     "SmallGRUBaseline",
     "SmallGRUClassifierBaseline",
     "SoftMoEBaseline",
@@ -40,6 +50,8 @@ __all__ = [
     "build_matched_ecg_baselines",
     "build_matched_ecg_mlp",
     "build_matched_plasticity_baselines",
+    "build_matched_scaled_baselines",
     "build_matched_sleep_baselines",
+    "match_scaled_width",
     "warmup_cuda_baselines",
 ]
