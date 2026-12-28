@@ -141,10 +141,18 @@ class LinearEMAAstrocyte(nn.Module):
     ) -> AstrocyteState:
         dev = self.ca.device if device is None else device
         dtp = self.ca.dtype if dtype is None else dtype
-        self.ca = torch.zeros(batch_size, self.num_astrocytes, device=dev, dtype=dtp)
-        self.ca_fast = torch.zeros(batch_size, self.num_astrocytes, device=dev, dtype=dtp)
-        self.ref = torch.zeros(batch_size, self.num_astrocytes, device=dev, dtype=dtp)
-        return AstrocyteState(c=self.ca, r=self.ref, mod_gain=self.modulation_gain(self.ca))
+        target_shape = (batch_size, self.num_astrocytes)
+        if self.ca.shape == target_shape and self.ca.device == dev and self.ca.dtype == dtp:
+            self.ca.zero_()
+            self.ca_fast.zero_()
+            self.ref.zero_()
+        else:
+            self.ca = torch.zeros(batch_size, self.num_astrocytes, device=dev, dtype=dtp)
+            self.ca_fast = torch.zeros(batch_size, self.num_astrocytes, device=dev, dtype=dtp)
+            self.ref = torch.zeros(batch_size, self.num_astrocytes, device=dev, dtype=dtp)
+        c_snap = self.ca.clone()
+        r_snap = self.ref.clone()
+        return AstrocyteState(c=c_snap, r=r_snap, mod_gain=self.modulation_gain(c_snap))
 
     def modulation_gain(self, c: torch.Tensor) -> torch.Tensor:
         return torch.tanh(self.alpha_mod * torch.clamp(c - self.c_base, min=0.0))
@@ -165,9 +173,10 @@ class LinearEMAAstrocyte(nn.Module):
             c_next = (1.0 - self.eta) * self.ca + self.eta * drive
             if self.kappa_gap_linear > 0.0 and self.num_astrocytes > 1:
                 lap = self.laplacian.to(device=micro_input.device, dtype=micro_input.dtype)
-                c_next = c_next - self.kappa_gap_linear * (self.ca @ lap.t())
-            self.ca = torch.clamp(c_next, min=0.0, max=1.0).detach()
-            return AstrocyteState(c=self.ca, r=self.ref, mod_gain=self.modulation_gain(self.ca))
+                c_next = c_next - self.kappa_gap_linear * (self.ca.unsqueeze(-1) * lap.unsqueeze(0)).sum(dim=1)
+            c_out = torch.clamp(c_next, min=0.0, max=1.0).detach()
+            self.ca.copy_(c_out)
+            return AstrocyteState(c=c_out, r=self.ref.clone(), mod_gain=self.modulation_gain(c_out))
 
         if self.ema_two_scale_mode == "multi_scale":
             if micro_input.dtype == torch.float64:
@@ -177,24 +186,28 @@ class LinearEMAAstrocyte(nn.Module):
             c_next = (1.0 - ev) * self.ca + ev * drive
             if self.kappa_gap_linear > 0.0 and self.num_astrocytes > 1:
                 lap = self.laplacian.to(device=micro_input.device, dtype=micro_input.dtype)
-                c_next = c_next - self.kappa_gap_linear * (self.ca @ lap.t())
-            self.ca = torch.clamp(c_next, min=0.0, max=1.0).detach()
-            return AstrocyteState(c=self.ca, r=self.ref, mod_gain=self.modulation_gain(self.ca))
+                c_next = c_next - self.kappa_gap_linear * (self.ca.unsqueeze(-1) * lap.unsqueeze(0)).sum(dim=1)
+            c_out = torch.clamp(c_next, min=0.0, max=1.0).detach()
+            self.ca.copy_(c_out)
+            return AstrocyteState(c=c_out, r=self.ref.clone(), mod_gain=self.modulation_gain(c_out))
 
         c_fast_next = (1.0 - self.eta) * self.ca_fast + self.eta * drive
         c_slow_next = (1.0 - self.ema_eta_slow) * self.ref + self.ema_eta_slow * drive
         if self.kappa_gap_linear > 0.0 and self.num_astrocytes > 1:
             lap = self.laplacian.to(device=micro_input.device, dtype=micro_input.dtype)
-            c_fast_next = c_fast_next - self.kappa_gap_linear * (self.ca_fast @ lap.t())
-            c_slow_next = c_slow_next - self.kappa_gap_linear * (self.ref @ lap.t())
-        self.ca_fast = torch.clamp(c_fast_next, min=0.0, max=1.0).detach()
-        self.ref = torch.clamp(c_slow_next, min=0.0, max=1.0).detach()
+            c_fast_next = c_fast_next - self.kappa_gap_linear * (self.ca_fast.unsqueeze(-1) * lap.unsqueeze(0)).sum(dim=1)
+            c_slow_next = c_slow_next - self.kappa_gap_linear * (self.ref.unsqueeze(-1) * lap.unsqueeze(0)).sum(dim=1)
+        cf_out = torch.clamp(c_fast_next, min=0.0, max=1.0).detach()
+        ref_out = torch.clamp(c_slow_next, min=0.0, max=1.0).detach()
+        self.ca_fast.copy_(cf_out)
+        self.ref.copy_(ref_out)
         if self.ema_two_scale_mode == "dual_bank":
             sm = self.slow_mask.to(device=micro_input.device).unsqueeze(0)
-            self.ca = torch.where(sm, self.ref, self.ca_fast).detach()
+            c_out = torch.where(sm, ref_out, cf_out).detach()
         else:
-            self.ca = torch.clamp(self.ca_fast - self.ema_adapt_alpha * self.ref, min=0.0, max=1.0).detach()
-        return AstrocyteState(c=self.ca, r=self.ref, mod_gain=self.modulation_gain(self.ca))
+            c_out = torch.clamp(cf_out - self.ema_adapt_alpha * ref_out, min=0.0, max=1.0).detach()
+        self.ca.copy_(c_out)
+        return AstrocyteState(c=c_out, r=ref_out, mod_gain=self.modulation_gain(c_out))
 
 
 class MonotoneDendriticLayer(DendriticLayer):
@@ -409,6 +422,10 @@ class TDANLayer(nn.Module):
         else:
             b2a = (torch.arange(total_branches, dtype=torch.int64) % num_astrocytes).to(dtype=torch.int32)
         self.register_buffer("branch_to_astro", b2a)
+        # Precomputed exact integer territory counts (exact in both fp32 and fp64!)
+        counts_t = torch.zeros(num_astrocytes, dtype=torch.float32)
+        counts_t.scatter_add_(0, b2a.long(), torch.ones(total_branches, dtype=torch.float32))
+        self.register_buffer("territory_counts", torch.clamp(counts_t, min=1.0).unsqueeze(0), persistent=False)
 
     def reset_astrocyte(
         self,
@@ -442,10 +459,8 @@ class TDANLayer(nn.Module):
         flat_act = act.reshape(bsz, -1)
         idx = self.branch_to_astro.to(device=d_branch.device, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
         sums = flat_act.new_zeros(bsz, self.num_astrocytes)
-        counts = flat_act.new_zeros(bsz, self.num_astrocytes)
         sums.scatter_add_(dim=1, index=idx, src=flat_act)
-        counts.scatter_add_(dim=1, index=idx, src=torch.ones_like(flat_act))
-        return sums / torch.clamp(counts, min=1.0)
+        return sums / self.territory_counts.to(device=d_branch.device, dtype=d_branch.dtype)
 
     def step_astrocyte(
         self,
@@ -853,6 +868,95 @@ class TDANNet(nn.Module):
                     e_bs.append(None)
             self._consolidate_film_layers(ca_hk_list, e_gs, e_bs, use_ca_gating=use_ca_gating)
         return out
+
+    @torch.no_grad()
+    def learn_step_masked(
+        self,
+        x: torch.Tensor,
+        target: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
+        context_drive: Optional[torch.Tensor] = None,
+        surprise: Optional[torch.Tensor] = None,
+        use_ca_gating: bool = True,
+        update_astrocytes: bool = True,
+        rewirer: Optional[object] = None,
+    ) -> tuple[torch.Tensor, List[torch.Tensor]]:
+        """100% branchless, static-shape, CUDA-Graph-safe online 3-factor learning step with optional `valid_mask`.
+
+        When `valid_mask` (`[B]`) has any valid entries, computes the exact valid-weighted update
+        (matching `sleep_staging.py` bit-for-bit without host-sync `float(mt.sum())`). When all entries
+        are False (`has_valid == 0`), performs an exact in-place no-op on weights, traces, astrocytes,
+        and `rewirer.observe(...)` so padded chunk tails cause zero drift.
+        """
+        if self.ablation == "wo_tripartite_synapse":
+            raise NotImplementedError(
+                "learn_step_masked() does not support ablation='wo_tripartite_synapse'; use learn_step()."
+            )
+        bsz = x.shape[0]
+        dev, dtp = x.device, x.dtype
+
+        if valid_mask is None:
+            out, ins, sts, psis, cas = self.forward_step(
+                x, context_drive=context_drive, surprise=surprise, update_astrocytes=update_astrocytes
+            )
+            _, dvs, das = self.plasticity.compute_apical_local_errors(self.dendrite_layers, sts, target=target)
+            self.plasticity.update_traces(self.dendrite_layers, ins, sts, dvs, das)
+            ca_arg = [c.mean(dim=0).unsqueeze(-1) for c in cas] if use_ca_gating else None
+            psi_arg = [p.mean(dim=0).unsqueeze(-1) for p in psis]
+            self.plasticity.consolidate_with_ca(self.dendrite_layers, ca_states=ca_arg, psi_states=psi_arg)
+            if rewirer is not None:
+                rewirer.observe(self, ins, sts, valid_mask=None)  # type: ignore[attr-defined]
+            return out, cas
+
+        mt_f = valid_mask.to(device=dev, dtype=dtp)  # [B]
+        n_val = mt_f.sum()
+        has_valid = (n_val > 0.0).to(dtype=dtp)  # scalar 0.0 or 1.0 (zero host sync!)
+        denom = n_val.clamp(min=1.0)
+
+        # Snapshot astrocyte buffers before stepping so all-False padded tail steps are an exact no-op
+        prev_astro: List[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = []
+        if update_astrocytes:
+            for lyr in self.layers:
+                ca_prev = lyr.astrocyte.ca.clone()
+                ref_prev = lyr.astrocyte.ref.clone()
+                cf_prev = lyr.astrocyte.ca_fast.clone() if hasattr(lyr.astrocyte, "ca_fast") else None
+                prev_astro.append((ca_prev, ref_prev, cf_prev))
+
+        out, ins, sts, psis, cas = self.forward_step(
+            x, context_drive=context_drive, surprise=surprise, update_astrocytes=update_astrocytes
+        )
+
+        if update_astrocytes:
+            hv_bool = has_valid > 0.0
+            for idx, lyr in enumerate(self.layers):
+                ca_prev, ref_prev, cf_prev = prev_astro[idx]
+                if lyr.astrocyte.ca.shape == ca_prev.shape:
+                    lyr.astrocyte.ca.copy_(torch.where(hv_bool, lyr.astrocyte.ca, ca_prev))
+                    lyr.astrocyte.ref.copy_(torch.where(hv_bool, lyr.astrocyte.ref, ref_prev))
+                    if cf_prev is not None and hasattr(lyr.astrocyte, "ca_fast"):
+                        lyr.astrocyte.ca_fast.copy_(torch.where(hv_bool, lyr.astrocyte.ca_fast, cf_prev))
+                    ca_prev_b = ca_prev.expand(bsz, self.num_astrocytes) if self.shared_batch_astrocyte else ca_prev
+                    cas[idx] = torch.where(hv_bool, cas[idx], lyr.map_astro_to_branches(ca_prev_b))
+
+        _, dvs, das = self.plasticity.compute_apical_local_errors(self.dendrite_layers, sts, target=target)
+        m_scale = (float(bsz) * has_valid / denom) * mt_f
+        dvs_m = [dv * m_scale.unsqueeze(-1) for dv in dvs]
+        das_m = [da * m_scale.view(bsz, 1, 1) for da in das]
+        self.plasticity.update_traces(self.dendrite_layers, ins, sts, dvs_m, das_m, step_gate=has_valid)
+
+        m_w = (mt_f * has_valid / denom).view(bsz, 1, 1)
+        if use_ca_gating:
+            ca_arg_m: Optional[List[torch.Tensor]] = [(c * m_w).sum(dim=0).unsqueeze(-1) for c in cas]
+        else:
+            ca_arg_m = [
+                has_valid.view(1, 1, 1).expand(lyr.dendrite.d_out, lyr.dendrite.num_branches, 1)
+                for lyr in self.layers
+            ]
+        psi_arg_m = [(p * m_w).sum(dim=0).unsqueeze(-1) for p in psis]
+        self.plasticity.consolidate_with_ca(self.dendrite_layers, ca_states=ca_arg_m, psi_states=psi_arg_m)
+        if rewirer is not None:
+            rewirer.observe(self, ins, sts, valid_mask=valid_mask)  # type: ignore[attr-defined]
+        return out, cas
 
     @torch.no_grad()
     def tag_eligibility(

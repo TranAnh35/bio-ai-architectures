@@ -190,8 +190,39 @@ class ThreeFactorSynapticPlasticity(nn.Module):
 
     @torch.no_grad()
     def reset_traces(self, layers: Sequence[DendriticLayer]) -> None:
-        """Zero all Early-LTP synaptic eligibility traces across the stack."""
+        """Zero all Early-LTP synaptic eligibility traces across the stack (in-place when shapes match)."""
         self._validate_layers(layers)
+        if len(self._traces) == len(layers):
+            all_match = True
+            for idx, lyr in enumerate(layers):
+                tr = self._traces[idx]
+                if (
+                    tr.e_struct.shape != lyr.W.shape
+                    or tr.e_struct.device != lyr.W.device
+                    or tr.e_struct.dtype != lyr.W.dtype
+                ):
+                    all_match = False
+                    break
+                if (lyr.W_mod is not None) != (tr.e_mod is not None):
+                    all_match = False
+                    break
+                if (lyr.b_branch is not None) != (tr.e_b_branch is not None):
+                    all_match = False
+                    break
+                if (lyr.b_soma is not None) != (tr.e_b_soma is not None):
+                    all_match = False
+                    break
+            if all_match:
+                for tr in self._traces:
+                    tr.e_struct.zero_()
+                    if tr.e_mod is not None:
+                        tr.e_mod.zero_()
+                    if tr.e_b_branch is not None:
+                        tr.e_b_branch.zero_()
+                    if tr.e_b_soma is not None:
+                        tr.e_b_soma.zero_()
+                return
+
         traces: List[LayerPlasticityTrace] = []
         for lyr in layers:
             e_struct = torch.zeros_like(lyr.W)
@@ -341,59 +372,115 @@ class ThreeFactorSynapticPlasticity(nn.Module):
         basal_states: Sequence[BasalState],
         delta_vs: Sequence[torch.Tensor],
         delta_as: Sequence[torch.Tensor],
+        step_gate: Optional[torch.Tensor] = None,
     ) -> List[LayerPlasticityTrace]:
-        """Update Early-LTP eligibility traces `(e_struct, e_mod, e_b_branch, e_b_soma)` with decay `1 - lambda_e`."""
+        """Update Early-LTP eligibility traces in-place `(e_struct, e_mod, e_b_branch, e_b_soma)`."""
         self._validate_layers(layers)
-        keep = 1.0 - self.lambda_e
-        new_traces: List[LayerPlasticityTrace] = []
+        keep_scalar = 1.0 - self.lambda_e
 
         for idx, lyr in enumerate(layers):
             prev = self._traces[idx]
-            x_b = lyr._gather_branch_inputs(layer_inputs[idx])  # [B, H, K, F]
+            st_l = basal_states[idx]
+            x_b = st_l.x_branch if st_l.x_branch is not None else lyr._gather_branch_inputs(layer_inputs[idx])  # [B, H, K, F]
             da = delta_as[idx]  # [B, H, K]
             dv = delta_vs[idx]  # [B, H]
 
             inst_struct = (da.unsqueeze(-1) * x_b).mean(dim=0)  # [H, K, F]
-            e_struct = keep * prev.e_struct.to(device=inst_struct.device, dtype=inst_struct.dtype) + inst_struct
+            keep: float | torch.Tensor = (
+                keep_scalar
+                if step_gate is None
+                else (1.0 - self.lambda_e * step_gate.to(device=inst_struct.device, dtype=inst_struct.dtype))
+            )
+            gate_t: Optional[torch.Tensor] = (
+                None if step_gate is None else step_gate.to(device=inst_struct.device, dtype=inst_struct.dtype)
+            )
+            if gate_t is not None:
+                inst_struct = inst_struct * gate_t
 
-            e_mod: Optional[torch.Tensor] = None
+            rebind = False
+            if (
+                prev.e_struct.device == inst_struct.device
+                and prev.e_struct.dtype == inst_struct.dtype
+                and prev.e_struct.shape == inst_struct.shape
+            ):
+                prev.e_struct.mul_(keep).add_(inst_struct)
+                e_struct = prev.e_struct
+            else:
+                e_struct = keep * prev.e_struct.to(device=inst_struct.device, dtype=inst_struct.dtype) + inst_struct
+                rebind = True
+
+            e_mod: Optional[torch.Tensor] = prev.e_mod
             if lyr.W_mod is not None and prev.e_mod is not None:
-                prev_m = prev.e_mod.to(device=inst_struct.device, dtype=inst_struct.dtype)
-                if basal_states[idx].psi is not None:
-                    inst_mod = ((da * basal_states[idx].psi).unsqueeze(-1) * x_b).mean(dim=0)
-                    e_mod = keep * prev_m + inst_mod
+                if st_l.psi is not None:
+                    inst_mod = ((da * st_l.psi).unsqueeze(-1) * x_b).mean(dim=0)
+                    if gate_t is not None:
+                        inst_mod = inst_mod * gate_t
+                    if (
+                        prev.e_mod.device == inst_mod.device
+                        and prev.e_mod.dtype == inst_mod.dtype
+                        and prev.e_mod.shape == inst_mod.shape
+                    ):
+                        prev.e_mod.mul_(keep).add_(inst_mod)
+                    else:
+                        e_mod = keep * prev.e_mod.to(device=inst_mod.device, dtype=inst_mod.dtype) + inst_mod
+                        rebind = True
                 else:
-                    e_mod = keep * prev_m
+                    if prev.e_mod.device == inst_struct.device and prev.e_mod.dtype == inst_struct.dtype:
+                        prev.e_mod.mul_(keep)
+                    else:
+                        e_mod = keep * prev.e_mod.to(device=inst_struct.device, dtype=inst_struct.dtype)
+                        rebind = True
 
-            e_bb: Optional[torch.Tensor] = None
+            e_bb: Optional[torch.Tensor] = prev.e_b_branch
             if lyr.b_branch is not None and prev.e_b_branch is not None:
-                e_bb = keep * prev.e_b_branch.to(device=da.device, dtype=da.dtype) + da.mean(dim=0)
+                inst_bb = da.mean(dim=0)
+                if gate_t is not None:
+                    inst_bb = inst_bb * gate_t
+                if (
+                    prev.e_b_branch.device == inst_bb.device
+                    and prev.e_b_branch.dtype == inst_bb.dtype
+                    and prev.e_b_branch.shape == inst_bb.shape
+                ):
+                    prev.e_b_branch.mul_(keep).add_(inst_bb)
+                else:
+                    e_bb = keep * prev.e_b_branch.to(device=inst_bb.device, dtype=inst_bb.dtype) + inst_bb
+                    rebind = True
 
-            e_bs: Optional[torch.Tensor] = None
+            e_bs: Optional[torch.Tensor] = prev.e_b_soma
             if lyr.b_soma is not None and prev.e_b_soma is not None:
-                e_bs = keep * prev.e_b_soma.to(device=dv.device, dtype=dv.dtype) + dv.mean(dim=0)
+                inst_bs = dv.mean(dim=0)
+                if gate_t is not None:
+                    inst_bs = inst_bs * gate_t
+                if (
+                    prev.e_b_soma.device == inst_bs.device
+                    and prev.e_b_soma.dtype == inst_bs.dtype
+                    and prev.e_b_soma.shape == inst_bs.shape
+                ):
+                    prev.e_b_soma.mul_(keep).add_(inst_bs)
+                else:
+                    e_bs = keep * prev.e_b_soma.to(device=inst_bs.device, dtype=inst_bs.dtype) + inst_bs
+                    rebind = True
 
-            new_traces.append(LayerPlasticityTrace(e_struct=e_struct, e_mod=e_mod, e_b_branch=e_bb, e_b_soma=e_bs))
+            if rebind:
+                self._traces[idx] = LayerPlasticityTrace(
+                    e_struct=e_struct, e_mod=e_mod, e_b_branch=e_bb, e_b_soma=e_bs
+                )
 
-        self._traces = new_traces
-        return new_traces
+        return self._traces
 
     @torch.no_grad()
     def decay_traces_only(self) -> List[LayerPlasticityTrace]:
-        """Decay Early-LTP eligibility traces during silent delay steps (no new apical error)."""
+        """Decay Early-LTP eligibility traces in-place during silent delay steps (no new apical error)."""
         keep = 1.0 - self.lambda_e
-        decayed: List[LayerPlasticityTrace] = []
         for tr in self._traces:
-            decayed.append(
-                LayerPlasticityTrace(
-                    e_struct=keep * tr.e_struct,
-                    e_mod=None if tr.e_mod is None else keep * tr.e_mod,
-                    e_b_branch=None if tr.e_b_branch is None else keep * tr.e_b_branch,
-                    e_b_soma=None if tr.e_b_soma is None else keep * tr.e_b_soma,
-                )
-            )
-        self._traces = decayed
-        return decayed
+            tr.e_struct.mul_(keep)
+            if tr.e_mod is not None:
+                tr.e_mod.mul_(keep)
+            if tr.e_b_branch is not None:
+                tr.e_b_branch.mul_(keep)
+            if tr.e_b_soma is not None:
+                tr.e_b_soma.mul_(keep)
+        return self._traces
 
     @torch.no_grad()
     def consolidate_with_ca(

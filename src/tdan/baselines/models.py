@@ -499,10 +499,16 @@ class EPropRSNNClassifierBaseline(nn.Module):
 
     def reset_state(self, batch_size: int = 1) -> None:
         dev, dtp = self.W_in.device, self.W_in.dtype
-        self.h_state = torch.zeros(batch_size, self.d_hidden, device=dev, dtype=dtp)
-        self.e_in = torch.zeros(batch_size, self.d_hidden, self.d_in, device=dev, dtype=dtp)
-        self.e_rec = torch.zeros(batch_size, self.d_hidden, self.d_hidden, device=dev, dtype=dtp)
-        self.e_b = torch.zeros(batch_size, self.d_hidden, device=dev, dtype=dtp)
+        if self.h_state.shape == (batch_size, self.d_hidden) and self.h_state.device == dev and self.h_state.dtype == dtp:
+            self.h_state.zero_()
+            self.e_in.zero_()
+            self.e_rec.zero_()
+            self.e_b.zero_()
+        else:
+            self.h_state = torch.zeros(batch_size, self.d_hidden, device=dev, dtype=dtp)
+            self.e_in = torch.zeros(batch_size, self.d_hidden, self.d_in, device=dev, dtype=dtp)
+            self.e_rec = torch.zeros(batch_size, self.d_hidden, self.d_hidden, device=dev, dtype=dtp)
+            self.e_b = torch.zeros(batch_size, self.d_hidden, device=dev, dtype=dtp)
 
     @torch.no_grad()
     def _step_eprop(self, x_t: torch.Tensor) -> torch.Tensor:
@@ -515,11 +521,11 @@ class EPropRSNNClassifierBaseline(nn.Module):
         psi_h = (1.0 - self.alpha) * (1.0 - act * act)
         h_next = self.alpha * h_prev + (1.0 - self.alpha) * act
 
-        self.e_in = self.alpha * self.e_in + psi_h.unsqueeze(-1) * x_t.unsqueeze(1)
-        self.e_rec = self.alpha * self.e_rec + psi_h.unsqueeze(-1) * h_prev.unsqueeze(1)
-        self.e_b = self.alpha * self.e_b + psi_h
-        self.h_state = h_next
-        return F.linear(h_next, self.W_out, self.b_out)
+        self.e_in.mul_(self.alpha).add_(psi_h.unsqueeze(-1) * x_t.unsqueeze(1))
+        self.e_rec.mul_(self.alpha).add_(psi_h.unsqueeze(-1) * h_prev.unsqueeze(1))
+        self.e_b.mul_(self.alpha).add_(psi_h)
+        self.h_state.copy_(h_next)
+        return F.linear(self.h_state, self.W_out, self.b_out)
 
     @torch.no_grad()
     def learn_step(self, x_t: torch.Tensor, class_idx: torch.Tensor) -> torch.Tensor:

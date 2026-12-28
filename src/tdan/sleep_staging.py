@@ -1228,9 +1228,6 @@ def run_sleep_edf_benchmark(
                         mdl.reset_state(batch_size=bsz, reset_traces=True)
                         for t in range(t_eff):
                             mt = mb[:, t]
-                            n_val = float(mt.sum())
-                            if n_val <= 0.0:
-                                continue
                             total_steps += 1
                             optimizer_steps += 1
                             if is_wta:
@@ -1238,25 +1235,17 @@ def run_sleep_edf_benchmark(
                             else:
                                 yv = torch.full((bsz, n_cls), -0.20, device=dev, dtype=xb.dtype)
                                 yv.scatter_(1, yb[:, t].unsqueeze(-1), 0.80)
-                            _, ins, sts, psis, cas = mdl.forward_step(xb[:, t, :], update_astrocytes=True)
-                            _, dvs, das = mdl.plasticity.compute_apical_local_errors(
-                                mdl.dendrite_layers, sts, target=yv
+                            _, cas = mdl.learn_step_masked(
+                                xb[:, t, :],
+                                yv,
+                                valid_mask=mt,
+                                use_ca_gating=True,
+                                update_astrocytes=True,
+                                rewirer=rew,
                             )
-                            # Exact valid-epoch masking so end-padded nights contribute zero gradient/drift
-                            m_scale = (float(bsz) / n_val) * mt.to(dtype=xb.dtype)
-                            dvs_m = [dv * m_scale.unsqueeze(-1) for dv in dvs]
-                            das_m = [da * m_scale.view(bsz, 1, 1) for da in das]
-                            mdl.plasticity.update_traces(mdl.dendrite_layers, ins, sts, dvs_m, das_m)
-                            m_w = mt.to(dtype=xb.dtype).view(bsz, 1, 1) / n_val
-                            ca_arg = [(c * m_w).sum(dim=0).unsqueeze(-1) for c in cas]
-                            psi_arg = [(p * m_w).sum(dim=0).unsqueeze(-1) for p in psis]
-                            mdl.plasticity.consolidate_with_ca(
-                                mdl.dendrite_layers, ca_states=ca_arg, psi_states=psi_arg
-                            )
-                            if rew is not None:
-                                rew.observe(mdl, ins, sts, valid_mask=mt)
-                                if total_steps % megf10_rewire_stride == 0:
-                                    rew.rewire_step(mdl, ca_states=[c[mt] for c in cas])
+                            if rew is not None and total_steps % megf10_rewire_stride == 0:
+                                ca_rw = [c[mt] for c in cas] if bool(mt.any()) else None
+                                rew.rewire_step(mdl, ca_states=ca_rw)
                     elif name in ("SmallGRU_T64", "SmallGRU_T128", "SmallGRU_T128_4e3"):
                         c_len = 64 if name == "SmallGRU_T64" else 128
                         h_carry: Optional[torch.Tensor] = None
@@ -2254,29 +2243,19 @@ def run_sleep_continual_spectral_drift(
                         mdl.reset_state(batch_size=bsz, reset_traces=True)
                         for t in range(t_eff):
                             mt = mb[:, t]
-                            n_val = float(mt.sum())
-                            if n_val <= 0.0:
-                                continue
                             total_steps += 1
                             yv = _make_one_hot_targets(yb[:, t], n_cls=n_cls, dtype=xb.dtype)
-                            _, ins, sts, psis, cas = mdl.forward_step(xb[:, t, :], update_astrocytes=True)
-                            _, dvs, das = mdl.plasticity.compute_apical_local_errors(
-                                mdl.dendrite_layers, sts, target=yv
+                            _, cas = mdl.learn_step_masked(
+                                xb[:, t, :],
+                                yv,
+                                valid_mask=mt,
+                                use_ca_gating=True,
+                                update_astrocytes=True,
+                                rewirer=rew,
                             )
-                            m_scale = (float(bsz) / n_val) * mt.to(dtype=xb.dtype)
-                            dvs_m = [dv * m_scale.unsqueeze(-1) for dv in dvs]
-                            das_m = [da * m_scale.view(bsz, 1, 1) for da in das]
-                            mdl.plasticity.update_traces(mdl.dendrite_layers, ins, sts, dvs_m, das_m)
-                            m_w = mt.to(dtype=xb.dtype).view(bsz, 1, 1) / n_val
-                            ca_arg = [(c * m_w).sum(dim=0).unsqueeze(-1) for c in cas]
-                            psi_arg = [(p * m_w).sum(dim=0).unsqueeze(-1) for p in psis]
-                            mdl.plasticity.consolidate_with_ca(
-                                mdl.dendrite_layers, ca_states=ca_arg, psi_states=psi_arg
-                            )
-                            if rew is not None:
-                                rew.observe(mdl, ins, sts, valid_mask=mt)
-                                if total_steps % megf10_rewire_stride == 0:
-                                    rew.rewire_step(mdl, ca_states=[c[mt] for c in cas])
+                            if rew is not None and total_steps % megf10_rewire_stride == 0:
+                                ca_rw = [c[mt] for c in cas] if bool(mt.any()) else None
+                                rew.rewire_step(mdl, ca_states=ca_rw)
                     elif name in ("SmallGRU_T64", "SmallGRU_T128", "SmallGRU_T128_4e3"):
                         c_len = 64 if name == "SmallGRU_T64" else 128
                         h_carry: Optional[torch.Tensor] = None

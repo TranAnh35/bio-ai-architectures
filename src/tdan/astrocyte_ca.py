@@ -551,11 +551,12 @@ class ExcitableAstrocyteSyncytium(nn.Module):
         # 2. Suprathreshold Calcium-Induced Calcium Release gated by IP3R2 availability (1 - r)
         cicr_inflow = (1.0 - r_pos) * self.cicr_gate(drive)
 
-        # 3. Sparse Connexin-43 gap-junction diffusion: -kappa_gap * (c @ L^T), L is symmetric
+        # 3. Sparse Connexin-43 gap-junction diffusion: -kappa_gap * (c @ L^T), L is symmetric.
+        # Elementwise reduction avoids allocating an 8.1 MB cuBLAS workspace per CUDA capture stream for tiny A!
         lap = self.laplacian
         if lap.device != c_pos.device or lap.dtype != c_pos.dtype:
             lap = lap.to(device=c_pos.device, dtype=c_pos.dtype)
-        diffusion = self.kappa_gap * (c_pos @ lap)
+        diffusion = self.kappa_gap * (c_pos.unsqueeze(-1) * lap.unsqueeze(0)).sum(dim=1)
 
         c_next = torch.clamp(c_pos + self.dt * (-serca_sink + cicr_inflow - diffusion), min=0.0, max=1.0)
         r_raw = self.refractory_step_raw(c_pos, r_pos)

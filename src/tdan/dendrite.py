@@ -53,6 +53,7 @@ class BasalState:
     r_basal: torch.Tensor  # [B, H] E/I divisive-normalized Basal response
     ei_denom: torch.Tensor  # [B, H] Local divisive denominator sigma + s
     ei_rms: torch.Tensor  # [B, H] Local pool RMS s = sqrt(local_ms + eps)
+    x_branch: Optional[torch.Tensor] = None  # [B, H, K, F] Cached gathered presynaptic inputs (avoids 3x gather)
 
 
 class EIDivisiveNorm(nn.Module):
@@ -451,6 +452,7 @@ class DendriticLayer(nn.Module):
             r_basal=r_basal,
             ei_denom=denom,
             ei_rms=rms,
+            x_branch=x_branch,
         )
 
     def forward_soma(

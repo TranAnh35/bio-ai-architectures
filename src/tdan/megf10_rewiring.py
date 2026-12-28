@@ -143,7 +143,28 @@ class MEGF10SynapticRewiring:
             )
 
     def reset(self, net: TDANNet) -> None:
-        self._init_states(net)
+        for idx in self.layer_indices:
+            dend: DendriticLayer = net.layers[idx].dendrite
+            dev, dtp = dend.W.device, dend.W.dtype
+            st_m = self.states.get(idx)
+            if (
+                st_m is not None
+                and st_m.utility.shape == dend.W.shape
+                and st_m.utility.device == dev
+                and st_m.utility.dtype == dtp
+                and st_m.input_activity.shape == (dend.d_in,)
+            ):
+                st_m.utility.zero_()
+                st_m.age.zero_()
+                st_m.input_activity.zero_()
+                st_m.total_rewired = 0
+            else:
+                self.states[idx] = LayerMEGF10State(
+                    utility=torch.zeros_like(dend.W, device=dev, dtype=dtp),
+                    age=torch.zeros_like(dend.W, device=dev, dtype=dtp),
+                    input_activity=torch.zeros(dend.d_in, device=dev, dtype=dtp),
+                    total_rewired=0,
+                )
         dev0 = net.layers[self.layer_indices[0]].dendrite.W.device
         self._gen = torch.Generator(device=dev0).manual_seed(self.seed)
 
@@ -155,7 +176,7 @@ class MEGF10SynapticRewiring:
         basal_states: Sequence[BasalState],
         valid_mask: Optional[torch.Tensor] = None,
     ) -> None:
-        """Update local synaptic utility EMA, age, and presynaptic axon activity (ZERO autograd)."""
+        """Update local synaptic utility EMA, age, and presynaptic axon activity (ZERO autograd, branchless)."""
         keep = 1.0 - self.beta_utility
         beta = self.beta_utility
         for idx in self.layer_indices:
@@ -163,27 +184,45 @@ class MEGF10SynapticRewiring:
             st_m = self.states[idx]
             x_l = layer_inputs[idx].to(device=dend.W.device, dtype=dend.W.dtype)
             d_prime = basal_states[idx].d_prime.to(device=dend.W.device, dtype=dend.W.dtype)  # [B, H, K]
-            if valid_mask is not None:
-                vm = valid_mask.to(device=dend.W.device, dtype=torch.bool)
-                x_l = x_l[vm]
-                d_prime = d_prime[vm]
-                if x_l.shape[0] == 0:
-                    continue
 
             if st_m.utility.device != dend.W.device or st_m.utility.dtype != dend.W.dtype:
                 st_m.utility = st_m.utility.to(device=dend.W.device, dtype=dend.W.dtype)
                 st_m.age = st_m.age.to(device=dend.W.device, dtype=dend.W.dtype)
                 st_m.input_activity = st_m.input_activity.to(device=dend.W.device, dtype=dend.W.dtype)
 
-            x_b = dend._gather_branch_inputs(x_l)  # [B, H, K, F]
-            slope_term = d_prime.abs().unsqueeze(-1) + self.eps_slope  # [B, H, K, 1]
-            local_drive = (x_b.abs() * slope_term).mean(dim=0)  # [H, K, F]
+            st_l = basal_states[idx]
+            if (
+                st_l.x_branch is not None
+                and st_l.x_branch.device == dend.W.device
+                and st_l.x_branch.dtype == dend.W.dtype
+            ):
+                x_b = st_l.x_branch
+            else:
+                x_b = dend._gather_branch_inputs(x_l)  # [B, H, K, F]
+            slope_term = d_prime.abs() + self.eps_slope  # [B, H, K]
             w_eff_mag = dend.W.abs() / (1.0 + self.alpha_sat * (dend.W * dend.W))
-            inst_util = w_eff_mag * local_drive
 
-            st_m.utility.mul_(keep).add_(inst_util, alpha=beta)
-            st_m.age.add_(1.0)
-            st_m.input_activity.mul_(keep).add_(x_l.abs().mean(dim=0), alpha=beta)
+            if valid_mask is not None:
+                # 100% branchless static-shape masked reduction (zero host-sync, zero cuBLAS workspace!)
+                vm_f = valid_mask.to(device=dend.W.device, dtype=dend.W.dtype)
+                n_val = vm_f.sum()
+                has_valid = (n_val > 0.0).to(dtype=dend.W.dtype)
+                inv_n = has_valid / n_val.clamp(min=1.0)
+                slope_w = (slope_term * vm_f.view(-1, 1, 1)).unsqueeze(-1)  # [B, H, K, 1]
+                local_drive = (x_b.abs() * slope_w).sum(dim=0) * inv_n
+                inst_input_act = (x_l.abs() * vm_f.view(-1, 1)).sum(dim=0) * inv_n
+                inst_util = w_eff_mag * local_drive
+                keep_eff = 1.0 - beta * has_valid
+                beta_eff = beta * has_valid
+                st_m.utility.mul_(keep_eff).add_(inst_util * beta_eff)
+                st_m.age.add_(has_valid)
+                st_m.input_activity.mul_(keep_eff).add_(inst_input_act * beta_eff)
+            else:
+                local_drive = (x_b.abs() * slope_term.unsqueeze(-1)).mean(dim=0)  # [H, K, F]
+                inst_util = w_eff_mag * local_drive
+                st_m.utility.mul_(keep).add_(inst_util, alpha=beta)
+                st_m.age.add_(1.0)
+                st_m.input_activity.mul_(keep).add_(x_l.abs().mean(dim=0), alpha=beta)
 
     def _select_new_presynaptic_index(
         self,
@@ -216,6 +255,8 @@ class MEGF10SynapticRewiring:
         num_astrocytes: int,
     ) -> torch.Tensor:
         """Reduce `c_raw` of shape `(A,)`, `(B, A)`, or `(B, H, K)` cleanly into per-territory vector `(A,)`."""
+        if c_raw.numel() == 0 or c_raw.shape[0] == 0:
+            return c_raw.new_zeros(num_astrocytes)
         if c_raw.ndim == 1:
             return c_raw
         if c_raw.ndim == 2:

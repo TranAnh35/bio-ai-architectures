@@ -10,6 +10,7 @@ from .astrocyte_ca import (
     build_heterogeneous_astrocyte_profile,
 )
 from .dendrite import BasalState, DendriticLayer, DendriticNMDAUnit, EIDivisiveNorm, QuadraticDivisiveSoftWTA
+from .fused_runner import TRITON_AVAILABLE, TDANFusedRunner
 from .in_silico_knockouts import (
     run_all_task7_in_silico_knockouts,
     run_apv_nmda_block_prediction,
@@ -38,8 +39,10 @@ __all__ = [
     "LayerPlasticityTrace",
     "MEGF10SynapticRewiring",
     "QuadraticDivisiveSoftWTA",
+    "TDANFusedRunner",
     "TDANLayer",
     "TDANNet",
+    "TRITON_AVAILABLE",
     "ThreeFactorSynapticPlasticity",
     "build_cx43_laplacian",
     "build_heterogeneous_astrocyte_profile",
