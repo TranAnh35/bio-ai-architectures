@@ -27,6 +27,15 @@ import torch
 import torch.nn as nn
 
 from .astrocyte_ca import build_cx43_laplacian
+from .triton_kernels import (
+    TRITON_AVAILABLE,
+    can_use_triton_for,
+    triton_core_apical_feedback,
+    triton_core_branch_act,
+    triton_core_dendrite_fwd,
+    triton_core_param_update,
+    triton_core_trace_update,
+)
 
 # =============================================================================
 # Universal Dimensionless Biophysical Constants (NEVER tuned per dataset)
@@ -73,7 +82,8 @@ VALID_CORE_ABLATIONS: Tuple[str, ...] = (
 class BranchForwardState:
     """Local dendritic forward activations retained for 3-factor local eligibility traces."""
 
-    x_branch: torch.Tensor  # [B, H, K, F]
+    x_in: torch.Tensor  # [B, D_in]
+    x_branch: Optional[torch.Tensor]  # [B, H, K, F] only materialized on PyTorch sparse fallback
     a_pre: torch.Tensor  # [B, H, K] pre-modulation W @ x
     psi: torch.Tensor  # [B, H, K] astrocyte tripartite signal
     tanh_half: torch.Tensor  # [B, H, K] tanh(0.5 * g_mod * psi)
@@ -309,6 +319,7 @@ class MinimalDendriticLayer(nn.Module):
         is_readout: bool = False,
         ablation: str = "none",
         seed: int = 0,
+        use_triton: bool = True,
     ) -> None:
         super().__init__()
         self.d_in = int(d_in)
@@ -318,6 +329,7 @@ class MinimalDendriticLayer(nn.Module):
         self.num_astrocytes = int(num_astrocytes)
         self.is_readout = bool(is_readout)
         self.ablation = str(ablation)
+        self.use_triton = bool(use_triton)
         self.inv_sqrt_k = 1.0 / math.sqrt(float(self.num_branches))
 
         gen = torch.Generator().manual_seed(seed)
@@ -339,6 +351,7 @@ class MinimalDendriticLayer(nn.Module):
 
         # Fixed 50/50 hybrid split: half monotone NMDA, half non-monotone dCaAP (all monotone for wo_dendrite)
         k_mono = self.num_branches if ablation == "wo_dendrite" else (self.num_branches // 2)
+        self.k_mono: int = int(k_mono)
         mono_mask = (torch.arange(self.num_branches, dtype=torch.long) < k_mono).view(1, 1, self.num_branches)
         self.register_buffer("monotone_mask", mono_mask)
 
@@ -366,6 +379,17 @@ class MinimalDendriticLayer(nn.Module):
             num_astrocytes=self.num_astrocytes,
             linear_ema_control=(ablation == "wo_excitable_ca"),
         )
+
+    def _use_triton(self, x: torch.Tensor) -> bool:
+        return can_use_triton_for(x, self.use_triton)
+
+    def _current_psi_a(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> Optional[torch.Tensor]:
+        """Return astrocyte `[B, A]` modulation signal, or `None` when silenced by ablation."""
+        if self.ablation == "wo_tripartite" or (self.ablation == "wo_eval_ca" and not self.training):
+            return None
+        if self.astrocyte.ca.shape[0] != batch_size or self.astrocyte.ca.device != device or self.astrocyte.ca.dtype != dtype:
+            self.astrocyte.reset_state(batch_size=batch_size, device=device, dtype=dtype)
+        return self.astrocyte.current_psi()
 
     def _gather_inputs(self, x: torch.Tensor) -> torch.Tensor:
         if self.branch_fan_in == self.d_in:
@@ -405,38 +429,81 @@ class MinimalDendriticLayer(nn.Module):
         inv_valid: Optional[float | torch.Tensor] = None,
     ) -> BranchForwardState:
         bsz = int(x.shape[0])
-        psi = self.current_psi_hk(bsz, x.device, x.dtype)
-        x_b = self._gather_inputs(x)  # [B, H, K, F]
-        a_pre = (x_b * self.W.unsqueeze(0)).sum(dim=-1)  # [B, H, K]
+        is_dense = self.branch_fan_in == self.d_in
+        use_triton = self._use_triton(x)
+        x_b: Optional[torch.Tensor] = None
 
-        if self.ablation == "wo_tripartite":
-            tanh_half = torch.zeros_like(a_pre)
-            gain = torch.ones_like(a_pre)
-            z = a_pre + self.b_branch.unsqueeze(0)
+        if use_triton and not is_dense:
+            psi_a = self._current_psi_a(bsz, x.device, x.dtype)
+            a_pre, psi, tanh_half, gain, d_act, d_prime = triton_core_dendrite_fwd(
+                x,
+                self.W,
+                self.branch_idx,
+                psi_a,
+                self.territory_idx,
+                self.b_branch,
+                self.g_mod,
+                self.b_mod,
+                k_mono=self.k_mono,
+                wo_tripartite=(self.ablation == "wo_tripartite"),
+                theta_dcaap=_THETA_DCAAP,
+                beta_nmda=_BETA_NMDA,
+                alpha_tail=_ALPHA_TAIL,
+            )
+        elif use_triton and is_dense:
+            w_2d = self.W.reshape(self.d_out * self.num_branches, self.d_in)
+            a_pre = torch.matmul(x, w_2d.transpose(0, 1)).view(bsz, self.d_out, self.num_branches)
+            psi_a = self._current_psi_a(bsz, x.device, x.dtype)
+            psi, tanh_half, gain, d_act, d_prime = triton_core_branch_act(
+                a_pre,
+                psi_a,
+                self.territory_idx,
+                self.b_branch,
+                self.g_mod,
+                self.b_mod,
+                k_mono=self.k_mono,
+                wo_tripartite=(self.ablation == "wo_tripartite"),
+                theta_dcaap=_THETA_DCAAP,
+                beta_nmda=_BETA_NMDA,
+                alpha_tail=_ALPHA_TAIL,
+            )
         else:
-            tanh_half = torch.tanh(0.5 * self.g_mod.unsqueeze(0) * psi)
-            gain = 1.0 + 2.0 * tanh_half
-            z = gain * a_pre + self.b_branch.unsqueeze(0) + self.b_mod.unsqueeze(0) * psi
+            psi = self.current_psi_hk(bsz, x.device, x.dtype)
+            if is_dense:
+                w_2d = self.W.reshape(self.d_out * self.num_branches, self.d_in)
+                a_pre = torch.matmul(x, w_2d.transpose(0, 1)).view(bsz, self.d_out, self.num_branches)
+            else:
+                x_b = self._gather_inputs(x)  # [B, H, K, F]
+                a_pre = (x_b * self.W.unsqueeze(0)).sum(dim=-1)  # [B, H, K]
 
-        # Hybrid Gidon 2020 resonant dCaAP + Polsky 2004 cooperative Basal NMDA (zero dead zone!)
-        u = z / _THETA_DCAAP
-        u2 = u * u
-        th = torch.tanh(u)
+            if self.ablation == "wo_tripartite":
+                tanh_half = torch.zeros_like(a_pre)
+                gain = torch.ones_like(a_pre)
+                z = a_pre + self.b_branch.unsqueeze(0)
+            else:
+                tanh_half = torch.tanh(0.5 * self.g_mod.unsqueeze(0) * psi)
+                gain = 1.0 + 2.0 * tanh_half
+                z = gain * a_pre + self.b_branch.unsqueeze(0) + self.b_mod.unsqueeze(0) * psi
 
-        # Monotone cooperative NMDA: tanh(u) * (1 - beta / (1 + u^2))
-        s_inv = 1.0 / (1.0 + u2)
-        nmda_fac = 1.0 - _BETA_NMDA * s_inv
-        d_nmda = th * nmda_fac
-        dp_nmda = ((1.0 - th * th) * nmda_fac + (2.0 * _BETA_NMDA) * u * th * (s_inv * s_inv)) / _THETA_DCAAP
+            # Hybrid Gidon 2020 resonant dCaAP + Polsky 2004 cooperative Basal NMDA (zero dead zone!)
+            u = z / _THETA_DCAAP
+            u2 = u * u
+            th = torch.tanh(u)
 
-        # Non-monotone resonant dCaAP: u * exp(0.25 * (1 - u^4)) + alpha_tail * tanh(u)
-        u4 = u2 * u2
-        env = torch.exp(torch.clamp(0.25 * (1.0 - u4), min=-60.0))
-        d_dcaap = u * env + _ALPHA_TAIL * th
-        dp_dcaap = ((1.0 - u4) * env + _ALPHA_TAIL * (1.0 - th * th)) / _THETA_DCAAP
+            # Monotone cooperative NMDA: tanh(u) * (1 - beta / (1 + u^2))
+            s_inv = 1.0 / (1.0 + u2)
+            nmda_fac = 1.0 - _BETA_NMDA * s_inv
+            d_nmda = th * nmda_fac
+            dp_nmda = ((1.0 - th * th) * nmda_fac + (2.0 * _BETA_NMDA) * u * th * (s_inv * s_inv)) / _THETA_DCAAP
 
-        d_act = torch.where(self.monotone_mask, d_nmda, d_dcaap)
-        d_prime = torch.where(self.monotone_mask, dp_nmda, dp_dcaap)
+            # Non-monotone resonant dCaAP: u * exp(0.25 * (1 - u^4)) + alpha_tail * tanh(u)
+            u4 = u2 * u2
+            env = torch.exp(torch.clamp(0.25 * (1.0 - u4), min=-60.0))
+            d_dcaap = u * env + _ALPHA_TAIL * th
+            dp_dcaap = ((1.0 - u4) * env + _ALPHA_TAIL * (1.0 - th * th)) / _THETA_DCAAP
+
+            d_act = torch.where(self.monotone_mask, d_nmda, d_dcaap)
+            d_prime = torch.where(self.monotone_mask, dp_nmda, dp_dcaap)
 
         v_soma = d_act.sum(dim=-1) * self.inv_sqrt_k + self.b_soma.unsqueeze(0)
 
@@ -470,6 +537,7 @@ class MinimalDendriticLayer(nn.Module):
                 )
 
         return BranchForwardState(
+            x_in=x,
             x_branch=x_b,
             a_pre=a_pre,
             psi=psi,
@@ -507,6 +575,7 @@ class TDANCore(nn.Module):
         *,
         branch_fan_in: Optional[Sequence[int] | int] = None,
         ablation: str = "none",
+        use_triton: bool = True,
     ) -> None:
         super().__init__()
         if len(dims) < 2:
@@ -522,6 +591,7 @@ class TDANCore(nn.Module):
         self.num_astrocytes = int(num_astrocytes)
         self.seed = int(seed)
         self.ablation = str(ablation)
+        self.use_triton = bool(use_triton)
 
         n_layers = len(self.dims) - 1
         layers: List[MinimalDendriticLayer] = []
@@ -545,6 +615,7 @@ class TDANCore(nn.Module):
                 is_readout=(idx == n_layers - 1),
                 ablation=self.ablation,
                 seed=seed * 41 + idx,
+                use_triton=self.use_triton,
             )
             layers.append(lyr)
             fb_scale = _THETA_DCAAP / math.sqrt(float(lyr.branch_fan_in))
@@ -703,12 +774,15 @@ class TDANCore(nn.Module):
 
             if idx > 0:
                 fb = self._get_feedback(idx)  # [H, K, F]
-                da_scaled = da * st.gain  # [B, H, K]
-                contrib = da_scaled.unsqueeze(-1) * fb.unsqueeze(0)  # [B, H, K, F]
                 prev_dim = lyr.d_in
                 if lyr.branch_fan_in == prev_dim:
-                    u_ap = contrib.sum(dim=(1, 2))
+                    da_scaled_2d = (da * st.gain).reshape(dv.shape[0], -1)
+                    u_ap = torch.matmul(da_scaled_2d, fb.reshape(-1, prev_dim))
+                elif lyr._use_triton(da):
+                    u_ap = triton_core_apical_feedback(da, st.gain, fb, lyr.branch_idx, prev_dim)
                 else:
+                    da_scaled = da * st.gain  # [B, H, K]
+                    contrib = da_scaled.unsqueeze(-1) * fb.unsqueeze(0)  # [B, H, K, F]
                     u_ap = torch.zeros((dv.shape[0], prev_dim), device=dv.device, dtype=dv.dtype)
                     flat_idx = lyr.branch_idx.reshape(1, -1).expand(dv.shape[0], -1)
                     u_ap.scatter_add_(1, flat_idx, contrib.reshape(dv.shape[0], -1))
@@ -781,15 +855,37 @@ class TDANCore(nn.Module):
         for idx, (lyr, st, tr) in enumerate(zip(self.layers, states, self.traces)):
             dv = delta_vs[idx]
             da = delta_as[idx]
-            da_gain = da * st.gain
+            decay_eff = 1.0 - has_valid * (1.0 - _LAMBDA_E)
+            use_triton = lyr._use_triton(x)
 
             # 1. Update eligibility traces (exact masked mean, zero update when valid_sum == 0)
-            g_w = (da_gain.unsqueeze(-1) * st.x_branch).sum(dim=0) * inv_valid
+            if lyr.branch_fan_in == lyr.d_in:
+                da_gain_2d = (da * st.gain).reshape(bsz, -1)
+                g_w = (
+                    torch.matmul(da_gain_2d.transpose(0, 1), st.x_in).view(
+                        lyr.d_out, lyr.num_branches, lyr.branch_fan_in
+                    )
+                    * inv_valid
+                )
+                tr.e_w.mul_(decay_eff).add_(g_w)
+            elif use_triton:
+                triton_core_trace_update(
+                    st.x_in,
+                    da,
+                    st.gain,
+                    lyr.branch_idx,
+                    tr.e_w,
+                    inv_valid,
+                    decay_eff,
+                )
+            else:
+                da_gain = da * st.gain
+                x_b = st.x_branch if st.x_branch is not None else lyr._gather_inputs(st.x_in)
+                g_w = (da_gain.unsqueeze(-1) * x_b).sum(dim=0) * inv_valid
+                tr.e_w.mul_(decay_eff).add_(g_w)
+
             g_b_br = da.sum(dim=0) * inv_valid
             g_b_so = dv.sum(dim=0) * inv_valid
-
-            decay_eff = 1.0 - has_valid * (1.0 - _LAMBDA_E)
-            tr.e_w.mul_(decay_eff).add_(g_w)
             tr.e_b_branch.mul_(decay_eff).add_(g_b_br)
             tr.e_b_soma.mul_(decay_eff).add_(g_b_so)
 
@@ -805,19 +901,35 @@ class TDANCore(nn.Module):
                 ca_bar = (ca_hk * mask_f.view(bsz, 1, 1)).sum(dim=0) * inv_valid
             else:
                 ca_bar = ca_hk.mean(dim=0)
-            p_struct = (1.0 - _STRUCT_PROTECT * ca_bar).unsqueeze(-1)  # [H, K, 1]
-
-            w_sq = lyr.W * lyr.W
-            meta_w = 1.0 / (1.0 + _GAMMA_META * w_sq)
-            branch_norm_sq = w_sq.sum(dim=-1, keepdim=True)
-            homeo_w = _ETA_HOMEO * (branch_norm_sq - lyr.rho_target) * lyr.W
-
-            step_w = has_valid * lr_w * p_struct * (tr.e_w * meta_w - homeo_w)
-            lyr.W.add_(step_w)
-
-            # Kolen-Pollack local feedback update (zero weight transport!)
             fb = self._get_feedback(idx)
-            fb.add_(has_valid * lr_w * p_struct * (tr.e_w - _LAMBDA_KP * fb))
+
+            if use_triton:
+                triton_core_param_update(
+                    lyr.W,
+                    fb,
+                    tr.e_w,
+                    ca_bar,
+                    has_valid,
+                    lr_w=lr_w,
+                    rho_target=lyr.rho_target,
+                    struct_protect=_STRUCT_PROTECT,
+                    gamma_meta=_GAMMA_META,
+                    eta_homeo=_ETA_HOMEO,
+                    lambda_kp=_LAMBDA_KP,
+                )
+            else:
+                p_struct = (1.0 - _STRUCT_PROTECT * ca_bar).unsqueeze(-1)  # [H, K, 1]
+
+                w_sq = lyr.W * lyr.W
+                meta_w = 1.0 / (1.0 + _GAMMA_META * w_sq)
+                branch_norm_sq = w_sq.sum(dim=-1, keepdim=True)
+                homeo_w = _ETA_HOMEO * (branch_norm_sq - lyr.rho_target) * lyr.W
+
+                step_w = has_valid * lr_w * p_struct * (tr.e_w * meta_w - homeo_w)
+                lyr.W.add_(step_w)
+
+                # Kolen-Pollack local feedback update (zero weight transport!)
+                fb.add_(has_valid * lr_w * p_struct * (tr.e_w - _LAMBDA_KP * fb))
 
             # Bias updates with Benna-Fusi metaplasticity
             lyr.b_branch.add_(has_valid * lr_w * (tr.e_b_branch / (1.0 + _GAMMA_META * lyr.b_branch * lyr.b_branch)))
@@ -852,16 +964,30 @@ class TDANCore(nn.Module):
 
 
 class TDANCoreGraphRunner:
-    """Zero-allocation CUDA Graph runner for `TDANCore.learn_step_masked` (clean eager fallback on CPU)."""
+    """Zero-allocation CUDA Graph runner for `TDANCore.learn_step_masked` (supports `chunk_size >= 1` & Triton)."""
 
     def __init__(self, net: TDANCore, use_cuda_graph: bool = True, warmup_steps: int = 2) -> None:
         self.net = net
         dev = net.layers[0].W.device
         self.cuda_graph_enabled = bool(use_cuda_graph and dev.type == "cuda" and torch.cuda.is_available())
         self.warmup_steps = max(1, int(warmup_steps))
-        self._cache: Dict[Tuple[int, bool, bool, torch.dtype], Dict[str, object]] = {}
+        self._cache: Dict[Tuple[int, int, bool, bool, bool, torch.dtype], Dict[str, object]] = {}
         self._stream = torch.cuda.Stream(device=dev) if self.cuda_graph_enabled else None
         self.capture_count: int = 0
+
+    def backend_info(self) -> Dict[str, object]:
+        dev = self.net.layers[0].W.device
+        dtp = self.net.layers[0].W.dtype
+        triton_active = bool(self.net.use_triton and TRITON_AVAILABLE and dev.type == "cuda" and dtp == torch.float32)
+        return {
+            "cuda_graph": self.cuda_graph_enabled,
+            "triton_available": TRITON_AVAILABLE,
+            "triton_active": triton_active,
+            "device": str(dev),
+            "dtype": str(dtp),
+            "capture_count": self.capture_count,
+            "cached_graphs": len(self._cache),
+        }
 
     def _ptrs(self) -> Dict[str, int]:
         ptrs: Dict[str, int] = {}
@@ -906,8 +1032,15 @@ class TDANCoreGraphRunner:
             lyr.astrocyte.u_homeo.copy_(s[2])
 
     @torch.no_grad()
-    def _get_or_capture(self, bsz: int, has_mask: bool, device: torch.device, dtype: torch.dtype) -> Dict[str, object]:
-        key = (bsz, has_mask, bool(self.net.training), dtype)
+    def _get_or_capture(
+        self,
+        bsz: int,
+        chunk_len: int,
+        has_mask: bool,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Dict[str, object]:
+        key = (bsz, chunk_len, has_mask, bool(self.net.training), bool(self.net.use_triton), dtype)
         cur_ptrs = self._ptrs()
         entry = self._cache.get(key)
         if entry is not None and entry["ptrs"] == cur_ptrs:
@@ -921,21 +1054,37 @@ class TDANCoreGraphRunner:
             self.net._init_traces()
 
         snap = self._snapshot()
-        x_buf = torch.zeros((bsz, self.net.dims[0]), device=device, dtype=dtype)
-        t_buf = torch.zeros((bsz, self.net.dims[-1]), device=device, dtype=dtype)
-        m_buf = torch.ones((bsz,), device=device, dtype=torch.bool) if has_mask else None
-        out_buf = torch.zeros((bsz, self.net.dims[-1]), device=device, dtype=dtype)
+        if chunk_len == 1:
+            x_buf = torch.zeros((bsz, self.net.dims[0]), device=device, dtype=dtype)
+            t_buf = torch.zeros((bsz, self.net.dims[-1]), device=device, dtype=dtype)
+            m_buf = torch.ones((bsz,), device=device, dtype=torch.bool) if has_mask else None
+            out_buf = torch.zeros((bsz, self.net.dims[-1]), device=device, dtype=dtype)
+        else:
+            x_buf = torch.zeros((bsz, chunk_len, self.net.dims[0]), device=device, dtype=dtype)
+            t_buf = torch.zeros((bsz, chunk_len, self.net.dims[-1]), device=device, dtype=dtype)
+            m_buf = torch.ones((bsz, chunk_len), device=device, dtype=torch.bool) if has_mask else None
+            out_buf = torch.zeros((bsz, chunk_len, self.net.dims[-1]), device=device, dtype=dtype)
+
+        def _run_body() -> None:
+            if chunk_len == 1:
+                out_buf.copy_(self.net.learn_step_masked(x_buf, t_buf, valid_mask=m_buf))
+            else:
+                for step_i in range(chunk_len):
+                    m_i = None if m_buf is None else m_buf[:, step_i]
+                    out_buf[:, step_i, :].copy_(
+                        self.net.learn_step_masked(x_buf[:, step_i, :], t_buf[:, step_i, :], valid_mask=m_i)
+                    )
 
         assert self._stream is not None
         self._stream.wait_stream(torch.cuda.current_stream(device))
         with torch.cuda.stream(self._stream):
             for _ in range(self.warmup_steps):
-                out_buf.copy_(self.net.learn_step_masked(x_buf, t_buf, valid_mask=m_buf))
+                _run_body()
         torch.cuda.current_stream(device).wait_stream(self._stream)
 
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=self._stream):
-            out_buf.copy_(self.net.learn_step_masked(x_buf, t_buf, valid_mask=m_buf))
+            _run_body()
         torch.cuda.synchronize(device)
         self._restore(snap)
 
@@ -958,15 +1107,43 @@ class TDANCoreGraphRunner:
         target: torch.Tensor,
         valid_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Replay captured training step (returns static output buffer view overwritten on next replay)."""
+        """Replay captured single training step (returns static output buffer view overwritten on next replay)."""
         if not self.cuda_graph_enabled:
             return self.net.learn_step_masked(x, target, valid_mask=valid_mask)
         bsz = int(x.shape[0])
-        entry = self._get_or_capture(bsz, valid_mask is not None, x.device, x.dtype)
+        entry = self._get_or_capture(bsz, 1, valid_mask is not None, x.device, x.dtype)
         entry["x_buf"].copy_(x)  # type: ignore[union-attr]
         entry["t_buf"].copy_(target)  # type: ignore[union-attr]
         if valid_mask is not None:
             entry["m_buf"].copy_(valid_mask)  # type: ignore[union-attr]
+        entry["graph"].replay()  # type: ignore[union-attr]
+        return entry["out_buf"]  # type: ignore[return-value]
+
+    @torch.no_grad()
+    def step_train_chunk(
+        self,
+        x_chunk: torch.Tensor,
+        target_chunk: torch.Tensor,
+        valid_mask_chunk: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Replay `T_chunk` causal online steps inside 1 CUDA Graph (`x_chunk: [B, T_chunk, D]`)."""
+        bsz, chunk_len = int(x_chunk.shape[0]), int(x_chunk.shape[1])
+        if chunk_len == 1:
+            m0 = None if valid_mask_chunk is None else valid_mask_chunk[:, 0]
+            return self.step_train(x_chunk[:, 0, :], target_chunk[:, 0, :], valid_mask=m0).unsqueeze(1)
+        if not self.cuda_graph_enabled:
+            outs: List[torch.Tensor] = []
+            for step_i in range(chunk_len):
+                m_i = None if valid_mask_chunk is None else valid_mask_chunk[:, step_i]
+                outs.append(
+                    self.net.learn_step_masked(x_chunk[:, step_i, :], target_chunk[:, step_i, :], valid_mask=m_i)
+                )
+            return torch.stack(outs, dim=1)
+        entry = self._get_or_capture(bsz, chunk_len, valid_mask_chunk is not None, x_chunk.device, x_chunk.dtype)
+        entry["x_buf"].copy_(x_chunk)  # type: ignore[union-attr]
+        entry["t_buf"].copy_(target_chunk)  # type: ignore[union-attr]
+        if valid_mask_chunk is not None:
+            entry["m_buf"].copy_(valid_mask_chunk)  # type: ignore[union-attr]
         entry["graph"].replay()  # type: ignore[union-attr]
         return entry["out_buf"]  # type: ignore[return-value]
 

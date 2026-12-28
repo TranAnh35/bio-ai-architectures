@@ -56,7 +56,7 @@ Chạy chuẩn 5 seeds qua `notebooks/tdan_colab_runner.ipynb`, lưu theo timest
 | :---: | :--- | :---: | :--- | :---: |
 | **18** | Sửa 2 khuyết tật (Dual-Compartment + `W_mod` Meta) | Local (RTX 3050) | `float64 atol<=1e-8`, AST sạch, cải thiện định lượng so với `tdan-phase3`, không hồi quy B1–B4 | **PASS (Gate 18 + ADR-009, Reviewer #2 PASS)** |
 | **18R** | Tối giản lõi `TDANCore` (`<=5` HP, 0 hardcode, 1 mặc định chung) | Local (RTX 3050) | `<=5` HP, xóa `W_mod/MEGF10/micro`, `float64 atol<=1e-12`, 1 cấu hình mặc định trên 3 miền | **PASS (Gate 18R + ADR-010, Reviewer #2 PASS)** |
-| **19** | Fused Triton Kernel `[B, H, K, F]` trên lõi `TDANCore` | Colab Pro T4 | `atol<=1e-5`, `<= 0.30 ms/step`, mở khóa quy mô `100k–250k` params | **PENDING** |
+| **19** | Fused Triton Kernel `[B, H, K, F]` trên lõi `TDANCore` | Colab Pro T4 | `atol<=1e-5`, `<= 0.30 ms/step`, mở khóa quy mô `100k–250k` params | **IN PROGRESS (Code & Reviewer #2 PASS; chờ chạy Colab Pro T4)** |
 | **20** | Đấu trường sát thủ `100k–250k` (`SHD` + `CHB-MIT`) | Colab Pro T4 | 5 seeds, timestamped Drive `best_weights/` + `manifest.json`, Pareto 4 trục, Reviewer #2 PASS | **PENDING** |
 | **21** | Đối chứng toàn diện (`Seq/Perm-MNIST` + tái thẩm định 3 mỏ neo) | Colab Pro T4 | Chống cherry-picking, kiểm chứng mạng sâu 3–4 tầng, đối chiếu trực tiếp `tdan-phase3` | **PENDING** |
 | **22** | Lean 4 Định lý #7 & Bản thảo *NMI / Nature Comm. / PNAS* | Local | `lake build` PASS (`0 sorry / 0 axiom`), hình vẽ chuẩn tạp chí & bản thảo hoàn chỉnh | **PENDING** |

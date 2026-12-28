@@ -16,7 +16,7 @@ from .core import (
     TDANCoreGraphRunner,
 )
 from .dendrite import BasalState, DendriticLayer, DendriticNMDAUnit, EIDivisiveNorm, QuadraticDivisiveSoftWTA
-from .fused_runner import TRITON_AVAILABLE, TDANFusedRunner
+from .fused_runner import TDANFusedRunner
 from .in_silico_knockouts import (
     run_all_task7_in_silico_knockouts,
     run_apv_nmda_block_prediction,
@@ -31,6 +31,15 @@ from .plasticity import (
     ThreeFactorSynapticPlasticity,
     capture_gate,
     sparse_apical_feedback,
+)
+from .triton_kernels import (
+    TRITON_AVAILABLE,
+    can_use_triton_for,
+    triton_core_apical_feedback,
+    triton_core_branch_act,
+    triton_core_dendrite_fwd,
+    triton_core_param_update,
+    triton_core_trace_update,
 )
 
 __all__ = [
@@ -56,6 +65,7 @@ __all__ = [
     "ThreeFactorSynapticPlasticity",
     "build_cx43_laplacian",
     "build_heterogeneous_astrocyte_profile",
+    "can_use_triton_for",
     "capture_gate",
     "dormant_branch_ratio",
     "effective_rank",
@@ -65,4 +75,9 @@ __all__ = [
     "run_ip3r2_knockout_prediction",
     "run_norepinephrine_modulation_prediction",
     "sparse_apical_feedback",
+    "triton_core_apical_feedback",
+    "triton_core_branch_act",
+    "triton_core_dendrite_fwd",
+    "triton_core_param_update",
+    "triton_core_trace_update",
 ]
