@@ -4,7 +4,7 @@ Verifies:
 1. Exact parity (`atol <= 1e-5` fp32) between `TDANCore(..., use_triton=True)` and `use_triton=False`
    across sparse (`F < D_in`) and dense (`F == D_in`) multi-layer networks, all ablations, masked
    (full / partial / all-False) and unmasked steps over multi-step trajectories.
-2. Direct unit verification of all 5 Triton launchers when Triton is available on Linux CUDA GPU
+2. Direct unit verification of all 7 Triton launchers when Triton is available on Linux CUDA GPU
    (and clean fallback / `RuntimeError` guards on Windows / CPU without Triton).
 3. Zero-materialization Dense GEMM parity (`atol <= 1e-10` in `float64`) confirming `x_branch is None`.
 4. `TDANCoreGraphRunner.step_train_chunk(chunk_len=8)` parity (`atol <= 1e-5`), `data_ptr()`

@@ -1,8 +1,8 @@
 """SRAM-Fused Triton Kernels for Minimal Self-Calibrating `TDANCore` (`src/tdan/core.py`).
 
 Eliminates intermediate `[B, H, K, F]` HBM/VRAM materialization and fuses elementwise dendritic
-nonlinearities & 3-factor local updates into 4 register/SRAM kernels on Linux CUDA GPUs (e.g.,
-Colab Pro T4, 16 GB VRAM), with clean PyTorch/cuBLAS fallback on Windows/CPU or `float64`:
+nonlinearities, astrocyte dynamics & 3-factor local updates into 7 register/SRAM kernels on Linux
+CUDA GPUs (e.g., Colab Pro T4, 16 GB VRAM), with clean PyTorch/cuBLAS fallback on Windows/CPU or `float64`:
 
   1. `triton_core_dendrite_fwd`:
      Fuses sparse gather `x[:, branch_idx]` + dot with `W` + astrocyte territory gather `psi_a` +
@@ -1056,6 +1056,15 @@ def triton_core_branch_mod_update(
     """Fused `ca_bar` + branch bias & tripartite `(g_mod, b_mod)` traces & updates; returns `ca_bar [H, K]`."""
     if not TRITON_AVAILABLE:
         raise RuntimeError("triton_core_branch_mod_update requires Triton on Linux CUDA GPU.")
+    if not (
+        e_b_branch.is_contiguous()
+        and b_branch.is_contiguous()
+        and e_g_mod.is_contiguous()
+        and g_mod.is_contiguous()
+        and e_b_mod.is_contiguous()
+        and b_mod.is_contiguous()
+    ):
+        raise ValueError("e_b_branch, b_branch, e_g_mod, g_mod, e_b_mod, b_mod must be contiguous for in-place Triton update.")
     da_c = da.contiguous()
     ca_c = ca_a.contiguous()
     terr_c = territory_idx.contiguous()
