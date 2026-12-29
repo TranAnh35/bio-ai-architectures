@@ -273,7 +273,15 @@ def main() -> int:
             "test_y": torch.randint(0, 10, (32,), generator=g_syn),
         }
     else:
-        ds_pm = load_pmnist_dataset(cache_dir=args.pmnist_cache)
+        pm_obj = load_pmnist_dataset(data_dir=args.pmnist_cache)
+        ds_pm = {
+            "train_x": pm_obj.train_x,
+            "train_y": pm_obj.train_y,
+            "val_x": pm_obj.val_x,
+            "val_y": pm_obj.val_y,
+            "test_x": pm_obj.test_x,
+            "test_y": pm_obj.test_y,
+        }
     pm_res: Dict[str, List[Dict[str, Any]]] = {"TripartiteRec_Full": [], "TripartiteRec_wo_Astro": []}
     print("\n=== [1/3] Permuted Row-Sequential MNIST (t>=14, ~158k) ===", flush=True)
     for s in args.seeds:
