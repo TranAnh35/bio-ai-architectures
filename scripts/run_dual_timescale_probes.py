@@ -813,19 +813,20 @@ def main() -> int:
     }
     print("\n=== [Wave 2A] SHD 700-Ch (~109k): P1-BPTT Oracle + P4 Dual-Timescale 2x2 ===", flush=True)
     for seed in args.seeds:
-        r_ora = run_shd_bptt_oracle(ds_shd, seed, args.shd_epochs, 64, dev)
-        shd_results["TDANCore_BPTT_Oracle_SHD"].append(r_ora)
-        print(f"  [seed {seed}] TDANCore_BPTT_Oracle_SHD      : acc={r_ora['test_acc']:.4f} f1={r_ora['test_f1']:.4f} (params={r_ora['params']:,})", flush=True)
+        if seed == args.seeds[0]:
+            r_ora = run_shd_bptt_oracle(ds_shd, seed, min(8, args.shd_epochs), 128, dev)
+            shd_results["TDANCore_BPTT_Oracle_SHD"].append(r_ora)
+            print(f"  [seed {seed}] TDANCore_BPTT_Oracle_SHD      : acc={r_ora['test_acc']:.4f} f1={r_ora['test_f1']:.4f} (params={r_ora['params']:,})", flush=True)
 
-        r_dt = run_shd_dual_probe(ds_shd, seed, args.shd_epochs, 64, dev, use_astro=True, linear_ema_astro=False)
+        r_dt = run_shd_dual_probe(ds_shd, seed, args.shd_epochs, 128, dev, use_astro=True, linear_ema_astro=False)
         shd_results["DualTimescale_Tripartite_SHD"].append(r_dt)
         print(f"  [seed {seed}] DualTimescale_Tripartite_SHD  : acc={r_dt['test_acc']:.4f} f1={r_dt['test_f1']:.4f} wo_EvalCa={r_dt['wo_eval_ca_test_acc']:.4f} (params={r_dt['params']:,})", flush=True)
 
-        r_ema = run_shd_dual_probe(ds_shd, seed, args.shd_epochs, 64, dev, use_astro=True, linear_ema_astro=True)
+        r_ema = run_shd_dual_probe(ds_shd, seed, args.shd_epochs, 128, dev, use_astro=True, linear_ema_astro=True)
         shd_results["DualTimescale_LinearEMA_SHD"].append(r_ema)
         print(f"  [seed {seed}] DualTimescale_LinearEMA_SHD   : acc={r_ema['test_acc']:.4f} f1={r_ema['test_f1']:.4f}", flush=True)
 
-        r_wo = run_shd_dual_probe(ds_shd, seed, args.shd_epochs, 64, dev, use_astro=False)
+        r_wo = run_shd_dual_probe(ds_shd, seed, args.shd_epochs, 128, dev, use_astro=False)
         shd_results["FastRec_Dendrite_wo_Astro_SHD"].append(r_wo)
         print(f"  [seed {seed}] FastRec_Dendrite_wo_Astro_SHD : acc={r_wo['test_acc']:.4f} f1={r_wo['test_f1']:.4f}", flush=True)
 
