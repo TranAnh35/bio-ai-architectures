@@ -58,7 +58,7 @@ Chạy chuẩn 5 seeds qua `notebooks/tdan_colab_runner.ipynb`, lưu theo timest
 | **18R** | Tối giản lõi `TDANCore` (`<=5` HP, 0 hardcode, 1 mặc định chung) | Local (RTX 3050) | `<=5` HP, xóa `W_mod/MEGF10/micro`, `float64 atol<=1e-12`, 1 cấu hình mặc định trên 3 miền | **PASS (Gate 18R + ADR-010, Reviewer #2 PASS)** |
 | **19** | Fused Triton Kernel `[B, H, K, F]` trên lõi `TDANCore` | Colab Pro T4 | `atol<=1e-5`, `<= 0.30 ms/step`, mở khóa quy mô `100k–250k` params | **PASS (Gate 19, Tesla T4 `23fc520`, Reviewer #2 PASS)** |
 | **20** | Đấu trường sát thủ `100k–250k` (`SHD` + `CHB-MIT`) | Colab Pro T4 | 5 seeds, timestamped Drive `best_weights/` + `manifest.json`, Pareto 4 trục, Reviewer #2 PASS | **PASS (Gate 20 + ADR-011, Tesla T4 5-seed, Reviewer #2 PASS)** |
-| **21** | Đối chứng toàn diện (`Seq/Perm-MNIST` + tái thẩm định 3 mỏ neo) | Colab Pro T4 | Chống cherry-picking, kiểm chứng mạng sâu 3–4 tầng, đối chiếu trực tiếp `tdan-phase3` | **PENDING** |
+| **21** | Đối chứng toàn diện (`Seq/Perm-MNIST` + tái thẩm định 3 mỏ neo) | Colab Pro T4 | Chống cherry-picking, kiểm chứng mạng sâu 3–4 tầng, đối chiếu trực tiếp `tdan-phase3` | **PASS (Gate 21 + ADR-012, Tesla T4 5-seed, Reviewer #2 PASS)** |
 | **22** | Lean 4 Định lý #7 & Bản thảo *NMI / Nature Comm. / PNAS* | Local | `lake build` PASS (`0 sorry / 0 axiom`), hình vẽ chuẩn tạp chí & bản thảo hoàn chỉnh | **PENDING** |
 
 ---
@@ -137,3 +137,22 @@ Chạy trọn vẹn **5 seeds** bằng **1 cấu hình mặc định duy nhất 
 - **`ADR-011` (Ghi nhận trung thực ranh giới năng lực ở quy mô `100k–205k` params — Không tô hồng):**
   - **Ranh giới #1 (Thiếu hồi quy nơ-ron nhanh `W_rec` trên SHD `dt=20 ms`):** `TDANCore` chứng minh được đóng góp có ý nghĩa thống kê rất mạnh của live excitable Ca²⁺ (`p = 0.0027`) và Li–Rinzel so với Linear EMA (`p = 0.0057`), nhưng vì không có kết nối hồi quy ẩn nhanh `W_rec` ở thang mili-giây nên thua rõ `EPropRSNN` (`0.3699`) và `SmallGRU` (`0.7447`) trên nhận dạng âm vị tốc độ cao.
   - **Ranh giới #2 (AUPRC/Event F1 trên CHB-MIT sự kiện hiếm `1.05%`):** Trên chuỗi EEG 1 giờ liên tục ($T = 3,600$), `TDANCore` thắng vượt trội về bộ nhớ (`5.3 MB` vs `721.8 MB`, `136×`), vượt `SmallGRU` & `EPropRSNN` về `AUROC` (`0.9019` vs `0.8862 / 0.8148`), nhưng vẫn kém `SmallGRU` TBPTT về `AUPRC` (`0.2298` vs `0.3381`, `p = 0.0369`) và `FAR/h` (`0.93` vs `0.59`), phản ánh đánh đổi trung thực giữa học cục bộ 3 nhân tố không Backprop với BPTT+CrossEntropy trên nhãn cực hiếm.
+
+### Task 21 — Đối Chứng Toàn Diện Phi-Sinh Học (`Permuted Row-Sequential MNIST`, 3 Tầng Ẩn) & Bảng Tổng Hợp 3 Tầng (`ADR-012`)
+1. **Bài toán đối chứng phi-sinh học chống cherry-picking (`Permuted Row-Sequential MNIST`, `T=28, D=28`, `~158k` params, 3 tầng ẩn `dims=(28, 160, 128, 96, 10)`, 5 seeds, `Train 50k / Val 10k / Test 10k`, Drive `task21_pmnist_158k/20261229_044709_8024743`, `35` `best_weights/*.pt`):**
+   - `TDANCore_Full` (`157,954` params, Single Universal Default `ADR-010`, 0 Backprop/AdamW/LayerNorm): **`Test Acc = 0.6932 ± 0.0160`**, `Macro-F1 = 0.6774 ± 0.0223`, `1.695 ms/step`, `dAlloc = 32.8 MB` (`2.81×` < `SmallGRU 92.2 MB`, `5.27×` < `DenseMLP 173.0 MB`).
+   - **Kiểm chứng trụ cột sinh học ở độ sâu 3 tầng ẩn (5/5 seeds):**
+     - Vượt `TDANCore_wo_Dendrite` (`0.5936 ± 0.0250`) tới **`+0.0996` (`+9.96%`, `paired p = 0.0015`)** — khẳng định nhánh gai lai NMDA/dCaAP đóng vai trò cực lớn trong biểu diễn phi tuyến sâu không dùng ReLU/LayerNorm.
+     - Vượt `TDANCore_wo_EvalCa` (`0.6631 ± 0.0135`) tới **`+0.0301` (`+3.01%`, `paired p = 0.0038`)**.
+     - Ngang `TDANCore_wo_ExcitableCa` 6-Scale Linear EMA (`0.6876 ± 0.0179`, `+0.0056`, `p = 0.5481`): trên chuỗi ảnh tĩnh ngắn `T=28` không có nhiễu nền sinh học hay trôi dài hạn, ngưỡng hưng phấn Li–Rinzel không tạo thêm lợi thế so với EMA tuyến tính.
+   - **Ghi nhận trung thực ranh giới (`ADR-012`):** `TDANCore_Full` (`0.6932`) thua `EPropRSNN` (`0.7634 ± 0.0035`, `p = 0.0004`), `DenseMLP` (`0.9294 ± 0.0028`, `p < 1e-4`), và `SmallGRU` (`0.9545 ± 0.0010`, `p < 1e-4`). Độ căn chỉnh Kolen–Pollack suy giảm theo độ sâu (`L3=0.1405 -> L2=0.0687 -> L1=0.0500 -> L0=0.0194`), giải thích trực tiếp khoảng cách `~26%` giữa học cục bộ 3 nhân tố 3 tầng ẩn và BPTT+AdamW toàn cục trên thị giác tĩnh.
+2. **Bảng Tổng Hợp Đánh Giá Toàn Diện 3 Tầng (1 Cấu Hình Mặc Định Duy Nhất `TDANCore` `ADR-010`, 5 Seeds):**
+
+| Tầng | Bài toán & Quy mô | `TDANCore_Full` | Ablation chính (`p` vs Full) | Đối thủ ML / Bio-Peer chính | Kết luận trung thực |
+| :---: | :--- | :--- | :--- | :--- | :--- |
+| **Tầng 1** (Killer Scaled) | **SHD 700-Ch** (`~109k`, `T=50`, `dt=20ms`) | `Acc 0.1818`, `44.6 MB` | `wo_EvalCa 0.1166 (p=0.0027)`, `wo_ExcCa 0.1600 (p=0.0057)` | `DenseMLP 0.1681`, `EPropRSNN 0.3699`, `SmallGRU 0.7447` | Thắng tuyệt đối ablation Ca²⁺; thua mạng có hồi quy nhanh `W_rec` (`ADR-011`). |
+| **Tầng 1** (Killer Scaled) | **CHB-MIT 65h EEG** (`~205k`, `T=3600`, `1.05%` pos) | `AUROC 0.9019`, `AUPRC 0.2298`, **`5.3 MB` O(1)** | `wo_ExcCa 0.8888`, `wo_EvalCa FAR 1.35 vs 0.93` | `EPropRSNN 0.8148`, `SmallGRU 0.8862 / 0.3381` (`721.8 MB`) | **`136.2×` VRAM**, vượt `SmallGRU`/`EProp` về `AUROC`; thua `SmallGRU` về `AUPRC`/`FAR` (`ADR-011`). |
+| **Tầng 2** (Phi-Sinh học) | **Permuted Row-MNIST** (`~158k`, **3 tầng ẩn**, `T=28`) | `Acc 0.6932`, `32.8 MB` | `wo_Dendrite 0.5936 (p=0.0015)`, `wo_EvalCa 0.6631 (p=0.0038)` | `EPropRSNN 0.7634`, `DenseMLP 0.9294`, `SmallGRU 0.9545` | Chứng minh trụ cột nhánh gai `+9.96%` ở 3 tầng; thua BPTT/AdamW trên ảnh tĩnh (`ADR-012`). |
+| **Tầng 3** (Mỏ neo thực) | **Sleep-EDF-20 Part A** (`~10k`, 19 bệnh nhân) | `MacroF1 0.6909`, `0.224 ms` (T4) | `wo_EvalCa 0.6758 (p=0.0011)` | `tdan-phase3 0.6784`, `2-Scale EMA 0.7155` | Vượt `tdan-phase3` (`+0.0125`) & nhanh hơn `DenseMLP` trên T4 (`0.224` vs `0.275 ms`). |
+| **Tầng 3** (Mỏ neo thực) | **Sleep-EDF-20 Part B** (4-Block Continual, 0 replay) | `FinalAvgF1 0.6150` | `wo_ExcCa 0.5850 (p=0.0116)` | `tdan-phase3 0.6012`, `2-Scale EMA 0.6094` | **Vượt `2-Scale EMA` & `tdan-phase3`** trên dịch phổ liên-bệnh-nhân không replay. |
+| **Tầng 3** (Mỏ neo thực) | **PTB-XL 12-Lead ECG** (`~10k`, 2,675 bản ghi) | `MacroF1 0.5157`, `0.242 ms` (T4) | `wo_ExcCa 0.5068 (p=0.0574)` | `tdan-phase3 0.5012 (18k)`, `EPropRSNN 0.5156` | Vượt `tdan-phase3` với ít hơn `1.82×` params và **0 tune tay theo dữ liệu**. |
