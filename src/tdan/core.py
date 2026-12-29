@@ -121,12 +121,18 @@ class SelfCalibratingAstrocyte(nn.Module):
     (`theta_{A-1}=1.00, g_{A-1}=12.0, tau_rec=128`) strictly inside 2 variables `(c, r)`.
     """
 
-    def __init__(self, num_astrocytes: int = 6, linear_ema_control: bool = False) -> None:
+    def __init__(
+        self,
+        num_astrocytes: int = 6,
+        linear_ema_control: bool = False,
+        zero_baseline: bool = False,
+    ) -> None:
         super().__init__()
         if num_astrocytes < 1:
             raise ValueError(f"num_astrocytes must be >= 1, got {num_astrocytes}")
         self.num_astrocytes = int(num_astrocytes)
         self.linear_ema_control = bool(linear_ema_control)
+        self.zero_baseline = bool(zero_baseline)
 
         lap = build_cx43_laplacian(num_astrocytes=self.num_astrocytes, topology="ring")
         self.register_buffer("laplacian", lap)
@@ -270,11 +276,17 @@ class SelfCalibratingAstrocyte(nn.Module):
 
         c_next = torch.clamp(c_pos + _ASTRO_DT * dc, min=0.0, max=1.0)
         r_next = torch.clamp(r_pos + _ASTRO_DT * dr, min=0.0, max=1.0)
-        psi = torch.tanh(2.0 * (c_next - _ASTRO_C_BASE))
+        psi = self._compute_psi(c_next)
         return c_next, r_next, psi
 
+    def _compute_psi(self, c: torch.Tensor) -> torch.Tensor:
+        delta = c - _ASTRO_C_BASE
+        if self.zero_baseline:
+            delta = torch.clamp(delta, min=0.0)
+        return torch.tanh(2.0 * delta)
+
     def current_psi(self) -> torch.Tensor:
-        return torch.tanh(2.0 * (self.ca - _ASTRO_C_BASE))
+        return self._compute_psi(self.ca)
 
     @torch.no_grad()
     def step(
@@ -1201,4 +1213,301 @@ class TDANCoreGraphRunner:
             entry["m_buf"].copy_(valid_mask_chunk.transpose(0, 1))  # type: ignore[union-attr]
         entry["graph"].replay()  # type: ignore[union-attr]
         return entry["out_buf"].transpose(0, 1)  # type: ignore[union-attr,return-value]
+
+
+class TripartiteRecurrentNet(nn.Module):
+    """Unified Direction-1 Dual-Timescale Tripartite Recurrent Network (100% local O(1)-VRAM).
+
+    Combines the validated mechanisms from Wave 1/2 & Confirmation Probes:
+      - Fast leaky recurrent soma (`W_rec`, `alpha_m`) with E/I divisive normalization.
+      - Hybrid NMDA / resonant dCaAP dendritic branches with optional fast EPSP/AMPA
+        pre-dendrite synaptic integration (`epsp_alpha > 0`) for sparse spike streams.
+      - Slow heterogeneous excitable Li-Rinzel astrocytes with strictly zero-baseline
+        CICR gating (`psi = tanh(2 * clamp(c - c_base, min=0))`) so resting state injects
+        zero background noise.
+      - Purely local 3-factor Kolen-Pollack learning with Homeostatic Branch-Norm and
+        optional Online Tonic-Prior Dopamine RPE (`use_dopamine_rpe=True`) for imbalanced
+        clinical event detection.
+    """
+
+    def __init__(
+        self,
+        d_in: int,
+        d_hidden: int,
+        d_out: int,
+        num_branches: int = 4,
+        branch_fan_in: int = 64,
+        num_astrocytes: int = 6,
+        alpha_m: float = 0.85,
+        lr: float = 0.02,
+        use_astro: bool = True,
+        zero_baseline_astro: bool = True,
+        linear_ema_astro: bool = False,
+        epsp_alpha: float = 0.0,
+        epsp_gain: float = 1.0,
+        use_dopamine_rpe: bool = False,
+        seed: int = 0,
+    ) -> None:
+        super().__init__()
+        self.d_in = int(d_in)
+        self.d_hidden = int(d_hidden)
+        self.d_out = int(d_out)
+        self.num_branches = int(num_branches)
+        self.branch_fan_in = min(int(branch_fan_in), self.d_in)
+        self.inv_sqrt_k = 1.0 / math.sqrt(float(self.num_branches))
+        self.alpha_m = float(alpha_m)
+        self.lr = float(lr)
+        self.use_astro = bool(use_astro)
+        self.epsp_alpha = float(epsp_alpha)
+        self.epsp_gain = float(epsp_gain)
+        self.use_dopamine_rpe = bool(use_dopamine_rpe)
+
+        gen = torch.Generator().manual_seed(seed * 41 + 3)
+        b_idx = torch.empty((self.d_hidden, self.num_branches, self.branch_fan_in), dtype=torch.long)
+        for h_i in range(self.d_hidden):
+            for k_i in range(self.num_branches):
+                b_idx[h_i, k_i] = torch.randperm(self.d_in, generator=gen)[: self.branch_fan_in]
+        self.register_buffer("branch_idx", b_idx)
+
+        mm = torch.zeros(self.num_branches, dtype=torch.float32)
+        mm[: max(1, self.num_branches // 2)] = 1.0
+        self.register_buffer("monotone_mask", mm.view(1, 1, self.num_branches))
+
+        w_scale = _THETA_DCAAP / math.sqrt(float(self.branch_fan_in))
+        self.W_in = nn.Parameter(
+            torch.randn((self.d_hidden, self.num_branches, self.branch_fan_in), generator=gen) * w_scale
+        )
+        self.b_branch = nn.Parameter(torch.zeros((self.d_hidden, self.num_branches)))
+        self.g_mod = nn.Parameter(torch.zeros((self.d_hidden, self.num_branches)))
+        self.b_mod = nn.Parameter(torch.zeros((self.d_hidden, self.num_branches)))
+
+        rec_scale = 0.85 / math.sqrt(float(self.d_hidden))
+        self.W_rec = nn.Parameter(torch.randn((self.d_hidden, self.d_hidden), generator=gen) * rec_scale)
+        self.g_rec_mod = nn.Parameter(torch.zeros(self.d_hidden))
+        self.b_soma = nn.Parameter(torch.zeros(self.d_hidden))
+
+        out_scale = 1.0 / math.sqrt(float(self.d_hidden))
+        self.W_out = nn.Parameter(torch.randn((self.d_out, self.d_hidden), generator=gen) * out_scale)
+        self.b_out = nn.Parameter(torch.zeros(self.d_out))
+        self.register_buffer("B_out", torch.randn((self.d_out, self.d_hidden), generator=gen) * out_scale)
+
+        self.astrocyte = SelfCalibratingAstrocyte(
+            num_astrocytes=num_astrocytes,
+            linear_ema_control=linear_ema_astro,
+            zero_baseline=zero_baseline_astro,
+        )
+        t_idx = torch.arange(self.d_hidden * self.num_branches, dtype=torch.long).view(
+            self.d_hidden, self.num_branches
+        ) % num_astrocytes
+        self.register_buffer("territory_idx", t_idx)
+        self.register_buffer("soma_territory_idx", torch.arange(self.d_hidden, dtype=torch.long) % num_astrocytes)
+        t_avg = torch.zeros((self.d_hidden * self.num_branches, num_astrocytes), dtype=torch.float32)
+        flat_t = t_idx.reshape(-1)
+        for a_i in range(num_astrocytes):
+            ma = flat_t == a_i
+            cnt = float(ma.sum().clamp(min=1))
+            t_avg[ma, a_i] = 1.0 / cnt
+        self.register_buffer("territory_avg_mat", t_avg)
+
+        self.register_buffer("class_prior", torch.full((self.d_out,), 1.0 / float(self.d_out), dtype=torch.float32))
+        self.rho_in = float(_THETA_DCAAP * _THETA_DCAAP)
+        self.rho_rec = 0.85 * 0.85
+
+        self.register_buffer("v_soma", torch.zeros((1, self.d_hidden), dtype=torch.float32), persistent=False)
+        self.register_buffer("h_prev", torch.zeros((1, self.d_hidden), dtype=torch.float32), persistent=False)
+        self.register_buffer("x_epsp", torch.zeros((1, self.d_in), dtype=torch.float32), persistent=False)
+        self.register_buffer("x_filt", torch.zeros((1, self.d_in), dtype=torch.float32), persistent=False)
+        self.register_buffer("h_filt", torch.zeros((1, self.d_hidden), dtype=torch.float32), persistent=False)
+
+    def count_learnable_params(self) -> int:
+        return int(sum(p.numel() for p in self.parameters()))
+
+    @torch.no_grad()
+    def reset_state(
+        self,
+        batch_size: int = 1,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> None:
+        dev = self.W_out.device if device is None else device
+        dtp = self.W_out.dtype if dtype is None else dtype
+        self.v_soma = torch.zeros((batch_size, self.d_hidden), device=dev, dtype=dtp)
+        self.h_prev = torch.zeros((batch_size, self.d_hidden), device=dev, dtype=dtp)
+        self.x_epsp = torch.zeros((batch_size, self.d_in), device=dev, dtype=dtp)
+        self.x_filt = torch.zeros((batch_size, self.d_in), device=dev, dtype=dtp)
+        self.h_filt = torch.zeros((batch_size, self.d_hidden), device=dev, dtype=dtp)
+        self.astrocyte.reset_state(batch_size=batch_size, device=dev, dtype=dtp)
+
+    @torch.no_grad()
+    def forward_step(
+        self,
+        x: torch.Tensor,
+        freeze_astro: bool = False,
+        valid_mask_f: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        bsz = int(x.shape[0])
+        if self.v_soma.shape[0] != bsz or self.v_soma.device != x.device or self.v_soma.dtype != x.dtype:
+            self.reset_state(bsz, x.device, x.dtype)
+
+        if self.epsp_alpha > 0.0:
+            self.x_epsp.mul_(self.epsp_alpha).add_(x, alpha=(1.0 - self.epsp_alpha) * self.epsp_gain)
+            x_in = self.x_epsp
+        else:
+            x_in = x
+
+        x_b = x_in[:, self.branch_idx]
+        a_pre = (x_b * self.W_in.unsqueeze(0)).sum(dim=-1)
+
+        if self.use_astro:
+            psi_a = self.astrocyte.current_psi()
+            psi = psi_a[:, self.territory_idx]
+            tanh_half = torch.tanh(0.5 * self.g_mod.unsqueeze(0) * psi)
+            gain = 1.0 + 2.0 * tanh_half
+            z = gain * a_pre + self.b_branch.unsqueeze(0) + self.b_mod.unsqueeze(0) * psi
+            psi_soma = psi_a[:, self.soma_territory_idx]
+            tanh_rec = torch.tanh(0.5 * self.g_rec_mod.unsqueeze(0) * psi_soma)
+            g_rec = 1.0 + tanh_rec
+        else:
+            psi = torch.zeros_like(a_pre)
+            tanh_half = torch.zeros_like(a_pre)
+            gain = torch.ones_like(a_pre)
+            z = a_pre + self.b_branch.unsqueeze(0)
+            psi_soma = torch.zeros((bsz, self.d_hidden), device=x.device, dtype=x.dtype)
+            tanh_rec = torch.zeros_like(psi_soma)
+            g_rec = torch.ones_like(psi_soma)
+
+        s_nmda = torch.sigmoid(_BETA_NMDA * z)
+        dp_nmda = _BETA_NMDA * s_nmda * (1.0 - s_nmda)
+        ex = torch.exp(-(z - _THETA_DCAAP).clamp(min=-20.0, max=20.0))
+        s_dc = 1.0 / (1.0 + ex)
+        d_res = 4.0 * s_dc * (1.0 - s_dc) + _ALPHA_TAIL * s_dc
+        dp_res = 4.0 * s_dc * (1.0 - s_dc) * (1.0 - 2.0 * s_dc) + _ALPHA_TAIL * s_dc * (1.0 - s_dc)
+
+        mm = self.monotone_mask.to(dtype=z.dtype)
+        d_act = mm * s_nmda + (1.0 - mm) * d_res
+        d_prime = mm * dp_nmda + (1.0 - mm) * dp_res
+
+        rec_raw = torch.matmul(self.h_prev, self.W_rec.transpose(0, 1))
+        u_soma = d_act.sum(dim=-1) * self.inv_sqrt_k + g_rec * rec_raw + self.b_soma.unsqueeze(0)
+
+        v_next = self.alpha_m * self.v_soma + (1.0 - self.alpha_m) * u_soma
+        rms = torch.sqrt((v_next * v_next).mean(dim=-1, keepdim=True) + 1e-6)
+        h_next = v_next / (_SIGMA_EI + rms)
+
+        self.x_filt.mul_(self.alpha_m).add_(x_in, alpha=1.0 - self.alpha_m)
+        self.h_filt.mul_(self.alpha_m).add_(self.h_prev, alpha=1.0 - self.alpha_m)
+
+        if self.use_astro and not freeze_astro:
+            raw_drive = torch.matmul(
+                d_act.abs().reshape(bsz, -1), self.territory_avg_mat.to(device=x.device, dtype=x.dtype)
+            )
+            self.astrocyte.step(
+                raw_drive,
+                update_homeo=self.training,
+                valid_mask_f=valid_mask_f,
+                rollback_invalid_rows=(valid_mask_f is not None),
+            )
+
+        v_out = torch.matmul(h_next, self.W_out.transpose(0, 1)) + self.b_out.unsqueeze(0)
+        q_out = v_out + torch.sqrt(v_out * v_out + _EPS_Q_WTA)
+        probs = q_out / torch.clamp(q_out.sum(dim=-1, keepdim=True), min=1e-6)
+
+        cache = {
+            "a_pre": a_pre,
+            "psi": psi,
+            "tanh_half": tanh_half,
+            "gain": gain,
+            "d_prime": d_prime,
+            "psi_soma": psi_soma,
+            "tanh_rec": tanh_rec,
+            "g_rec": g_rec,
+            "rec_raw": rec_raw,
+            "v_next": v_next,
+            "h_next": h_next,
+            "v_out": v_out,
+        }
+        self.v_soma = v_next
+        self.h_prev = h_next
+        return probs, cache
+
+    @torch.no_grad()
+    def learn_step(
+        self,
+        x: torch.Tensor,
+        target_onehot: torch.Tensor,
+        valid_mask_f: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        probs, c = self.forward_step(x, freeze_astro=False, valid_mask_f=valid_mask_f)
+        bsz = int(x.shape[0])
+
+        if valid_mask_f is not None:
+            m_f = valid_mask_f.to(device=x.device, dtype=x.dtype)
+            v_sum = m_f.sum()
+            has_valid = (v_sum > 0.0).to(dtype=x.dtype)
+            inv_b = has_valid / torch.clamp(v_sum, min=1.0)
+            m_col: Optional[torch.Tensor] = m_f.unsqueeze(-1)
+        else:
+            has_valid = x.new_ones(())
+            inv_b = x.new_tensor(1.0 / float(max(1, bsz)))
+            m_col = None
+
+        if self.use_dopamine_rpe:
+            y_mean = (target_onehot * m_col).sum(dim=0) * inv_b if m_col is not None else target_onehot.mean(dim=0)
+            self.class_prior.mul_(1.0 - has_valid * 0.01).add_(y_mean, alpha=0.01)
+            w_cls = torch.clamp(1.0 / (float(self.d_out) * self.class_prior.clamp(min=0.01)), 0.25, 12.0)
+            w_sample: Optional[torch.Tensor] = (target_onehot * w_cls.unsqueeze(0)).sum(dim=-1, keepdim=True)
+        else:
+            w_sample = None
+
+        sv = torch.sqrt(c["v_out"] * c["v_out"] + _EPS_Q_WTA)
+        err_out = (2.0 / sv) * (target_onehot - probs)
+        if w_sample is not None:
+            err_out = err_out * w_sample
+        if m_col is not None:
+            err_out = err_out * m_col
+
+        g_wout = torch.matmul(err_out.transpose(0, 1), c["h_next"]) * inv_b
+        g_bout = err_out.sum(dim=0) * inv_b
+        self.W_out.add_(has_valid * self.lr * torch.clamp(g_wout, -1.0, 1.0))
+        self.b_out.add_(has_valid * self.lr * torch.clamp(g_bout, -1.0, 1.0))
+        self.B_out.add_(has_valid * self.lr * (torch.clamp(g_wout, -1.0, 1.0) - _LAMBDA_KP * self.B_out))
+
+        u_ap = torch.matmul(err_out, self.B_out)
+        v_p = c["v_next"]
+        rms_p = torch.sqrt((v_p * v_p).mean(dim=-1, keepdim=True) + 1e-6)
+        denom_p = _SIGMA_EI + rms_p
+        delta_loc = (1.0 + 1.25 * v_p.abs()) * torch.tanh(u_ap)
+        q_p = (delta_loc * v_p) / (denom_p * denom_p * rms_p)
+        dv = (delta_loc / denom_p) - v_p * q_p.mean(dim=-1, keepdim=True)
+        if m_col is not None:
+            dv = dv * m_col
+
+        dv_rec = dv * c["g_rec"]
+        g_wrec = torch.matmul(dv_rec.transpose(0, 1), self.h_filt) * inv_b
+        rec_norm_sq = (self.W_rec * self.W_rec).sum(dim=-1, keepdim=True)
+        homeo_rec = _ETA_HOMEO * (rec_norm_sq - self.rho_rec) * self.W_rec
+        self.W_rec.add_(has_valid * self.lr * (torch.clamp(g_wrec, -1.0, 1.0) - homeo_rec))
+        self.b_soma.add_(has_valid * self.lr * torch.clamp(dv.sum(dim=0) * inv_b, -1.0, 1.0))
+
+        da = (dv.unsqueeze(-1) * c["d_prime"]) * self.inv_sqrt_k
+        da_gain = da * c["gain"]
+        xf_b = self.x_filt[:, self.branch_idx]
+        g_win = (da_gain.unsqueeze(-1) * xf_b).sum(dim=0) * inv_b
+        meta_in = 1.0 / (1.0 + _GAMMA_META * self.W_in * self.W_in)
+        in_norm_sq = (self.W_in * self.W_in).sum(dim=-1, keepdim=True)
+        homeo_in = _ETA_HOMEO * (in_norm_sq - self.rho_in) * self.W_in
+        self.W_in.add_(has_valid * self.lr * (torch.clamp(g_win, -1.0, 1.0) * meta_in - homeo_in))
+        self.b_branch.add_(has_valid * self.lr * torch.clamp(da.sum(dim=0) * inv_b, -1.0, 1.0))
+
+        if self.use_astro:
+            lr_m = has_valid * (self.lr * _MOD_LR_RATIO)
+            dg_mod = (da * (1.0 - c["tanh_half"] * c["tanh_half"]) * c["psi"] * c["a_pre"]).sum(dim=0) * inv_b
+            db_mod = (da * c["psi"]).sum(dim=0) * inv_b
+            dg_rec = (
+                dv * 0.5 * (1.0 - c["tanh_rec"] * c["tanh_rec"]) * c["psi_soma"] * c["rec_raw"]
+            ).sum(dim=0) * inv_b
+            self.g_mod.add_(lr_m * (torch.clamp(dg_mod, -1.0, 1.0) - _LAMBDA_MOD_DECAY * self.g_mod))
+            self.b_mod.add_(lr_m * (torch.clamp(db_mod, -1.0, 1.0) - _LAMBDA_MOD_DECAY * self.b_mod))
+            self.g_rec_mod.add_(lr_m * (torch.clamp(dg_rec, -1.0, 1.0) - _LAMBDA_MOD_DECAY * self.g_rec_mod))
+        return probs
 
