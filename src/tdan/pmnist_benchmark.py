@@ -185,6 +185,7 @@ def _eval_tdan_pmnist(
     batch_size: int,
     device: torch.device,
 ) -> Tuple[float, float]:
+    model.eval()
     n = int(x_data.shape[0])
     preds_all: List[torch.Tensor] = []
     with torch.no_grad():
@@ -239,6 +240,7 @@ def train_eval_tdan_pmnist(
     n_classes = int(dataset.n_classes)
 
     for epoch in range(epochs):
+        model.train()
         g_ep = torch.Generator().manual_seed(seed * 1000 + epoch)
         perm = torch.randperm(n_train, generator=g_ep)
         for start in range(0, n_train - batch_size + 1, batch_size):
