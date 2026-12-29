@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Sequence, Tuple
 import torch
 
 from .core import TDANCore
-from .sleep_staging import parse_edf_header
+from .edf_io import parse_edf_header
 
 CHBMIT_BASE_URL: str = "https://physionet.org/files/chbmit/1.0.0"
 
