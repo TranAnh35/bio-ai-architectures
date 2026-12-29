@@ -331,9 +331,9 @@ def main() -> None:
     w_gru = match_scaled_width(target_params, lambda w: ScaledGRU(28, w, 10))
     w_eprop = match_scaled_width(target_params, lambda w: ScaledEPropRSNN(28, w, 10))
 
-    print(f"[Task 21] Device={dev}, TargetParams={target_params}, widths=(MLP:{w_mlp}, GRU:{w_gru}, EProp:{w_eprop})")
+    print(f"[Task 21] Device={dev}, TargetParams={target_params}, widths=(MLP:{w_mlp}, GRU:{w_gru}, EProp:{w_eprop})", flush=True)
     ds = load_pmnist_dataset(args.data_dir)
-    print(f"[Task 21] Loaded Permuted Row-Sequential MNIST: Train={len(ds.train_x)} Val={len(ds.val_x)} Test={len(ds.test_x)}")
+    print(f"[Task 21] Loaded Permuted Row-Sequential MNIST: Train={len(ds.train_x)} Val={len(ds.val_x)} Test={len(ds.test_x)}", flush=True)
 
     models_order = [
         "TDANCore_Full",
@@ -367,7 +367,7 @@ def main() -> None:
             all_runs[mname].append(res)
             with open(telemetry_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(res) + "\n")
-            print(f"  [seed {seed}] {mname}: acc={res['test_acc']:.4f} f1={res['macro_f1']:.4f} ms={res['wall_ms_per_step']:.3f} kp={res['kp_cos_layers']}")
+            print(f"  [seed {seed}] {mname}: acc={res['test_acc']:.4f} f1={res['macro_f1']:.4f} ms={res['wall_ms_per_step']:.3f} kp={res['kp_cos_layers']}", flush=True)
 
         for mname, fn, w in [
             ("DenseMLP", _train_eval_mlp, w_mlp),
@@ -379,7 +379,7 @@ def main() -> None:
             all_runs[mname].append(res)
             with open(telemetry_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(res) + "\n")
-            print(f"  [seed {seed}] {mname}: acc={res['test_acc']:.4f} f1={res['macro_f1']:.4f} ms={res['wall_ms_per_step']:.3f}")
+            print(f"  [seed {seed}] {mname}: acc={res['test_acc']:.4f} f1={res['macro_f1']:.4f} ms={res['wall_ms_per_step']:.3f}", flush=True)
 
     def _agg(vals: List[float]) -> Tuple[float, float]:
         mean = sum(vals) / len(vals)

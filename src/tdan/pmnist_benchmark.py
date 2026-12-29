@@ -247,14 +247,14 @@ def train_eval_tdan_pmnist(
             yb = dataset.train_y[idx].to(device=dev, dtype=torch.long)
             y_oh = torch.zeros(batch_size, n_classes, device=dev, dtype=torch.float32)
             y_oh.scatter_(1, yb.unsqueeze(1), 1.0)
-            y_seq = y_oh.unsqueeze(0).expand(7, batch_size, n_classes).contiguous()
+            y_seq = y_oh.unsqueeze(1).expand(batch_size, 7, n_classes).contiguous()
 
             model.reset_state(batch_size, device=dev, dtype=torch.float32)
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
             t0 = time.perf_counter()
             for c_start in range(0, 28, 7):
-                x_chunk = xb[:, c_start : c_start + 7, :].transpose(0, 1).contiguous()
+                x_chunk = xb[:, c_start : c_start + 7, :].contiguous()
                 runner.step_train_chunk(x_chunk, y_seq)
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
