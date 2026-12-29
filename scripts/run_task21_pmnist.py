@@ -242,7 +242,7 @@ def _train_eval_eprop(
     device: torch.device,
     save_path: str,
 ) -> Dict[str, object]:
-    model = ScaledEPropRSNN(28, d_hidden, 10, lr=2e-3, seed=seed).to(device)
+    model = ScaledEPropRSNN(28, d_hidden, 10, lr=1.5e-2, seed=seed).to(device)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
         base_alloc = torch.cuda.memory_allocated(device)
@@ -262,10 +262,16 @@ def _train_eval_eprop(
             idx = perm[s : s + batch_size]
             xb = ds.train_x[idx].to(device)
             yb = ds.train_y[idx].to(device)
+            y_oh = F.one_hot(yb, num_classes=10).float()
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             t0 = time.perf_counter()
-            model.train_sequence_online(xb, yb, warmup_steps=14)
+            model.reset_state(batch_size=batch_size)
+            for t in range(28):
+                if t < 14:
+                    model.forward_step(xb[:, t, :])
+                else:
+                    model.learn_step(xb[:, t, :], y_oh)
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             if ep == 0 and len(step_ms) < 50:
@@ -275,8 +281,14 @@ def _train_eval_eprop(
             preds = []
             for s in range(0, int(ds.val_x.shape[0]), 256):
                 xb = ds.val_x[s : s + 256].to(device)
-                logits = model.eval_sequence(xb, warmup_steps=14)
-                preds.append(logits.argmax(dim=-1))
+                bsz = xb.shape[0]
+                model.reset_state(batch_size=bsz)
+                out_acc = torch.zeros(bsz, 10, device=device)
+                for t in range(28):
+                    logits_t, _ = model.forward_step(xb[:, t, :])
+                    if t >= 14:
+                        out_acc = out_acc + logits_t
+                preds.append(out_acc.argmax(dim=-1))
             val_acc, _ = compute_multiclass_acc_f1(torch.cat(preds), ds.val_y.to(device), 10)
         if val_acc > best_val:
             best_val = val_acc
@@ -293,8 +305,14 @@ def _train_eval_eprop(
         preds = []
         for s in range(0, int(ds.test_x.shape[0]), 256):
             xb = ds.test_x[s : s + 256].to(device)
-            logits = model.eval_sequence(xb, warmup_steps=14)
-            preds.append(logits.argmax(dim=-1))
+            bsz = xb.shape[0]
+            model.reset_state(batch_size=bsz)
+            out_acc = torch.zeros(bsz, 10, device=device)
+            for t in range(28):
+                logits_t, _ = model.forward_step(xb[:, t, :])
+                if t >= 14:
+                    out_acc = out_acc + logits_t
+            preds.append(out_acc.argmax(dim=-1))
         test_acc, test_f1 = compute_multiclass_acc_f1(torch.cat(preds), ds.test_y.to(device), 10)
 
     return {
