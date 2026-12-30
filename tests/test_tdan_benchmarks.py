@@ -41,20 +41,20 @@ def test_multilayer_tripartite_recurrent_local_learning_updates_all_layers() -> 
         branch_fan_in=12,
         num_astrocytes=6,
         use_astro=True,
-        zero_baseline_astro=True,
-        use_struct_protect=True,
-        epsp_alpha=0.80,
-        epsp_gain=2.0,
-        use_dopamine_rpe=True,
         seed=7,
     )
     assert len(net.layers) == 2
     assert not net.layers[0].has_input_feedback
     assert net.layers[1].has_input_feedback
 
+    # Verify heterogeneous membrane time constants span fast-to-slow (no scalar 0.85 hardcode)
+    alpha0_init = torch.sigmoid(net.layers[0].theta_alpha).detach().clone()
+    assert float(alpha0_init.min()) < 0.25 and float(alpha0_init.max()) > 0.90
+
     w0_before = net.layers[0].W_in.detach().clone()
     w1_before = net.layers[1].W_in.detach().clone()
     wrec0_before = net.layers[0].W_rec.detach().clone()
+    theta0_before = net.layers[0].theta_alpha.detach().clone()
 
     g = torch.Generator().manual_seed(0)
     x = torch.randn((8, 16), generator=g)
@@ -66,10 +66,11 @@ def test_multilayer_tripartite_recurrent_local_learning_updates_all_layers() -> 
         assert torch.all(torch.isfinite(probs))
         assert torch.allclose(probs.sum(dim=-1), torch.ones(8), atol=1e-4)
 
-    # Both deep layers & fast recurrent weights must update purely locally (no autograd)
+    # All deep weights, fast recurrent weights, AND membrane time constants adapt purely locally
     assert not torch.equal(w0_before, net.layers[0].W_in)
     assert not torch.equal(w1_before, net.layers[1].W_in)
     assert not torch.equal(wrec0_before, net.layers[0].W_rec)
+    assert not torch.equal(theta0_before, net.layers[0].theta_alpha)
     for p in net.parameters():
         assert p.grad is None
 
