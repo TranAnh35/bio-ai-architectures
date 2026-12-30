@@ -1218,16 +1218,17 @@ class TDANCoreGraphRunner:
 class TripartiteRecurrentLayer(nn.Module):
     """Single recurrent tripartite layer with heterogeneous learnable membrane timescales.
 
-    Addresses all 5 mechanistic conflicts identified in multi-arena stress tests:
-      1. Heterogeneous log-spaced + locally learnable membrane constants `alpha_m[H]` in (0.05, 0.96)
-         via exact O(B*H) local e-prop sensitivity trace `e_alpha` (Perez-Nieves et al., Nat. Comm. 2021),
-         replacing the hardcoded scalar `alpha_m=0.85` and `_LAMBDA_E=0.70`.
-      2. Dynamic 3-cohort presynaptic traces (`fast / medium / slow`) tracking each cohort's learned
-         mean `alpha_m` in strictly O(B*(D+H)) memory.
-      3. Unit-peak NMDA branch slope (`beta=2.0`, matching dCaAP peak slope) eliminating 16x/256x
-         gradient attenuation vs readout/recurrence.
-      4. Strictly positive multiplicative astrocyte gain `exp(tanh(g_mod * psi)) in (0.37, 2.72)`
-         (equals 1.0 at rest `psi=0`), eliminating unbiological negative gain sign-flips.
+    Unifies the canonical TDAN dendritic-astrocyte biophysics into a single zero-hardcode recurrent block:
+      1. Canonical zero-centered signed hybrid NMDA (`tanh(u)*(1 - beta/(1+u^2))`) + resonant dCaAP
+         (`u*exp(0.25*(1-u^4)) + alpha*tanh(u)`) dendritic branches (`d(0) = 0`, full signed E/I
+         balance — eliminating positive DC rank-1 collapse and silent-input astrocyte firing).
+      2. Heterogeneous log-spaced + locally learnable membrane constants `alpha_m[H]` in `(0.05, 0.96)`
+         via exact `O(B*H)` local e-prop sensitivity trace `e_alpha` (Perez-Nieves et al., Nat. Comm. 2021)
+         with dynamic 3-cohort presynaptic traces (`fast / medium / slow`).
+      3. Strictly positive multiplicative astrocyte gain `exp(tanh(g_mod * psi)) in (0.37, 2.72)`
+         (equals `1.0` at rest `psi=0`) + persistent mastery-gated perisynaptic ensheathment state
+         `s_ensheath[A]` (Bernardinelli et al., Curr. Biol. 2014).
+      4. Cohort-chunked sparse branch gather cutting peak sparse VRAM by 3x with zero mathematical change.
     """
 
     def __init__(
@@ -1321,6 +1322,10 @@ class TripartiteRecurrentLayer(nn.Module):
         self.rho_in = float(_THETA_DCAAP * _THETA_DCAAP)
         self.rho_rec = 0.85 * 0.85
 
+        # Persistent perisynaptic astrocytic process (PAP) structural ensheathment state [A] in [0, 1]
+        # Starts naive (0.0 -> full plasticity) and consolidates asymmetrically upon low-error mastery.
+        self.register_buffer("s_ensheath", torch.zeros(num_astrocytes, dtype=torch.float32))
+
         self.register_buffer("v_soma", torch.zeros((1, self.d_hidden), dtype=torch.float32), persistent=False)
         self.register_buffer("h_prev", torch.zeros((1, self.d_hidden), dtype=torch.float32), persistent=False)
         self.register_buffer("e_alpha", torch.zeros((1, self.d_hidden), dtype=torch.float32), persistent=False)
@@ -1359,8 +1364,13 @@ class TripartiteRecurrentLayer(nn.Module):
                 bsz, self.d_hidden, self.num_branches
             )
         else:
-            x_b = x[:, self.branch_idx]
-            a_pre = (x_b * self.W_in.unsqueeze(0)).sum(dim=-1)
+            # Cohort-chunked sparse gather: exact same math with 3x lower peak VRAM on high-D inputs (e.g. SHD)
+            a_pre = torch.empty((bsz, self.d_hidden, self.num_branches), device=x.device, dtype=x.dtype)
+            for lo, hi in self.cohort_bounds:
+                if hi <= lo:
+                    continue
+                x_b = x[:, self.branch_idx[lo:hi]]
+                a_pre[:, lo:hi, :] = (x_b * self.W_in[lo:hi].unsqueeze(0)).sum(dim=-1)
 
         if self.use_astro:
             psi_a = self.astrocyte.current_psi()
@@ -1381,17 +1391,22 @@ class TripartiteRecurrentLayer(nn.Module):
             th_rec = torch.zeros_like(psi_soma)
             g_rec = torch.ones_like(psi_soma)
 
-        # Hybrid NMDA (unit-peak beta=2.0 matching dCaAP slope!) + resonant dCaAP
-        beta_nmda = 2.0
-        s_nmda = torch.sigmoid(beta_nmda * z)
-        dp_nmda = beta_nmda * s_nmda * (1.0 - s_nmda)
-        ex = torch.exp(-(z - _THETA_DCAAP).clamp(min=-20.0, max=20.0))
-        s_dc = 1.0 / (1.0 + ex)
-        d_res = 4.0 * s_dc * (1.0 - s_dc) + _ALPHA_TAIL * s_dc
-        dp_res = 4.0 * s_dc * (1.0 - s_dc) * (1.0 - 2.0 * s_dc) + _ALPHA_TAIL * s_dc * (1.0 - s_dc)
+        # Canonical zero-centered signed cooperative NMDA + resonant dCaAP (d(0)=0, exact Master Spec match)
+        u = z / _THETA_DCAAP
+        u2 = u * u
+        th = torch.tanh(u)
+        s_inv = 1.0 / (1.0 + u2)
+        nmda_fac = 1.0 - _BETA_NMDA * s_inv
+        d_nmda = th * nmda_fac
+        dp_nmda = ((1.0 - th * th) * nmda_fac + (2.0 * _BETA_NMDA) * u * th * (s_inv * s_inv)) / _THETA_DCAAP
+
+        u4 = u2 * u2
+        env = torch.exp(torch.clamp(0.25 * (1.0 - u4), min=-60.0))
+        d_res = u * env + _ALPHA_TAIL * th
+        dp_res = ((1.0 - u4) * env + _ALPHA_TAIL * (1.0 - th * th)) / _THETA_DCAAP
 
         mm = self.monotone_mask.to(dtype=z.dtype)
-        d_act = mm * s_nmda + (1.0 - mm) * d_res
+        d_act = mm * d_nmda + (1.0 - mm) * d_res
         d_prime = mm * dp_nmda + (1.0 - mm) * dp_res
 
         rec_raw = torch.matmul(self.h_prev, self.W_rec.transpose(0, 1))
@@ -1406,22 +1421,34 @@ class TripartiteRecurrentLayer(nn.Module):
         rms = torch.sqrt((v_next * v_next).mean(dim=-1, keepdim=True) + 1e-6)
         h_next = v_next / (_SIGMA_EI + rms)
 
-        # Dynamic 3-cohort presynaptic traces driven by learned cohort mean alpha_c (zero hardcoded lambda!)
+        # Dynamic 3-cohort presynaptic traces driven by learned cohort mean alpha_c (zero-sync lerp_!)
         for c_i, (lo, hi) in enumerate(self.cohort_bounds):
             if hi > lo:
                 a_c = alpha[0, lo:hi].mean()
-                self.x_filt_c[c_i].mul_(a_c).add_(x, alpha=1.0 - a_c)
-                self.h_filt_c[c_i].mul_(a_c).add_(self.h_prev, alpha=1.0 - a_c)
+                one_minus_a = 1.0 - a_c
+                self.x_filt_c[c_i].lerp_(x, one_minus_a)
+                self.h_filt_c[c_i].lerp_(self.h_prev, one_minus_a)
 
         if self.use_astro and not freeze_astro:
             raw_drive = torch.matmul(
                 d_act.abs().reshape(bsz, -1), self.territory_avg_mat.to(device=x.device, dtype=x.dtype)
             )
+            if valid_mask_f is not None:
+                m_f = valid_mask_f.to(device=x.device, dtype=x.dtype)
+                v_sum = m_f.sum()
+                has_valid_a: float | torch.Tensor = (v_sum > 0.0).to(dtype=x.dtype)
+                inv_valid_a: Optional[float | torch.Tensor] = has_valid_a / torch.clamp(v_sum, min=1.0)
+            else:
+                m_f = None
+                has_valid_a = 1.0
+                inv_valid_a = None
             self.astrocyte.step(
                 raw_drive,
                 update_homeo=self.training,
-                valid_mask_f=valid_mask_f,
-                rollback_invalid_rows=(valid_mask_f is not None),
+                valid_mask_f=m_f,
+                has_valid=has_valid_a,
+                inv_valid=inv_valid_a,
+                rollback_invalid_rows=(m_f is not None),
             )
 
         cache = {
@@ -1447,17 +1474,17 @@ class TripartiteRecurrentNet(nn.Module):
     """Unified Direction-1 Multi-Layer Dual-Timescale Tripartite Recurrent Network (100% local O(1)-VRAM).
 
     Single universal configuration across all domains (zero per-dataset flag hardcoding):
+      - Canonical zero-centered signed hybrid NMDA / resonant dCaAP dendritic branches (`d(0) = 0`)
+        with cohort-chunked sparse gather (`3x` lower peak VRAM) + FastRec soma.
       - Heterogeneous log-spaced + locally learnable membrane timescales `alpha_m[H]`
         (Perez-Nieves et al., Nature Communications 2021) with dynamic 3-cohort traces.
-      - Hybrid NMDA (`beta=2.0`) / resonant dCaAP dendritic branches + FastRec soma.
       - Zero-baseline excitable Li-Rinzel astrocytes with strictly positive multiplicative gain
         `exp(tanh(g_mod * psi))`, conservative glial plasticity (`0.5 * lr` — no modulator stealing),
-        and suprathreshold `psi`-gated structural consolidation (`p_struct = 1.0` at rest!).
-      - Apical-tuft E/I divisive normalization (`u_ap / (sigma + rms(u_ap))`) preserving local
-        credit-assignment amplitude across arbitrary depth (curing 256x 2-layer vanishing gradients).
+        and mastery-gated hysteretic perisynaptic ensheathment (`s_ensheath[A]`, Bernardinelli 2014).
+      - Direct cortico-thalamic Layer-1 apical shortcut (`B_direct_l`) + unit-rest-gain apical
+        divisive normalization (`u_ap / (1 + rms(u_ap))`) for multi-layer local credit assignment.
       - Biophysical Exponential Escape-Rate Divisive PV-WTA readout (Nessler et al., 2013) +
-        universal self-calibrating Online Tonic-Prior Dopamine RPE (auto-no-op on balanced datasets,
-        auto-boost on imbalanced clinical datasets).
+        universal self-calibrating Online Tonic-Prior Dopamine RPE.
     """
 
     def __init__(
@@ -1516,7 +1543,17 @@ class TripartiteRecurrentNet(nn.Module):
         self.W_out = nn.Parameter(torch.randn((self.d_out, self.d_hidden), generator=gen) * out_scale)
         self.b_out = nn.Parameter(torch.zeros(self.d_out))
         self.register_buffer("B_out", torch.randn((self.d_out, self.d_hidden), generator=gen) * out_scale)
+        # Direct cortico-thalamic Layer-1 apical feedback buffers for deeper hidden layers (zero weight transport)
+        # Scaled at 0.5 / sqrt(H_l) to bootstrap early learning without overriding aligned Kolen-Pollack B_in late
+        for idx in range(len(self.layers) - 1):
+            h_dim_l = self.layers[idx].d_hidden
+            dir_scale = 0.5 / math.sqrt(float(h_dim_l))
+            self.register_buffer(
+                f"B_direct_{idx}",
+                torch.randn((self.d_out, h_dim_l), generator=gen) * dir_scale,
+            )
         self.register_buffer("class_prior", torch.full((self.d_out,), 1.0 / float(self.d_out), dtype=torch.float32))
+        self.register_buffer("class_cert", torch.zeros(self.d_out, dtype=torch.float32))
 
     def count_learnable_params(self) -> int:
         return int(sum(p.numel() for p in self.parameters()))
@@ -1590,11 +1627,32 @@ class TripartiteRecurrentNet(nn.Module):
         if m_col is not None:
             err_out = err_out * m_col
 
+        # Persistent per-class mastery certainty EMA (immune to single-class batch imbalance cancellation!)
+        # Geometric mean across classes stays ~0.0 on CHB-MIT until BOTH background and seizures are mastered.
+        p_true = (target_onehot * probs).sum(dim=-1, keepdim=True)
+        c_inv = 1.0 / float(self.d_out)
+        cert_i = torch.clamp((p_true - c_inv) / max(1e-6, 1.0 - c_inv), min=0.0, max=1.0)
+        oh_valid = target_onehot * m_col if m_col is not None else target_onehot
+        cnt_c = oh_valid.sum(dim=0)
+        present_c = (cnt_c > 0.0).to(dtype=x.dtype)
+        batch_cert_c = (oh_valid * cert_i).sum(dim=0) / torch.clamp(cnt_c, min=1.0)
+        self.class_cert.add_(has_valid * present_c * 0.02 * (batch_cert_c - self.class_cert))
+        self.class_cert.clamp_(0.0, 1.0)
+        mean_cert = torch.clamp(
+            torch.exp(torch.log(self.class_cert + 1e-3).mean()) - 1e-3,
+            min=0.0,
+            max=1.0,
+        )
+
+        # Symmetric mild Kolen-Pollack decay (0.005) on BOTH W_out and B_out: guarantees alignment
+        # without collapsing B_out norm across T=3600 interictal EEG timesteps!
         g_wout = torch.matmul(err_out.transpose(0, 1), cache["h_last"]) * inv_b
         g_bout = err_out.sum(dim=0) * inv_b
-        self.W_out.add_(has_valid * self.lr * torch.clamp(g_wout, -1.0, 1.0))
+        g_wout_c = torch.clamp(g_wout, -1.0, 1.0)
+        lambda_kp_out = 0.005
+        self.W_out.add_(has_valid * self.lr * (g_wout_c - lambda_kp_out * self.W_out))
         self.b_out.add_(has_valid * self.lr * torch.clamp(g_bout, -1.0, 1.0))
-        self.B_out.add_(has_valid * self.lr * (torch.clamp(g_wout, -1.0, 1.0) - _LAMBDA_KP * self.B_out))
+        self.B_out.add_(has_valid * self.lr * (g_wout_c - lambda_kp_out * self.B_out))
 
         u_ap = torch.matmul(err_out, self.B_out)
         layer_caches: List[Dict[str, torch.Tensor]] = cache["layers"]
@@ -1603,9 +1661,14 @@ class TripartiteRecurrentNet(nn.Module):
             lyr = self.layers[idx]
             lc = layer_caches[idx]
 
-            # Apical-tuft E/I divisive normalization (Larkum 2013 / Payeur 2021): cures 256x deep vanishing!
+            # Direct cortico-thalamic Layer-1 apical shortcut in multi-layer stacks (Larkum 2013 / Payeur 2021)
+            if idx < len(self.layers) - 1:
+                b_dir: torch.Tensor = getattr(self, f"B_direct_{idx}")
+                u_ap = torch.matmul(err_out, b_dir) + u_ap
+
+            # Unit-rest-gain apical divisive normalization: zero small-noise amplification, bounded high error
             u_rms = torch.sqrt((u_ap * u_ap).mean(dim=-1, keepdim=True) + 1e-6)
-            u_ap_norm = u_ap / (_SIGMA_EI + u_rms)
+            u_ap_norm = u_ap / (1.0 + u_rms)
 
             v_p = lc["v_next"]
             rms_p = torch.sqrt((v_p * v_p).mean(dim=-1, keepdim=True) + 1e-6)
@@ -1634,12 +1697,21 @@ class TripartiteRecurrentNet(nn.Module):
                     u_ap = torch.zeros((bsz, lyr.d_in), device=x.device, dtype=x.dtype)
                     u_ap.scatter_add_(1, lyr.branch_idx.reshape(1, -1).expand(bsz, -1), contrib.reshape(bsz, -1))
 
-            # Suprathreshold psi-gated structural consolidation (strictly 1.0 at rest: zero early slowdown!)
+            # Mastery-gated hysteretic astrocyte ensheathment (Bernardinelli 2014):
+            # Naive territories (s_ensheath ~ 0) learn at full speed; mastered territories consolidate
+            # and retract 10x slower to protect prior knowledge across continual domain shifts.
             if self.use_astro and self.use_struct_protect:
                 psi_a = lyr.astrocyte.current_psi()
                 psi_mean_a = (psi_a * m_col).sum(dim=0) * inv_b if m_col is not None else psi_a.mean(dim=0)
-                p_struct_hk = (1.0 - _STRUCT_PROTECT * psi_mean_a[lyr.territory_idx]).unsqueeze(-1)
-                p_struct_h = (1.0 - _STRUCT_PROTECT * psi_mean_a[lyr.soma_territory_idx]).unsqueeze(-1)
+                target_s = psi_mean_a * mean_cert
+                diff_s = target_s - lyr.s_ensheath
+                ds_ensheath = 0.005 * torch.clamp(diff_s, min=0.0) - 0.0005 * torch.clamp(-diff_s, min=0.0)
+                lyr.s_ensheath.add_(has_valid * ds_ensheath)
+                lyr.s_ensheath.clamp_(0.0, 1.0)
+                # Transient psi_mean_a gates induction; persistent morphological s_ensheath protects even at rest!
+                eff_prot_a = lyr.s_ensheath
+                p_struct_hk = (1.0 - _STRUCT_PROTECT * eff_prot_a[lyr.territory_idx]).unsqueeze(-1)
+                p_struct_h = (1.0 - _STRUCT_PROTECT * eff_prot_a[lyr.soma_territory_idx]).unsqueeze(-1)
             else:
                 p_struct_hk = x.new_ones((1, 1, 1))
                 p_struct_h = x.new_ones((1, 1))
