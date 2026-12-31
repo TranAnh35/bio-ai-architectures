@@ -1604,18 +1604,28 @@ class TripartiteRecurrentNet(nn.Module):
             m_f = valid_mask_f.to(device=x.device, dtype=x.dtype)
             v_sum = m_f.sum()
             has_valid = (v_sum > 0.0).to(dtype=x.dtype)
-            inv_b = has_valid / torch.clamp(v_sum, min=1.0)
+            inv_b: float | torch.Tensor = has_valid / torch.clamp(v_sum, min=1.0)
             m_col: Optional[torch.Tensor] = m_f.unsqueeze(-1)
         else:
             has_valid = x.new_ones(())
-            inv_b = x.new_tensor(1.0 / float(max(1, bsz)))
+            inv_b = 1.0 / float(max(1, bsz))
             m_col = None
 
         if self.use_dopamine_rpe:
             y_mean = (target_onehot * m_col).sum(dim=0) * inv_b if m_col is not None else target_onehot.mean(dim=0)
-            self.class_prior.mul_(1.0 - has_valid * 0.01).add_(y_mean, alpha=0.01)
-            # Auto-normalizes to ~1.0 on balanced datasets, boosts rare events on imbalanced datasets
-            w_cls = torch.clamp(1.0 / (float(self.d_out) * self.class_prior.clamp(min=0.01)), 0.5, 10.0)
+            # Slow online class-prior EMA (tau=1000 steps; spans full ultradian sleep/EEG cycles, zero-sync lerp_)
+            self.class_prior.lerp_(
+                y_mean.to(dtype=self.class_prior.dtype),
+                (has_valid * 0.001).to(dtype=self.class_prior.dtype),
+            )
+            # L3 online square-root inverse-frequency class gain (honestly de-biologized):
+            # Auto-normalizes to 1.0 on balanced data, avoids runaway bias on moderate imbalance (Sleep-EDF),
+            # and preserves up to 10x rare-event gain (14.1x pos:neg ratio on 0.2% CHB-MIT seizures).
+            w_cls = torch.clamp(
+                torch.sqrt(1.0 / (float(self.d_out) * self.class_prior.clamp(min=1e-4))),
+                0.5,
+                10.0,
+            ).to(dtype=x.dtype)
             w_sample: Optional[torch.Tensor] = (target_onehot * w_cls.unsqueeze(0)).sum(dim=-1, keepdim=True)
         else:
             w_sample = None
@@ -1644,15 +1654,23 @@ class TripartiteRecurrentNet(nn.Module):
             max=1.0,
         )
 
-        # Symmetric mild Kolen-Pollack decay (0.005) on BOTH W_out and B_out: guarantees alignment
-        # without collapsing B_out norm across T=3600 interictal EEG timesteps!
+        # Symmetric mild Kolen-Pollack decay (0.005) + causal 1-step-prior last-layer astrocyte ensheathment
+        # on readout columns: guarantees exact W_out/B_out contraction D_{t+1} = (1 - lr * p * 0.005) * D_t
+        # while ultra-mild b_out decay (1e-4) preserves 0.2% rare-event log-odds calibration on CHB-MIT.
         g_wout = torch.matmul(err_out.transpose(0, 1), cache["h_last"]) * inv_b
         g_bout = err_out.sum(dim=0) * inv_b
         g_wout_c = torch.clamp(g_wout, -1.0, 1.0)
+        g_bout_c = torch.clamp(g_bout, -1.0, 1.0)
         lambda_kp_out = 0.005
-        self.W_out.add_(has_valid * self.lr * (g_wout_c - lambda_kp_out * self.W_out))
-        self.b_out.add_(has_valid * self.lr * torch.clamp(g_bout, -1.0, 1.0))
-        self.B_out.add_(has_valid * self.lr * (g_wout_c - lambda_kp_out * self.B_out))
+        lambda_b_out = 1e-4
+        if self.use_astro and self.use_struct_protect:
+            last_lyr = self.layers[-1]
+            p_struct_out = (1.0 - _STRUCT_PROTECT * last_lyr.s_ensheath[last_lyr.soma_territory_idx]).unsqueeze(0)
+        else:
+            p_struct_out = x.new_ones((1, 1))
+        self.W_out.add_(has_valid * self.lr * p_struct_out * (g_wout_c - lambda_kp_out * self.W_out))
+        self.b_out.add_(has_valid * self.lr * (g_bout_c - lambda_b_out * self.b_out))
+        self.B_out.add_(has_valid * self.lr * p_struct_out * (g_wout_c - lambda_kp_out * self.B_out))
 
         u_ap = torch.matmul(err_out, self.B_out)
         layer_caches: List[Dict[str, torch.Tensor]] = cache["layers"]

@@ -293,6 +293,132 @@ def test_multilayer_deep_temporal_convergence_micro_lab() -> None:
     assert acc >= 0.85, f"Expected 2-layer temporal convergence >= 0.85, got {acc:.4f}"
 
 
+def test_slow_class_prior_sqrt_gain_and_readout_ensheathment_symmetry() -> None:
+    """Verify slow class-prior EMA (tau=1000), exact sqrt inverse-freq gain bounds [0.5, 10.0],
+    partial/all-False mask invariance, exact KP contraction & 0.3x column attenuation under p_struct_out,
+    and multi-layer last-layer indexing."""
+    torch.manual_seed(7)
+    net = TripartiteRecurrentNet(
+        d_in=12,
+        hidden_dims=(24, 18),
+        d_out=5,
+        num_branches=4,
+        branch_fan_in=12,
+        num_astrocytes=6,
+        lr=0.02,
+        use_astro=True,
+        use_struct_protect=True,
+        use_dopamine_rpe=True,
+        seed=7,
+    )
+    net.double()
+    net.train()
+    net.reset_state(8, dtype=torch.float64)
+
+    # 1. Partial valid_mask_f (3/8 valid rows, invalid rows carry different classes):
+    # class_prior & g_bout must match exact float64 differential formula over valid rows only.
+    x = torch.randn((8, 12), dtype=torch.float64)
+    labels = torch.tensor([0, 0, 1, 2, 3, 4, 4, 4], dtype=torch.long)
+    y_oh = F.one_hot(labels, num_classes=5).double()
+    mask_partial = torch.tensor([1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+
+    # Set imbalanced class_prior to simultaneously test floor (0.5), interior sqrt, and ceiling (10.0)
+    # C=5: prior=[0.90 -> 0.471->0.5, 0.05 -> 2.0, 0.001 -> 14.14->10.0, 0.0245, 0.0245]
+    with torch.no_grad():
+        net.class_prior.copy_(torch.tensor([0.90, 0.05, 0.001, 0.0245, 0.0245], dtype=torch.float64))
+        net.b_out.copy_(torch.tensor([0.3, -0.4, 0.1, 0.2, -0.2], dtype=torch.float64))
+        b_before = net.b_out.clone()
+        prior_before = net.class_prior.clone()
+
+    probs = net.learn_step(x, y_oh, valid_mask_f=mask_partial)
+
+    y_mean_ref = torch.tensor([2.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+    prior_ref = prior_before + 0.001 * (y_mean_ref - prior_before)
+    assert torch.allclose(net.class_prior, prior_ref, atol=1e-12), (
+        f"Partial-mask slow prior mismatch: {(net.class_prior - prior_ref).abs().max().item()}"
+    )
+
+    w_cls_ref = torch.clamp(torch.sqrt(1.0 / (5.0 * prior_ref.clamp(min=1e-4))), 0.5, 10.0)
+    assert abs(float(w_cls_ref[0].item()) - 0.5) < 1e-12, "Expected lower clamp 0.5 on dominant class"
+    assert abs(float(w_cls_ref[2].item()) - 10.0) < 1e-12, "Expected upper clamp 10.0 on ultra-rare class"
+    assert 1.5 < float(w_cls_ref[1].item()) < 2.5, "Expected interior sqrt weight on moderately rare class"
+
+    w_samp_ref = (y_oh * w_cls_ref.unsqueeze(0)).sum(dim=-1, keepdim=True)
+    err_ref = (y_oh - probs) * w_samp_ref * mask_partial.unsqueeze(-1)
+    g_bout_ref = torch.clamp(err_ref.sum(dim=0) / 3.0, -1.0, 1.0)
+    b_ref = b_before + net.lr * (g_bout_ref - 1e-4 * b_before)
+    assert torch.allclose(net.b_out.detach(), b_ref, atol=1e-12), (
+        f"Exact float64 b_out differential mismatch: {(net.b_out.detach() - b_ref).abs().max().item()}"
+    )
+
+    # 2. All-False valid_mask_f leaves class_prior, W_out, B_out, b_out bit-identically untouched
+    snap = (net.class_prior.clone(), net.W_out.detach().clone(), net.B_out.clone(), net.b_out.detach().clone())
+    net.learn_step(x, y_oh, valid_mask_f=torch.zeros(8, dtype=torch.float64))
+    assert torch.equal(net.class_prior, snap[0])
+    assert torch.equal(net.W_out.detach(), snap[1])
+    assert torch.equal(net.B_out, snap[2])
+    assert torch.equal(net.b_out.detach(), snap[3])
+
+    # 3. Multi-layer last-layer indexing + exact KP contraction + 0.3x vs 1.0x column attenuation:
+    # Set layers[0].s_ensheath=1.0 (must NOT affect readout!) and layers[-1].s_ensheath=[1, 0, 0, 0, 0, 0].
+    # Readout uses causal 1-step-prior s_ensheath(t) before the layer loop updates s_ensheath(t+1).
+    last_lyr = net.layers[-1]
+    with torch.no_grad():
+        net.layers[0].s_ensheath.fill_(1.0)
+        last_lyr.s_ensheath.zero_()
+        last_lyr.s_ensheath[0] = 1.0
+        p_expected = 1.0 - 0.70 * last_lyr.s_ensheath[last_lyr.soma_territory_idx]  # [18]: 0.3 on terr 0, 1.0 on others
+        diff_before = (net.W_out - net.B_out).clone()
+        w_before = net.W_out.clone()
+        net.W_out.zero_()
+        net.B_out.copy_(-diff_before)
+    net.learn_step(x, y_oh)
+    with torch.no_grad():
+        diff_after = net.W_out - net.B_out
+        expected_diff_after = diff_before * (1.0 - net.lr * 0.005 * p_expected.unsqueeze(0))
+        assert torch.allclose(diff_after, expected_diff_after, atol=1e-12), (
+            f"KP readout contraction mismatch under p_struct_out: {(diff_after - expected_diff_after).abs().max().item()}"
+        )
+        net.W_out.copy_(w_before)
+
+    # Direct 0.3x attenuation check against an identical clone with s_ensheath=0
+    net_naive = TripartiteRecurrentNet(
+        d_in=12,
+        hidden_dims=(24, 18),
+        d_out=5,
+        num_branches=4,
+        branch_fan_in=12,
+        num_astrocytes=6,
+        lr=0.02,
+        use_astro=True,
+        use_struct_protect=True,
+        use_dopamine_rpe=True,
+        seed=7,
+    ).double()
+    net_naive.load_state_dict(net.state_dict())
+    net.reset_state(8, dtype=torch.float64)
+    net_naive.reset_state(8, dtype=torch.float64)
+    with torch.no_grad():
+        net.layers[-1].s_ensheath.zero_()
+        net.layers[-1].s_ensheath[0] = 1.0
+        net_naive.layers[-1].s_ensheath.zero_()
+        w0 = net.W_out.clone()
+    net.learn_step(x, y_oh)
+    net_naive.learn_step(x, y_oh)
+    with torch.no_grad():
+        dw_prot = (net.W_out - w0)[:, last_lyr.soma_territory_idx == 0]
+        dw_unprot = (net_naive.W_out - w0)[:, last_lyr.soma_territory_idx == 0]
+        assert float(dw_unprot.abs().max().item()) > 1e-6
+        assert torch.allclose(dw_prot, 0.30 * dw_unprot, atol=1e-12), (
+            f"Expected exact 0.3x attenuation on consolidated readout columns, got err={(dw_prot - 0.30 * dw_unprot).abs().max().item()}"
+        )
+        dw_naive_cols_prot = (net.W_out - w0)[:, last_lyr.soma_territory_idx == 1]
+        dw_naive_cols_ref = (net_naive.W_out - w0)[:, last_lyr.soma_territory_idx == 1]
+        assert torch.allclose(dw_naive_cols_prot, dw_naive_cols_ref, atol=1e-12), (
+            "Naive readout columns (territory 1) must be unaffected by territory 0 ensheathment"
+        )
+
+
 def test_exact_crash_and_resume_determinism_and_eval_only() -> None:
     """Simulate a mid-training Colab disconnect after epoch 1, resume to epoch 3, and verify exact match."""
     ds = make_synthetic_seq_dataset(n_train=64, n_val=16, n_test=24, t_len=10, d_in=12, n_classes=4, seed=11)
