@@ -392,6 +392,136 @@ def test_anti_tautology_contract_catches_tautology_and_accepts_honest_metric() -
         assert ok, f"src/tdan/bio_validation.py FAILED anti-tautology check (null_gain={null_val:.4f})"
 
 
+ALLOWED_CORE_FLOAT_LITERALS = {0.0, 0.5, 1.0, 2.0, 3.0, 4.0}
+EXEMPT_INIT_OPTIM_DEFAULTS = {"lr", "wd"}
+
+
+def _eval_const_number(node: ast.AST) -> float | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        inner = _eval_const_number(node.operand)
+        return (-inner) if inner is not None else None
+    return None
+
+
+def lint_zero_magic_numbers_core(source: str, filename: str = "src/tdan/core.py") -> List[str]:
+    """Static AST guardrail enforcing Zero-Magic-Number Canonicalization on `core.py` & `triton_kernels.py`.
+
+    1. Forbids module-level float constants (no hidden `_ASTRO_*` / `_THETA_*` / `_GAMMA_*` knobs).
+    2. Exempts ONLY whitelisted optimizer `__init__` defaults (`lr`, `wd`) — no smuggling knobs via `__init__`.
+    3. Forbids arbitrary float literals, `float("...")` string casts, and constant integer ratios (`5 / 4`)
+       producing non-canonical floats outside `{0.0, 0.5, 1.0, 2.0, 3.0, 4.0}` and stability epsilons `<= 1e-6`.
+    4. Forbids `.clamp`/`.clamp_` with negative lower bounds or any `max=` upper cap (only non-negative lower
+       floors `min in {0.0, 1.0}` or `<= 1e-6` with no upper bound are permitted).
+    """
+    tree = ast.parse(source, filename=filename)
+    violations: List[str] = []
+
+    # 1. Forbid module-level float constants (Assign or AnnAssign at module scope)
+    for stmt in tree.body:
+        val = None
+        if isinstance(stmt, ast.Assign):
+            val = stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            val = stmt.value
+        if val is not None:
+            for sub in ast.walk(val):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, float):
+                    violations.append(
+                        f"{filename}:{sub.lineno}: module-level float constant {sub.value!r} forbidden"
+                    )
+
+    # 2. Exempt ONLY `lr` and `wd` default values in `__init__`
+    exempt_default_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "__init__":
+            pos_args = node.args.args
+            n_def = len(node.args.defaults)
+            for arg_node, def_node in zip(pos_args[len(pos_args) - n_def :], node.args.defaults):
+                if arg_node.arg in EXEMPT_INIT_OPTIM_DEFAULTS:
+                    for sub in ast.walk(def_node):
+                        exempt_default_ids.add(id(sub))
+            for arg_node, def_node in zip(node.args.kwonlyargs, node.args.kw_defaults):
+                if def_node is not None and arg_node.arg in EXEMPT_INIT_OPTIM_DEFAULTS:
+                    for sub in ast.walk(def_node):
+                        exempt_default_ids.add(id(sub))
+
+    # 3 & 4. Scan floats, float("..."), constant integer divisions, and `.clamp*()` calls
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, float) and id(node) not in exempt_default_ids:
+            v = abs(float(node.value))
+            if v not in ALLOWED_CORE_FLOAT_LITERALS and v > 1e-6:
+                violations.append(f"{filename}:{node.lineno}: forbidden magic float literal {node.value!r}")
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            num = _eval_const_number(node.left)
+            den = _eval_const_number(node.right)
+            if num is not None and den is not None and den != 0.0:
+                ratio = abs(num / den)
+                if ratio not in ALLOWED_CORE_FLOAT_LITERALS and ratio > 1e-6:
+                    violations.append(
+                        f"{filename}:{node.lineno}: forbidden constant magic ratio {num!r}/{den!r} = {ratio:.6g}"
+                    )
+        elif isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "float"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                violations.append(f"{filename}:{node.lineno}: forbidden string float cast float({node.args[0].value!r})")
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in {"clamp", "clamp_"}:
+                is_torch_clamp = isinstance(node.func.value, ast.Name) and node.func.value.id == "torch"
+                bound_args = node.args[1:] if is_torch_clamp else node.args
+                kw_map = {kw.arg: kw.value for kw in node.keywords}
+                # Any upper clamp (`max` kw or >=2 positional bound args) is forbidden in core
+                if len(bound_args) >= 2 or ("max" in kw_map and not (isinstance(kw_map["max"], ast.Constant) and kw_map["max"].value is None)):
+                    violations.append(f"{filename}:{node.lineno}: forbidden upper-bound clamp '{node.func.attr}()'")
+                min_node = bound_args[0] if len(bound_args) >= 1 else kw_map.get("min")
+                if min_node is not None:
+                    min_val = _eval_const_number(min_node)
+                    if min_val is None or min_val < 0.0 or (min_val not in {0.0, 1.0} and min_val > 1e-6):
+                        violations.append(
+                            f"{filename}:{node.lineno}: forbidden clamp lower bound '{min_val}' in '{node.func.attr}()'"
+                        )
+
+    return violations
+
+
+def test_zero_magic_number_core_guardrail_self_test_and_scan() -> None:
+    """Verify AST Zero-Magic-Number guardrail catches all bypasses and passes `core.py` & `triton_kernels.py`."""
+    bad_core_snippets = [
+        "_THETA_DCAAP: float = 1.60\n",
+        "class M:\n    def __init__(self, theta_dcaap: float = 1.60):\n        pass\n",
+        "def f(x, g, psi):\n    return 1.0 + 2.0 * torch.tanh(0.25 * g * psi)\n",
+        "def f(v, u):\n    return (1.0 + 1.25 * v.abs()) * u\n",
+        "def f(lyr):\n    lyr.theta_alpha.clamp_(-2.5, 1.8)\n",
+        "def f(params):\n    for p in params:\n        p.clamp_(min=-2.0, max=2.0)\n",
+        "def f(x):\n    return float('1.25') * x\n",
+        "def f(x):\n    return (5 / 4) * x\n",
+        "def f(s, d):\n    return 0.9998 * s + 0.05 * d\n",
+    ]
+    for idx, bad in enumerate(bad_core_snippets):
+        errs = lint_zero_magic_numbers_core(bad, filename=f"bad_core_{idx}.py")
+        assert errs, f"Zero-Magic-Number guardrail failed to catch bad_core_{idx}.py"
+
+    clean_core = (
+        "class M:\n"
+        "    def __init__(self, lr: float = 0.02, wd: float = 0.001):\n"
+        "        self.lr = lr\n"
+        "    def step(self, u):\n"
+        "        return torch.clamp(u, min=0.0) / (1.0 + u * u * u * u)\n"
+    )
+    assert lint_zero_magic_numbers_core(clean_core, filename="clean_core.py") == []
+
+    for rel_name in ("core.py", "triton_kernels.py"):
+        fpath = TDAN_SRC / rel_name
+        assert fpath.is_file()
+        violations = lint_zero_magic_numbers_core(fpath.read_text(encoding="utf-8"), filename=f"src/tdan/{rel_name}")
+        assert not violations, f"Zero-Magic-Number violations in src/tdan/{rel_name}:\n" + "\n".join(violations)
+
+
 def test_late_stage_lean_anti_triviality_guard() -> None:
     trivial_lean = "theorem TrivialAdd (a b : ℝ) : a + b = b + a := by\n  ring\n"
     assert lint_lean_non_trivial(trivial_lean, "Trivial.lean")

@@ -1,7 +1,7 @@
 """Unified Resumable CLI Runner for the Tiered Bio-Purified TDAN Benchmark Suite.
 
 Supports:
-  - Tier 1 (Bio-Native Core & 6-Variant Synergy): `bio_duss2026`, `delayed_reversal`, `chbmit`, `sleep_continual`
+  - Tier 1 (Bio-Native Core & 5-Variant Synergy): `bio_duss2026`, `sleep_continual`, `chbmit`
   - Tier 2 (Frozen Honest Boundary — ZERO tuning): `shd`, `pmnist`, `scifar10`
   - Group shortcuts: `--arenas tier1`, `--arenas tier2`, `--arenas all`, or explicit arena names
   - Atomic per-epoch & per-seed checkpointing with seamless `--resume` after Colab disconnects

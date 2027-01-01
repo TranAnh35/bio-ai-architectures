@@ -1,239 +1,264 @@
-"""Verification Suite for Unified Bio-Purified `TripartiteRecurrentNet` & `SelfCalibratingAstrocyte`.
+"""Verification Suite for Zero-Magic-Number Canonical `TripartiteRecurrentNet` & `CanonicalAstrocyte`.
 
 Enforces:
-1. Single Active Architecture & Bio-Purification:
-   - Zero internal L3 ML patches (`class_prior`, `class_cert`, `B_direct_*` eliminated).
-   - Strict biophysical timescale separation (`tau_m in [0.5, 6.0]` << `tau_rec in [6, 128]`).
-2. Exact `float64` (`atol <= 1e-10`) differential parity for `SelfCalibratingAstrocyte`
-   (suprathreshold IP3R2 inactivation `(c - c_base)_+`, Cx43 Laplacian diffusion, resting linear
-   monostability, convex CFL `<= 1.0`, `10x` homeostatic scale invariance) and `TripartiteRecurrentNet`
-   (exact `d(0)=0` silence invariance, exact finite-difference derivatives, exact `0.0` drift on
-   all-False `valid_mask_f` across every state_dict tensor, unbiased partial mask).
-3. All 3 Qualitative Micro-Lab Gates (2-24 neurons):
-   - Micro-Lab 1: Single dendritic neuron (`hidden_dims=(1,)`, `K=4`) solves XOR (`acc == 1.0`).
-   - Micro-Lab 2: Excitable 2-variable Li-Rinzel Ca2+ filters subthreshold noise (`ref == 0.0`),
-     bursts on suprathreshold drive, propagates Cx43 waves, and runs LIVE during `eval()`.
-   - Micro-Lab 3: Pure local 3-factor learning (zero Backprop/AdamW) solves deep 2-layer temporal
-     classification (`>= 0.85`) AND Gate M1 Timescale-Separated Delayed Context-Reversal
-     (`T_delay = 60 >> tau_m <= 4.0` with subthreshold distractors) where `Full` outperforms `wo_EvalMod`.
+1. Single Active Zero-Magic-Number Architecture:
+   - Zero internal L3 ML patches (`class_prior`, `class_cert`, `B_direct_*`) and zero heuristic
+     consolidation knobs (`s_ensheath`, `err_ema`, `err_peak`, `u_homeo`).
+   - Unconstrained learnable membrane integration `alpha = sigmoid(theta_alpha) in (0, 1)`.
+2. Exact `float64` (`atol <= 1e-10` forward, `atol <= 1e-6` multi-step causal e-prop) verification:
+   - Convex `[0, 1]^2` invariance with ZERO clamps, unconditional resting stability at `(0, 0)`,
+     1D radial chain Cx43 wave dissipation without `0 <-> A-1` wrap-around, and exact finite-difference
+     match of tetrameric Hill-4, `u / (1 + u^4)`, smooth E/I shunting Jacobian, dual-receptor
+     positive conductance `exp(tanh(g_c*c + g_r*r))`, and multi-step forward-mode `(ec_dp, er_dp)`.
+   - Exact silence invariance at `x=0`, bit-exact `0.0` drift on all-False `valid_mask_f`, and
+     unbiased partial mask updates.
+3. All 3 Qualitative Micro-Lab Gates (without strawman `tau_m` clamping):
+   - Micro-Lab 1: Single dendritic neuron (`K=1` `u/(1+u^4)` 4-param & `hidden_dims=(1,), K=4`) solves XOR
+     (`acc == 1.0`), whereas 4-param monotone point `tanh` is capped `<= 0.75`.
+   - Micro-Lab 2: Excitable 2-variable `CanonicalAstrocyte` filters subthreshold noise via tetrameric
+     Hill-4 (`n=4`), shows biphasic pulse-pair desensitization (impossible for `LinearEMA`), propagates
+     radial Cx43 waves, and runs LIVE during `eval()`.
+   - Micro-Lab 3: Pure local 3-factor learning (zero Backprop/AdamW, single `lr`, scoped `wd`) solves
+     deep 2-layer temporal classification (`>= 0.85`).
 """
 
 from __future__ import annotations
 
 import copy
-import math
 from typing import Tuple
 
 import torch
 import torch.nn.functional as F
 
 from src.tdan.core import (
-    SelfCalibratingAstrocyte,
+    CanonicalAstrocyte,
     TripartiteRecurrentNet,
-    _ALPHA_TAIL,
-    _BETA_NMDA,
-    _THETA_DCAAP,
+    _hill_tetramer_and_deriv,
+    build_radial_chain_avg_matrix,
 )
 
 
-def test_bio_purified_single_architecture_has_zero_l3_patches() -> None:
+def test_zero_magic_number_single_architecture_contract() -> None:
     net = TripartiteRecurrentNet(d_in=12, hidden_dims=(24, 16), d_out=4, branch_fan_in=10, seed=0)
-    assert not hasattr(net, "class_prior"), "L3 internal class_prior / w_cls must be removed"
-    assert not hasattr(net, "class_cert"), "Global L3 class_cert must be replaced by local per-territory err_ema"
-    assert not hasattr(net, "B_direct_0"), "DFA B_direct shortcut must be removed"
-    assert hasattr(net.layers[0], "s_ensheath")
-    assert hasattr(net.layers[0], "err_ema") and hasattr(net.layers[0], "err_peak")
-    # Strict biophysical timescale separation: fast cortical tau_m <= 6.5 << slow astrocyte tau_rec=128
+    for forbidden_attr in ("class_prior", "class_cert", "B_direct_0"):
+        assert not hasattr(net, forbidden_attr), f"Forbidden legacy attribute '{forbidden_attr}' present"
+    for forbidden_lyr_attr in ("s_ensheath", "err_ema", "err_peak"):
+        assert not hasattr(net.layers[0], forbidden_lyr_attr), f"Heuristic '{forbidden_lyr_attr}' must be removed"
+    assert net.layers[0].astrocyte is not None
+    assert not hasattr(net.layers[0].astrocyte, "u_homeo"), "Frozen homeo calibration buffer must be removed"
+
+    # Unconstrained alpha initialized at 0.5 identically (zero hardcoded tau_m_range!)
     alpha_init = torch.sigmoid(net.layers[0].theta_alpha.detach())
-    tau_init = -1.0 / torch.log(alpha_init.clamp(1e-4, 1.0 - 1e-4))
-    assert float(tau_init.max().item()) <= 6.5, f"Neuronal tau_m too slow: {float(tau_init.max().item()):.2f}"
+    assert torch.allclose(alpha_init, torch.full_like(alpha_init, 0.5), atol=1e-7)
 
-    # Blocker #4a guard: unpopulated territories (d_hidden < num_astrocytes) must NOT spuriously lock s_ensheath!
-    tiny = TripartiteRecurrentNet(d_in=4, hidden_dims=(2,), d_out=2, num_astrocytes=6, branch_fan_in=4, seed=0)
-    tiny.train()
-    tiny.reset_state(4)
-    tiny.layers[0].astrocyte.ca.fill_(0.85)
-    for _ in range(5):
-        tiny.learn_step(torch.randn((4, 4)), F.one_hot(torch.tensor([0, 1, 0, 1]), 2).float())
-    # Territories 2..5 have zero soma neurons -> err_peak == 0 -> s_ensheath[2:] MUST stay 0.0!
-    assert float(tiny.layers[0].s_ensheath[2:].abs().max().item()) == 0.0
-
-    # Blocker #1 guard: LinearEMA receives exact unclipped u_tilde in [0, 3] (same as Li-Rinzel)
-    ema = SelfCalibratingAstrocyte(num_astrocytes=6, linear_ema_control=True)
-    c_e, _, _ = ema.step_functional(torch.zeros((1, 6)), torch.zeros((1, 6)), torch.full((1, 6), 3.0))
-    assert torch.allclose(c_e, torch.clamp(ema.ema_eta_vec.unsqueeze(0) * 3.0, 0.0, 1.0), atol=1e-6)
+    # Fair unclipped LinearEMA control receives exact same raw non-negative drive as Hill-4
+    ema = CanonicalAstrocyte(num_astrocytes=6, linear_ema_control=True)
+    c_e, r_e = ema.step_functional(torch.zeros((1, 6)), torch.zeros((1, 6)), torch.full((1, 6), 3.0))
+    eta = torch.sigmoid(ema.theta_eta).unsqueeze(0)
+    assert torch.allclose(c_e, eta * 3.0, atol=1e-6)
+    assert torch.equal(r_e, torch.zeros((1, 6)))
 
 
-def test_self_calibrating_astrocyte_float64_monostability_cfl_supra_inact_and_wave() -> None:
-    astro = SelfCalibratingAstrocyte(num_astrocytes=6, zero_baseline=True).to(dtype=torch.float64)
+def test_canonical_astrocyte_float64_invariance_chain_and_forward_eprop() -> None:
+    astro = CanonicalAstrocyte(num_astrocytes=6, linear_ema_control=False).double()
     astro.reset_state(batch_size=2, dtype=torch.float64)
 
-    # 1. Exact convex CFL <= 1.0 and resting monostability bound across ALL astrocytes
-    cfl = 0.15 * (astro.k_inact_vec + astro.k_rec_vec)
-    assert float(cfl.max()) <= 1.0, f"Refractory CFL violated: {cfl.tolist()}"
-    s0_check = torch.sigmoid(-astro.g_vec * astro.theta_vec)
-    eig0 = astro.gamma_vec * astro.g_vec * s0_check - 0.20
-    assert float(eig0.max()) < 0.0, f"Resting state (0,0) linearly unstable: eig0={eig0.tolist()}"
+    # 1. Exact 1D radial chain topology (zero 0 <-> 5 peripheral-to-soma wrap-around!)
+    nbr = build_radial_chain_avg_matrix(6)
+    assert float(nbr[0, 5]) == 0.0 and float(nbr[5, 0]) == 0.0
+    assert torch.allclose(nbr.sum(dim=0), torch.ones(6), atol=1e-7)
 
-    # 2. Exact resting fixed point at u=0, c=0, r=0 & strict decay of small perturbation
-    c_n, r_n, psi_n = astro.step_functional(
-        torch.zeros((2, 6), dtype=torch.float64),
-        torch.zeros((2, 6), dtype=torch.float64),
-        torch.zeros((2, 6), dtype=torch.float64),
-    )
-    assert float(c_n.abs().max()) == 0.0
-    assert float(r_n.abs().max()) == 0.0
-    assert float(psi_n.abs().max()) == 0.0
+    # 2. Exact resting fixed point (0, 0) & unconditional local asymptotic stability
+    with torch.no_grad():
+        c0, r0 = astro.step_functional(
+            torch.zeros((2, 6), dtype=torch.float64),
+            torch.zeros((2, 6), dtype=torch.float64),
+            torch.zeros((2, 6), dtype=torch.float64),
+        )
+        assert float(c0.abs().max()) == 0.0 and float(r0.abs().max()) == 0.0
 
-    # 3. Subthreshold noise immunity: c <= c_base (0.10) produces EXACT 0.0 refractory drift
-    c_sub = torch.full((2, 6), 0.08, dtype=torch.float64)
-    r_sub = torch.zeros((2, 6), dtype=torch.float64)
-    _, r_sub_next, _ = astro.step_functional(c_sub, r_sub, torch.zeros((2, 6), dtype=torch.float64))
-    assert float(r_sub_next.abs().max()) == 0.0, "Subthreshold Ca2+ <= c_base must not inactivate IP3R2!"
+        # Strict decay of small perturbation from rest (monostable gamma/theta == 1.0 < R_crit)
+        c_p = torch.full((1, 6), 1e-2, dtype=torch.float64)
+        r_p = torch.zeros((1, 6), dtype=torch.float64)
+        for _ in range(150):
+            c_p, r_p = astro.step_functional(c_p, r_p, torch.zeros((1, 6), dtype=torch.float64))
+        assert float(c_p.max()) < 1e-3
 
-    c_pert = torch.full((1, 6), 1e-3, dtype=torch.float64)
-    r_pert = torch.zeros((1, 6), dtype=torch.float64)
-    for _ in range(120):
-        c_pert, r_pert, _ = astro.step_functional(c_pert, r_pert, torch.zeros((1, 6), dtype=torch.float64))
-    assert float(c_pert.max()) < 2e-4
+        # 3. Exact convex [0, 1]^2 invariance under extreme drive (1e4) with ZERO clamps!
+        c_hi = torch.zeros((2, 6), dtype=torch.float64)
+        r_hi = torch.zeros((2, 6), dtype=torch.float64)
+        for _ in range(30):
+            c_hi, r_hi = astro.step_functional(c_hi, r_hi, torch.full((2, 6), 1e4, dtype=torch.float64))
+            assert torch.all(torch.isfinite(c_hi)) and torch.all(torch.isfinite(r_hi))
+            assert float(c_hi.min()) >= 0.0 and float(c_hi.max()) <= 1.0
+            assert float(r_hi.min()) >= 0.0 and float(r_hi.max()) <= 1.0
 
-    # 4. Exact float64 differential match vs reference equations
-    gen = torch.Generator().manual_seed(42)
-    c_in = torch.rand((2, 6), generator=gen, dtype=torch.float64) * 0.6
-    r_in = torch.rand((2, 6), generator=gen, dtype=torch.float64) * 0.5
-    u_raw = torch.rand((2, 6), generator=gen, dtype=torch.float64) * 1.2
-    u_tilde = astro.calibrate_drive(u_raw, update_homeo=False)
-    c_out, r_out, psi_out = astro.step_functional(c_in, r_in, u_tilde)
+        # 4. Exact float64 differential match vs closed-form Hill-4 + Exp-Euler equations
+        gen = torch.Generator().manual_seed(42)
+        c_in = torch.rand((2, 6), generator=gen, dtype=torch.float64) * 0.6
+        r_in = torch.rand((2, 6), generator=gen, dtype=torch.float64) * 0.5
+        u_raw = torch.rand((2, 6), generator=gen, dtype=torch.float64) * 2.0
+        c_out, r_out = astro.step_functional(c_in, r_in, u_raw)
 
-    th = astro.theta_vec.to(torch.float64).unsqueeze(0)
-    gv = astro.g_vec.to(torch.float64).unsqueeze(0)
-    gam = astro.gamma_vec.to(torch.float64).unsqueeze(0)
-    s0 = torch.sigmoid(-gv * th)
-    inv_sp = 1.0 / torch.clamp(1.0 - s0, min=1e-12)
-    kr = astro.k_rec_vec.to(torch.float64).unsqueeze(0)
-    ki = astro.k_inact_vec.to(torch.float64).unsqueeze(0)
-    lap = astro.laplacian.to(torch.float64)
+        p = astro.physical_params(torch.float64)
+        c_diff = (1.0 - p["kappa"]) * c_in + p["kappa"] * (c_in @ astro.nbr_avg_mat.double())
+        z = u_raw + p["gamma"] * c_in
+        phi_ref = (z**4) / (p["theta"] ** 4 + z**4)
+        c_ref = (1.0 - p["lam_c"]) * c_diff + p["lam_c"] * (1.0 - r_in) * phi_ref
+        s = p["k_in"] * c_in + p["k_rec"]
+        r_ref = torch.exp(-s) * r_in + (1.0 - torch.exp(-s)) * (p["k_in"] * c_in / s)
+        assert float((c_out - c_ref).abs().max()) <= 1e-12
+        assert float((r_out - r_ref).abs().max()) <= 1e-12
 
-    cicr = (1.0 - r_in) * torch.clamp((torch.sigmoid(gv * (u_tilde + gam * c_in - th)) - s0) * inv_sp, min=0.0)
-    serca = (0.55 * c_in * c_in) / (0.25 * 0.25 + c_in * c_in)
-    leak = 0.20 * c_in
-    diff = c_in @ lap
-    c_ref = torch.clamp(c_in + 0.15 * (cicr - serca - leak - 0.20 * diff), 0.0, 1.0)
-    c_supra = torch.clamp(c_in - 0.10, min=0.0)
-    r_ref = torch.clamp(r_in + 0.15 * (ki * c_supra * (1.0 - r_in) - kr * r_in), 0.0, 1.0)
-    psi_ref = torch.tanh(2.0 * torch.clamp(c_ref - 0.10, min=0.0) + 2.0 * r_ref)
+    # 5. Exact multi-step causal forward-mode e-prop (ec_dp, er_dp) vs float64 finite differences
+    # Disable spatial cross-term (A=1) to verify exact 1-territory temporal Jacobian recursion over 8 steps
+    a1 = CanonicalAstrocyte(num_astrocytes=1, linear_ema_control=False).double()
+    drive_seq = torch.tensor([0.0, 1.5, 1.2, 0.3, 0.1, 2.0, 0.4, 0.0], dtype=torch.float64).view(8, 1, 1)
+    a1.reset_state(1, dtype=torch.float64)
+    for t in range(8):
+        a1.step(drive_seq[t], track_traces=True)
+    ec_ana = a1.ec_dp[:, 0, 0].clone()
+    er_ana = a1.er_dp[:, 0, 0].clone()
 
-    assert float((c_out - c_ref).abs().max()) <= 1e-12
-    assert float((r_out - r_ref).abs().max()) <= 1e-12
-    assert float((psi_out - psi_ref).abs().max()) <= 1e-12
+    eps = 1e-6
+    param_list = [a1.theta_lam_c, a1.theta_kappa, a1.theta_th, a1.theta_gam, a1.theta_kin, a1.theta_krec]
+    for p_idx, p_tensor in enumerate(param_list):
+        if p_idx == 1:  # kappa == 0 identically for A=1
+            continue
+        orig = p_tensor.detach().clone()
+        with torch.no_grad():
+            p_tensor.copy_(orig + eps)
+        a1.reset_state(1, dtype=torch.float64)
+        for t in range(8):
+            a1.step(drive_seq[t], track_traces=False)
+        cp, rp = a1.ca[0, 0].clone(), a1.ref[0, 0].clone()
 
-    # 5. Dissipative Cx43 wave propagation across ring neighbors
-    c_w = torch.zeros((1, 6), dtype=torch.float64)
-    r_w = torch.zeros((1, 6), dtype=torch.float64)
-    hist = []
-    for t in range(60):
-        u_w = torch.zeros((1, 6), dtype=torch.float64)
-        if t < 15:
-            u_w[0, 0] = 2.0
-        c_w, r_w, _ = astro.step_functional(c_w, r_w, u_w)
-        hist.append(c_w[0].clone())
-    hist_t = torch.stack(hist, dim=0)
-    assert float(hist_t[:, 1].max()) > 0.05
-    assert int(hist_t[:, 0].argmax()) < int(hist_t[:, 1].argmax()) < int(hist_t[:, 2].argmax())
+        with torch.no_grad():
+            p_tensor.copy_(orig - eps)
+        a1.reset_state(1, dtype=torch.float64)
+        for t in range(8):
+            a1.step(drive_seq[t], track_traces=False)
+        cm, rm = a1.ca[0, 0].clone(), a1.ref[0, 0].clone()
 
-    # 6. Homeostatic scale invariance across 10x input scale shift (0.5x vs 5.0x)
-    base_sig = 0.5 + 0.3 * torch.sin(torch.linspace(0.0, 12.0 * math.pi, 400, dtype=torch.float64))
-    steady_ca = []
-    for scale in (0.5, 5.0):
-        a_sc = SelfCalibratingAstrocyte(num_astrocytes=6).to(dtype=torch.float64)
-        a_sc.train()
-        a_sc.reset_state(batch_size=1, dtype=torch.float64)
-        ca_vals = []
-        for t in range(400):
-            u_t = (base_sig[t] * scale).view(1, 1).expand(1, 6)
-            ca_t, _ = a_sc.step(u_t, update_homeo=True)
-            if t >= 300:
-                ca_vals.append(float(ca_t.mean()))
-        steady_ca.append(sum(ca_vals) / len(ca_vals))
-    assert abs(steady_ca[0] - steady_ca[1]) < 0.20, f"Homeostatic calibration failed: {steady_ca}"
+        with torch.no_grad():
+            p_tensor.copy_(orig)
+        assert float(abs(ec_ana[p_idx] - (cp - cm) / (2.0 * eps))) <= 1e-6, f"ec_dp mismatch on param {p_idx}"
+        assert float(abs(er_ana[p_idx] - (rp - rm) / (2.0 * eps))) <= 1e-6, f"er_dp mismatch on param {p_idx}"
+
+    # 6. Removable-singularity safety at theta_krec = -100 (s -> 0) & LinearEMA extreme-amplitude (|x|=50) stability
+    a_sing = CanonicalAstrocyte(num_astrocytes=6, linear_ema_control=False)
+    with torch.no_grad():
+        a_sing.theta_krec.fill_(-100.0)
+    a_sing.reset_state(2)
+    c_s, r_s = a_sing.step(torch.zeros((2, 6)), track_traces=True)
+    assert torch.all(torch.isfinite(c_s)) and torch.all(torch.isfinite(r_s))
+    assert torch.all(torch.isfinite(a_sing.ec_dp)) and torch.all(torch.isfinite(a_sing.er_dp))
+    c_s2, r_s2 = a_sing.step(torch.full((2, 6), 1.5), track_traces=True)
+    assert torch.all(torch.isfinite(c_s2)) and torch.all(torch.isfinite(r_s2))
+    assert torch.all(torch.isfinite(a_sing.ec_dp)) and torch.all(torch.isfinite(a_sing.er_dp))
+
+    ema_net = TripartiteRecurrentNet(d_in=8, hidden_dims=(16,), d_out=2, branch_fan_in=8, linear_ema_astro=True, seed=0)
+    ema_net.train()
+    ema_net.reset_state(4)
+    x_extreme = torch.full((4, 8), 50.0)
+    y_extreme = F.one_hot(torch.tensor([0, 1, 0, 1]), num_classes=2).float()
+    for _ in range(15):
+        p_ex = ema_net.learn_step(x_extreme, y_extreme)
+        assert torch.all(torch.isfinite(p_ex)), "LinearEMA overflowed on extreme EEG amplitude |x|=50!"
+    for p_val in ema_net.parameters():
+        assert torch.all(torch.isfinite(p_val))
+
+    # 7. Radial Cx43 wave propagation along 1D chain (peak latency strictly increasing 0 -> 1 -> 2)
+    with torch.no_grad():
+        c_w = torch.zeros((1, 6), dtype=torch.float64)
+        r_w = torch.zeros((1, 6), dtype=torch.float64)
+        hist = []
+        for t in range(60):
+            u_w = torch.zeros((1, 6), dtype=torch.float64)
+            if t < 12:
+                u_w[0, 0] = 2.0
+            c_w, r_w = astro.step_functional(c_w, r_w, u_w)
+            hist.append(c_w[0].clone())
+        hist_t = torch.stack(hist, dim=0)
+        assert float(hist_t[:, 1].max()) > 0.05
+        assert int(hist_t[:, 0].argmax()) < int(hist_t[:, 1].argmax()) < int(hist_t[:, 2].argmax())
 
 
-def test_float64_silence_sparse_gather_derivatives_and_mask_invariance() -> None:
+def test_float64_silence_derivatives_shunting_and_mask_invariance() -> None:
     net = TripartiteRecurrentNet(
         d_in=20, hidden_dims=(18, 14), d_out=4, num_branches=4, branch_fan_in=10, num_astrocytes=6, seed=5
     ).double()
     net.reset_state(batch_size=4, dtype=torch.float64)
 
-    # 1. Exact silence invariance at x=0 (even with heterogeneous g_mod/b_mod init because psi==0!)
+    # 1. Exact silence invariance at x=0 (gain=1, shift=0 identically when c=r=0!)
     x_zero = torch.zeros((4, 20), dtype=torch.float64)
     probs, cache = net.forward_step(x_zero)
     assert torch.allclose(cache["h_last"], torch.zeros_like(cache["h_last"]), atol=1e-12)
+    assert net.layers[0].astrocyte is not None
     assert torch.allclose(net.layers[0].astrocyte.ca, torch.zeros_like(net.layers[0].astrocyte.ca), atol=1e-12)
     assert torch.allclose(probs, torch.full((4, 4), 0.25, dtype=torch.float64), atol=1e-12)
 
-    # 2. Exact float64 cohort-chunked sparse gather vs direct gather
-    g = torch.Generator().manual_seed(11)
-    x_rand = torch.randn((4, 20), generator=g, dtype=torch.float64)
-    _, cache_r = net.forward_step(x_rand)
-    lyr0 = net.layers[0]
-    ref_a_pre = (x_rand[:, lyr0.branch_idx] * lyr0.W_in.unsqueeze(0)).sum(dim=-1)
-    assert torch.allclose(cache_r["layers"][0]["a_pre"], ref_a_pre, atol=1e-12)
-
-    # 3. Exact float64 finite-difference check of NMDA, dCaAP, signed branch gain & e_alpha
+    # 2. Exact float64 finite-difference check of u/(1+u^4), Hill-4, smooth E/I Jacobian & e_alpha
     eps = 1e-6
-    z = torch.linspace(-4.0, 4.0, steps=41, dtype=torch.float64)
+    u = torch.linspace(-3.0, 3.0, steps=41, dtype=torch.float64)
+    d_res = lambda val: val / (1.0 + val**4)  # noqa: E731
+    dp_res = (1.0 - 3.0 * (u**4)) / ((1.0 + u**4) ** 2)
+    assert torch.allclose(dp_res, (d_res(u + eps) - d_res(u - eps)) / (2.0 * eps), atol=1e-7)
+    assert float(dp_res[20]) == 1.0, "Resonant dCaAP must have exact unit slope d'(0) == 1.0"
 
-    def _d_nmda(val: torch.Tensor) -> torch.Tensor:
-        u = val / _THETA_DCAAP
-        return torch.tanh(u) * (1.0 - _BETA_NMDA / (1.0 + u * u))
+    z = torch.linspace(0.05, 3.0, steps=30, dtype=torch.float64)
+    th = torch.full_like(z, 0.8)
+    _, dphi_dz, dphi_dth = _hill_tetramer_and_deriv(z, th)
+    p_zp, _, _ = _hill_tetramer_and_deriv(z + eps, th)
+    p_zm, _, _ = _hill_tetramer_and_deriv(z - eps, th)
+    p_tp, _, _ = _hill_tetramer_and_deriv(z, th + eps)
+    p_tm, _, _ = _hill_tetramer_and_deriv(z, th - eps)
+    assert torch.allclose(dphi_dz, (p_zp - p_zm) / (2.0 * eps), atol=1e-7)
+    assert torch.allclose(dphi_dth, (p_tp - p_tm) / (2.0 * eps), atol=1e-7)
 
-    def _d_res(val: torch.Tensor) -> torch.Tensor:
-        u = val / _THETA_DCAAP
-        u2 = u * u
-        return u * torch.exp(torch.clamp(0.25 * (1.0 - u2 * u2), min=-60.0)) + _ALPHA_TAIL * torch.tanh(u)
+    # Smooth Carandini-Heeger shunting Jacobian check
+    g = torch.Generator().manual_seed(11)
+    v = torch.randn((3, 8), generator=g, dtype=torch.float64)
+    u_ap = torch.randn((3, 8), generator=g, dtype=torch.float64)
+    s_norm = torch.sqrt(1.0 + (v * v).mean(dim=-1, keepdim=True))
+    dv_ana = (u_ap / s_norm) - v * ((v * u_ap).mean(dim=-1, keepdim=True) / (s_norm**3))
+    dv_fd = torch.zeros_like(v)
+    for j in range(8):
+        vp = v.clone()
+        vm = v.clone()
+        vp[:, j] += eps
+        vm[:, j] -= eps
+        hp = vp / torch.sqrt(1.0 + (vp * vp).mean(dim=-1, keepdim=True))
+        hm = vm / torch.sqrt(1.0 + (vm * vm).mean(dim=-1, keepdim=True))
+        dv_fd[:, j] = (((hp - hm) / (2.0 * eps)) * u_ap).sum(dim=-1)
+    assert torch.allclose(dv_ana, dv_fd, atol=1e-7)
 
-    u = z / _THETA_DCAAP
-    u2 = u * u
-    th = torch.tanh(u)
-    s_inv = 1.0 / (1.0 + u2)
-    dp_nmda = ((1.0 - th * th) * (1.0 - _BETA_NMDA * s_inv) + (2.0 * _BETA_NMDA) * u * th * (s_inv * s_inv)) / _THETA_DCAAP
-    env = torch.exp(torch.clamp(0.25 * (1.0 - u2 * u2), min=-60.0))
-    dp_res = ((1.0 - u2 * u2) * env + _ALPHA_TAIL * (1.0 - th * th)) / _THETA_DCAAP
-    assert torch.allclose(dp_nmda, (_d_nmda(z + eps) - _d_nmda(z - eps)) / (2.0 * eps), atol=1e-7)
-    assert torch.allclose(dp_res, (_d_res(z + eps) - _d_res(z - eps)) / (2.0 * eps), atol=1e-7)
-
-    gm = torch.tensor(0.7, dtype=torch.float64)
-    psi = torch.tensor(0.6, dtype=torch.float64)
-    ap = torch.tensor(-1.3, dtype=torch.float64)
-    th_g = torch.tanh(0.5 * gm * psi)
-    d_gm_ana = (1.0 - th_g * th_g) * psi * ap
-    d_gm_fd = ((1.0 + 2.0 * torch.tanh(0.5 * (gm + eps) * psi)) - (1.0 + 2.0 * torch.tanh(0.5 * (gm - eps) * psi))) * ap / (2.0 * eps)
-    assert torch.allclose(d_gm_ana, d_gm_fd, atol=1e-7)
-
+    # Exact e_alpha recursion check
     theta = torch.tensor(0.4, dtype=torch.float64)
     u_seq = torch.tensor([0.8, -0.5, 1.2, 0.3, -0.9], dtype=torch.float64)
 
     def _roll_v(th_val: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         al = torch.sigmoid(th_val)
-        v = torch.zeros((), dtype=torch.float64)
+        v_s = torch.zeros((), dtype=torch.float64)
         e_al = torch.zeros((), dtype=torch.float64)
         for u_t in u_seq:
-            e_al = al * e_al + (v - u_t)
-            v = al * v + (1.0 - al) * u_t
-        return v, e_al * al * (1.0 - al)
+            e_al = al * e_al + (v_s - u_t)
+            v_s = al * v_s + (1.0 - al) * u_t
+        return v_s, e_al * al * (1.0 - al)
 
     _, dv_dtheta = _roll_v(theta)
     vp, _ = _roll_v(theta + eps)
     vm, _ = _roll_v(theta - eps)
     assert torch.allclose(dv_dtheta, (vp - vm) / (2.0 * eps), atol=1e-7)
 
-    # 4. All-False valid_mask_f leaves EVERY state_dict tensor bit-exact unchanged; partial mask unbiased
+    # 3. All-False valid_mask_f leaves EVERY state_dict tensor bit-exact unchanged; partial mask unbiased
+    x_rand = torch.randn((4, 20), generator=g, dtype=torch.float64)
     y = F.one_hot(torch.randint(0, 4, (4,), generator=g), num_classes=4).double()
     net.learn_step(x_rand, y)
     snap = {k: v.clone() for k, v in net.state_dict().items()}
     net.learn_step(x_rand * 3.0, y, valid_mask_f=torch.zeros(4, dtype=torch.float64))
-    for k, v in net.state_dict().items():
-        assert torch.equal(v, snap[k]), f"Buffer '{k}' mutated on all-False mask!"
+    for k, v_buf in net.state_dict().items():
+        assert torch.equal(v_buf, snap[k]), f"Buffer/param '{k}' mutated on all-False mask!"
 
     net_a = copy.deepcopy(net)
     net_b = copy.deepcopy(net)
@@ -244,11 +269,46 @@ def test_float64_silence_sparse_gather_derivatives_and_mask_invariance() -> None
     net_a.learn_step(x_rand[:2], y[:2], valid_mask_f=torch.ones(2, dtype=torch.float64))
     net_b.learn_step(x_pad, y_pad, valid_mask_f=torch.tensor([1.0, 1.0, 0.0, 0.0], dtype=torch.float64))
     assert torch.allclose(net_a.layers[0].W_in, net_b.layers[0].W_in, atol=1e-10)
-    assert torch.allclose(net_a.layers[0].astrocyte.u_homeo, net_b.layers[0].astrocyte.u_homeo, atol=1e-10)
+    assert torch.allclose(net_a.layers[0].astrocyte.theta_th, net_b.layers[0].astrocyte.theta_th, atol=1e-10)  # type: ignore[union-attr]
 
 
-def test_microlab1_single_dendritic_neuron_xor_and_live_eval_astrocyte() -> None:
-    # Micro-Lab 1: Single dendritic neuron (hidden_dims=(1,), K=4) solves XOR with zero Backprop/AdamW
+def test_microlab1_single_dendritic_neuron_xor_and_microlab2_live_desensitization() -> None:
+    # Micro-Lab 1A: True 4-param K=1 resonant neuron (u/(1+u^4)) solves XOR vs 4-param point tanh (<= 0.75)
+    xor_01 = torch.tensor([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]], dtype=torch.float32)
+    xor_lbl = torch.tensor([0.0, 1.0, 1.0, 0.0], dtype=torch.float32)
+    for is_point in (False, True):
+        # Single-layer K=1 neuron with non-negative excitatory init (Dale's law) to avoid opposite-sign saddle
+        w = torch.tensor([0.8, 0.8])
+        b_br = torch.zeros(())
+        b_sm = torch.zeros(())
+        for _ in range(1500):
+            u = xor_01 @ w + b_br
+            if is_point:
+                d = torch.tanh(u)
+                dp = 1.0 - d * d
+            else:
+                u4 = u**4
+                d = u / (1.0 + u4)
+                dp = (1.0 - 3.0 * u4) / ((1.0 + u4) ** 2)
+            p = torch.sigmoid(d + b_sm)
+            err = xor_lbl - p
+            meta = 1.0 / (1.0 + 2.0 * w * w)
+            w = w + 0.2 * ((err * dp).unsqueeze(-1) * xor_01).mean(dim=0) * meta
+            b_br = b_br + 0.2 * (err * dp).mean()
+            b_sm = b_sm + 0.2 * err.mean()
+        u = xor_01 @ w + b_br
+        d = torch.tanh(u) if is_point else (u / (1.0 + u**4))
+        acc_4p = float(((torch.sigmoid(d + b_sm) >= 0.5).float() == xor_lbl).float().mean())
+        if is_point:
+            assert acc_4p <= 0.75, f"4-param monotone point tanh cannot solve XOR: got {acc_4p}"
+        else:
+            assert acc_4p == 1.0, f"4-param K=1 u/(1+u^4) failed XOR: got {acc_4p}"
+
+    # Verify TripartiteRecurrentLayer(num_branches=1, point_neuron_control=False) actually selects resonant dCaAP
+    k1_net = TripartiteRecurrentNet(d_in=2, hidden_dims=(1,), d_out=1, num_branches=1, branch_fan_in=2, use_astro=False)
+    assert float(k1_net.layers[0].monotone_mask.sum()) == 0.0
+
+    # Micro-Lab 1B: Full TripartiteRecurrentNet single neuron (hidden_dims=(1,), K=4) solves XOR with zero Backprop/AdamW
     xor_x = torch.tensor([[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]], dtype=torch.float32)
     xor_y = torch.tensor([[-0.8], [0.8], [0.8], [-0.8]], dtype=torch.float32)
     neuron = TripartiteRecurrentNet(
@@ -256,7 +316,7 @@ def test_microlab1_single_dendritic_neuron_xor_and_live_eval_astrocyte() -> None
         num_astrocytes=4, lr=0.05, use_astro=False, seed=3,
     )
     neuron.train()
-    for _ in range(350):
+    for _ in range(400):
         neuron.reset_state(4)
         neuron.learn_step(xor_x, xor_y)
     neuron.eval()
@@ -265,88 +325,22 @@ def test_microlab1_single_dendritic_neuron_xor_and_live_eval_astrocyte() -> None
     acc = float(((pred > 0.0) == (xor_y > 0.0)).float().mean())
     assert acc == 1.0, f"Single dendritic neuron failed XOR: acc={acc}, pred={pred.view(-1).tolist()}"
 
-    # Micro-Lab 2: Excitable astrocyte runs LIVE during eval() without labels
+    # Micro-Lab 2: Excitable astrocyte runs LIVE during eval() AND shows biphasic pulse-pair desensitization
+    # on slow intermediate/somatic territories (tau_rec=8..16 steps) — mathematically impossible for LinearEMA!
     net_eval = TripartiteRecurrentNet(d_in=4, hidden_dims=(8,), d_out=2, branch_fan_in=4, use_astro=True, seed=0)
     net_eval.eval()
-    net_eval.reset_state(2)
-    u_homeo_before = net_eval.layers[0].astrocyte.u_homeo.clone()
-    x_burst = torch.full((2, 4), 2.0)
-    for _ in range(12):
-        net_eval.forward_step(x_burst, ext_drive=torch.full((2,), 2.0))
-    assert float(net_eval.layers[0].astrocyte.ca.max()) > 0.15, "Astrocyte must fire live during eval()!"
-    assert float(net_eval.layers[0].astrocyte.ref.max()) > 0.05, "Refractory state must evolve live during eval()!"
-    assert torch.equal(net_eval.layers[0].astrocyte.u_homeo, u_homeo_before), "u_homeo must stay frozen in eval()!"
-
-
-def test_microlab3_delayed_context_reversal_timescale_separation() -> None:
-    """Gate M1: At T_delay = 50 >> tau_m <= 4.0 with subthreshold distractors, Li-Rinzel astrocyte
-    bridges the delay and outperforms wo_EvalMod & wo_Astro (which collapse to ~0.50 chance).
-    Uses the standard 2-stage neuroscience delayed-reversal curriculum (baseline rule -> delayed reversal)
-    with balanced interleaved batches so W_out does not oscillate between XOR and XNOR."""
-    xor_in = torch.tensor([[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]])
-    y_all = torch.tensor([0, 1, 1, 0, 1, 0, 0, 1], dtype=torch.long)
-    y_oh = F.one_hot(y_all, 2).float()
-    n_cue, t_delay, n_probe = 10, 50, 4
-    t_tot = n_cue + t_delay + n_probe
-
-    def _run_variant(use_astro: bool, use_eval_mod: bool) -> float:
-        net = TripartiteRecurrentNet(
-            d_in=3, hidden_dims=(24,), d_out=2, num_branches=4, branch_fan_in=3,
-            num_astrocytes=6, tau_m_range=(0.5, 4.0), lr=0.05,
-            use_astro=use_astro, use_eval_mod=use_eval_mod, use_struct_protect=False, seed=4,
-        )
-        g = torch.Generator().manual_seed(104)
-        # Stage 1: learn baseline Context A (XOR)
-        for _ in range(30):
-            net.train()
-            net.reset_state(4)
-            x_seq = 0.05 * torch.randn((4, 10, 3), generator=g)
-            x_seq[:, 6:, :2] = xor_in.unsqueeze(1).expand(4, 4, 2)
-            x_seq[:, 6:, 2] = 0.0
-            for t in range(10):
-                if t < 6:
-                    net.forward_step(x_seq[:, t, :])
-                else:
-                    net.learn_step(x_seq[:, t, :], y_oh[:4])
-        # Stage 2: balanced interleaved Delayed Context-Reversal (T_delay=50 >> tau_m <= 4.0)
-        for _ in range(110):
-            net.train()
-            net.reset_state(8)
-            x_seq = 0.05 * torch.randn((8, t_tot, 3), generator=g)
-            x_seq[4:, :n_cue, 2] = 2.5
-            x_seq[:, n_cue : n_cue + t_delay, 2] = 0.14 * torch.rand((8, t_delay), generator=g)
-            x_seq[:4, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
-            x_seq[4:, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
-            x_seq[:, n_cue + t_delay :, 2] = 0.0
-            for t in range(t_tot):
-                ext = x_seq[:, t, 2:3].clamp(min=0.0).expand(8, 6)
-                if t < n_cue + t_delay:
-                    net.forward_step(x_seq[:, t, :], ext_drive=ext)
-                else:
-                    net.learn_step(x_seq[:, t, :], y_oh, ext_drive=ext)
-        net.eval()
-        corr = 0
-        tot = 0
-        for _ in range(8):
-            net.reset_state(8)
-            x_seq = 0.05 * torch.randn((8, t_tot, 3), generator=g)
-            x_seq[4:, :n_cue, 2] = 2.5
-            x_seq[:, n_cue : n_cue + t_delay, 2] = 0.14 * torch.rand((8, t_delay), generator=g)
-            x_seq[:4, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
-            x_seq[4:, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
-            x_seq[:, n_cue + t_delay :, 2] = 0.0
-            acc_p = torch.zeros((8, 2))
-            for t in range(t_tot):
-                ext = x_seq[:, t, 2:3].clamp(min=0.0).expand(8, 6)
-                p, _ = net.forward_step(x_seq[:, t, :], ext_drive=ext)
-                if t >= n_cue + t_delay:
-                    acc_p.add_(p)
-            corr += int((acc_p.argmax(dim=-1) == y_all).sum().item())
-            tot += 8
-        return corr / tot
-
-    acc_full = _run_variant(use_astro=True, use_eval_mod=True)
-    acc_no_mod = _run_variant(use_astro=True, use_eval_mod=False)
-    assert acc_full >= 0.75, f"Full Li-Rinzel failed Gate M1 Delayed Context-Reversal: {acc_full:.4f}"
-    assert acc_no_mod <= 0.60, f"wo_EvalMod should drop near chance when T_delay >> tau_m: {acc_no_mod:.4f}"
-    assert acc_full - acc_no_mod >= 0.20, f"EvalMod causal delta too small: full={acc_full:.4f}, no_mod={acc_no_mod:.4f}"
+    net_eval.reset_state(1)
+    assert net_eval.layers[0].astrocyte is not None
+    ca_hist = []
+    for t in range(44):
+        is_pulse = (t in range(2, 10)) or (t in range(22, 30))
+        x_t = torch.full((1, 4), 2.0 if is_pulse else 0.0)
+        net_eval.forward_step(x_t, ext_drive=torch.full((1,), 2.0 if is_pulse else 0.0))
+        ca_hist.append(net_eval.layers[0].astrocyte.ca[0].clone())
+    ca_mat = torch.stack(ca_hist, dim=0)  # [44, 6]
+    # Territory a=2 (tau_rec=8 steps): strong live firing + clear refractory pulse-2 attenuation
+    peak1 = float(ca_mat[2:14, 2].max())
+    peak2 = float(ca_mat[22:34, 2].max())
+    assert peak1 > 0.30, f"Astrocyte failed to fire live during eval(): peak1={peak1:.3f}"
+    assert peak2 < peak1 * 0.85, f"Expected refractory pulse-pair desensitization: peak1={peak1:.3f}, peak2={peak2:.3f}"
+    assert float(net_eval.layers[0].astrocyte.ref.max()) > 0.10

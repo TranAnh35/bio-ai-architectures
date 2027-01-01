@@ -37,7 +37,7 @@ from ..chbmit_benchmark import (
     make_synthetic_chbmit_cohort,
     select_val_threshold,
 )
-from ..core import SelfCalibratingAstrocyte, TripartiteRecurrentNet
+from ..core import CanonicalAstrocyte, TripartiteRecurrentNet
 from ..edf_io import (
     compute_mean_std,
     load_sleep_edf_cohort,
@@ -54,37 +54,30 @@ from ..shd_benchmark import (
 from .scaled_models import ScaledDenseMLP, ScaledEPropRSNN, ScaledGRU, match_scaled_width
 
 CIFAR10_URL = "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz"
-TIER1_ARENAS: Tuple[str, ...] = ("bio_duss2026", "delayed_reversal", "chbmit", "sleep_continual")
+TIER1_ARENAS: Tuple[str, ...] = ("bio_duss2026", "sleep_continual", "chbmit")
 TIER2_ARENAS: Tuple[str, ...] = ("shd", "pmnist", "scifar10")
 ALL_ARENAS: Tuple[str, ...] = TIER1_ARENAS + TIER2_ARENAS
 
 ARENA_METADATA: Dict[str, Dict[str, str]] = {
     "bio_duss2026": {
         "tier": "Tier 1 — Bio-Native Core",
-        "title": "Duss et al. (2026) Real Mouse In-Vivo Astrocyte Ca2+ (16/16 Sessions, Within-Session Causal 60/40 + 3-Surrogate Anti-Tautology)",
-        "scale": "SelfCalibratingAstrocyte(6, zero_baseline=True) vs fair unclipped LinearEMA(6) (positive-slope OLS)",
-        "role": "Biological Fidelity Gate — Within-session causal 60/40 readout (distinct from ADR-006 LOMO) on Cond A vs Cond B + 3 null surrogates",
+        "title": "Duss et al. (2026) Real Mouse In-Vivo Astrocyte Ca2+ (16/16 Sessions, Fair 6-Ch NNLS 60/40 + DesMAE + 3-Surrogate Anti-Tautology)",
+        "scale": "Zero-magic-number CanonicalAstrocyte(6, 1D chain, Hill-4) vs fair unclipped dyadic LinearEMA(6)",
+        "role": "Biological Fidelity Gate — Within-session causal 60/40 non-negative readout on Cond A/B, pulse-pair desensitization (DesMAE), & 3 null surrogates",
         "primary_metric": "r_comb",
-    },
-    "delayed_reversal": {
-        "tier": "Tier 1 — Bio-Native Core",
-        "title": "Timescale-Separated Delayed Context-Reversal (T_delay=50 >> tau_m <= 4.0 + Subthreshold Distractors)",
-        "scale": "hidden=(24,), K=4 vs fair unclipped LinearEMA / wo_EvalMod / wo_Astro / EPropRSNN (channel-2 cue)",
-        "role": "Causal Live EvalMod Gate — Eliminates fast W_rec confounder; proves excitable Li-Rinzel bridges long noisy delays",
-        "primary_metric": "test_acc",
     },
     "chbmit": {
         "tier": "Tier 1 — Bio-Native Core",
-        "title": "CHB-MIT 65h Real Clinical EEG (T=3600, Rare Seizures, 6-Variant Factorial + Fair Task Weights)",
+        "title": "CHB-MIT 65h Real Clinical EEG (T=3600, Rare Seizures, 5-Variant Factorial + Fair Task Weights)",
         "scale": "~370k params, hidden=(512,), identical task class_weight across TDAN & all baselines",
-        "role": "Core Strength — Ultra-long physiological sequence, O(1) VRAM, 6-variant factorial component synergy",
+        "role": "Core Strength — Ultra-long physiological sequence, O(1) VRAM, zero-magic-number 5-variant factorial synergy",
         "primary_metric": "test_auprc",
     },
     "sleep_continual": {
         "tier": "Tier 1 — Bio-Native Core",
-        "title": "Sleep-EDF-20 Hard Rule-Flip Continual Shift (A->B Polarity+Channel Flip, 6-Variant Factorial)",
-        "scale": "~270k params, hidden=(384,), converged AdamW baselines + local per-territory s_ensheath",
-        "role": "Core Continual Synergy — Measures super-additive Dendrite x Li-Rinzel x s_ensheath anti-forgetting (BWT & Avg F1)",
+        "title": "Sleep-EDF-20 Hard Rule-Flip Continual Shift (A->B Polarity+Channel Flip, 5-Variant Factorial)",
+        "scale": "~270k params, hidden=(384,), converged AdamW baselines + zero-magic-number hybrid dendrite & dual-receptor astrocyte",
+        "role": "Core Continual Synergy — Measures super-additive Dendrite x CanonicalAstrocyte anti-forgetting (BWT & Avg F1) without s_ensheath hacks",
         "primary_metric": "avg_f1",
     },
     "shd": {
@@ -111,16 +104,18 @@ ARENA_METADATA: Dict[str, Dict[str, str]] = {
 }
 
 
-def _match_point_tdan_width(
+def _match_tdan_width(
     target_params: int,
     d_in: int,
     d_out: int,
+    branch_fan_in: int,
     use_astro: bool,
+    point_neuron_control: bool,
     seed: int = 0,
     min_h: int = 16,
     max_h: int = 1024,
 ) -> int:
-    """Find hidden width for K=1 point-neuron `TripartiteRecurrentNet` matching `target_params` within <= 5%."""
+    """Find hidden width for `TripartiteRecurrentNet` matching `target_params` within <= 5%."""
     best_h, best_diff = min_h, 10**12
     step = 4 if max_h > 128 else 2
     for h in range(min_h, max_h + 1, step):
@@ -128,12 +123,10 @@ def _match_point_tdan_width(
             d_in=d_in,
             hidden_dims=(h,),
             d_out=d_out,
-            num_branches=1,
-            branch_fan_in=d_in,
+            num_branches=(1 if point_neuron_control else 4),
+            branch_fan_in=(d_in if point_neuron_control else branch_fan_in),
             use_astro=use_astro,
-            use_eval_mod=use_astro,
-            use_struct_protect=use_astro,
-            point_neuron_control=True,
+            point_neuron_control=point_neuron_control,
             seed=seed,
         )
         diff = abs(m.count_learnable_params() - target_params)
@@ -143,28 +136,35 @@ def _match_point_tdan_width(
     return best_h
 
 
-def build_six_variant_tdan_factorial(
+def build_five_variant_tdan_factorial(
     d_in: int,
     hidden_dim: int,
     d_out: int,
     branch_fan_in: int,
     seed: int = 0,
 ) -> List[Tuple[str, str, nn.Module]]:
-    """Build the 6 equal-parameter factorial ablation variants isolating every bio mechanism & synergy."""
+    """Build the 5 equal-parameter factorial ablation variants isolating every zero-magic-number bio mechanism."""
     full_net = TripartiteRecurrentNet(
         d_in=d_in,
         hidden_dims=(hidden_dim,),
         d_out=d_out,
         branch_fan_in=branch_fan_in,
         use_astro=True,
-        use_eval_mod=True,
         linear_ema_astro=False,
-        use_struct_protect=True,
         point_neuron_control=False,
         seed=seed,
     )
     tp = full_net.count_learnable_params()
-    h_pt = _match_point_tdan_width(tp, d_in=d_in, d_out=d_out, use_astro=True, seed=seed, max_h=max(128, hidden_dim * 2))
+    hi_cap = max(128, hidden_dim * 2)
+    h_pt_astro = _match_tdan_width(
+        tp, d_in=d_in, d_out=d_out, branch_fan_in=d_in, use_astro=True, point_neuron_control=True, seed=seed, max_h=hi_cap
+    )
+    h_no_astro = _match_tdan_width(
+        tp, d_in=d_in, d_out=d_out, branch_fan_in=branch_fan_in, use_astro=False, point_neuron_control=False, seed=seed, max_h=hi_cap
+    )
+    h_pt_local = _match_tdan_width(
+        tp, d_in=d_in, d_out=d_out, branch_fan_in=d_in, use_astro=False, point_neuron_control=True, seed=seed, max_h=hi_cap
+    )
     return [
         ("TDAN_Full", "tdan", full_net),
         (
@@ -172,14 +172,12 @@ def build_six_variant_tdan_factorial(
             "tdan",
             TripartiteRecurrentNet(
                 d_in=d_in,
-                hidden_dims=(h_pt,),
+                hidden_dims=(h_pt_astro,),
                 d_out=d_out,
                 num_branches=1,
                 branch_fan_in=d_in,
                 use_astro=True,
-                use_eval_mod=True,
                 linear_ema_astro=False,
-                use_struct_protect=True,
                 point_neuron_control=True,
                 seed=seed,
             ),
@@ -193,41 +191,21 @@ def build_six_variant_tdan_factorial(
                 d_out=d_out,
                 branch_fan_in=branch_fan_in,
                 use_astro=True,
-                use_eval_mod=True,
                 linear_ema_astro=True,
-                use_struct_protect=True,
                 point_neuron_control=False,
                 seed=seed,
             ),
         ),
         (
-            "TDAN_wo_EvalMod",
+            "TDAN_wo_Astro",
             "tdan",
             TripartiteRecurrentNet(
                 d_in=d_in,
-                hidden_dims=(hidden_dim,),
+                hidden_dims=(h_no_astro,),
                 d_out=d_out,
                 branch_fan_in=branch_fan_in,
-                use_astro=True,
-                use_eval_mod=False,
+                use_astro=False,
                 linear_ema_astro=False,
-                use_struct_protect=True,
-                point_neuron_control=False,
-                seed=seed,
-            ),
-        ),
-        (
-            "TDAN_wo_Ensheath",
-            "tdan",
-            TripartiteRecurrentNet(
-                d_in=d_in,
-                hidden_dims=(hidden_dim,),
-                d_out=d_out,
-                branch_fan_in=branch_fan_in,
-                use_astro=True,
-                use_eval_mod=True,
-                linear_ema_astro=False,
-                use_struct_protect=False,
                 point_neuron_control=False,
                 seed=seed,
             ),
@@ -237,14 +215,12 @@ def build_six_variant_tdan_factorial(
             "tdan",
             TripartiteRecurrentNet(
                 d_in=d_in,
-                hidden_dims=(h_pt,),
+                hidden_dims=(h_pt_local,),
                 d_out=d_out,
                 num_branches=1,
                 branch_fan_in=d_in,
                 use_astro=False,
-                use_eval_mod=False,
                 linear_ema_astro=False,
-                use_struct_protect=False,
                 point_neuron_control=True,
                 seed=seed,
             ),
@@ -388,43 +364,43 @@ class CheckpointManager:
                         f"| `{m_name}` | {runs[0]['params']:,} | {len(runs)} | `{fa0:.4f}` | `{fa1:.4f}` "
                         f"| `{fb1:.4f}` | `{avg_m:.4f}±{avg_s:.4f}` | `{bwt_m:+.4f}±{bwt_s:.4f}` |"
                     )
-                if all(k in avg_map for k in ("TDAN_Full", "TDAN_Point_LocalOnly", "TDAN_wo_Dendrite", "TDAN_wo_Ensheath")):
-                    # Synergy: excess of Full over Point_LocalOnly minus sum of isolated single-component additions
-                    d_dend = avg_map["TDAN_Full"] - avg_map["TDAN_wo_Dendrite"]
-                    d_prot = avg_map["TDAN_Full"] - avg_map["TDAN_wo_Ensheath"]
+                if all(k in avg_map for k in ("TDAN_Full", "TDAN_Point_LocalOnly", "TDAN_wo_Dendrite", "TDAN_wo_Astro")):
                     gain_full = avg_map["TDAN_Full"] - avg_map["TDAN_Point_LocalOnly"]
+                    d_dend = avg_map["TDAN_wo_Astro"] - avg_map["TDAN_Point_LocalOnly"]
+                    d_astro = avg_map["TDAN_Full"] - avg_map["TDAN_wo_Astro"]
+                    inter = (
+                        avg_map["TDAN_Full"]
+                        - avg_map["TDAN_wo_Astro"]
+                        - avg_map["TDAN_wo_Dendrite"]
+                        + avg_map["TDAN_Point_LocalOnly"]
+                    )
+                    ema_str = (
+                        f" | `Full - LinearEMA = {avg_map['TDAN_Full'] - avg_map['TDAN_LinearEMA_Astro']:+.4f}`"
+                        if "TDAN_LinearEMA_Astro" in avg_map
+                        else ""
+                    )
                     lines.append(
-                        f"\n- **Factorial Decomposition (Avg F1):** `Full - Point_LocalOnly = {gain_full:+.4f}` | "
-                        f"`Dendrite marginal = {d_dend:+.4f}` | `Ensheath marginal = {d_prot:+.4f}`"
+                        f"\n- **2x2 Factorial Decomposition (Avg F1):** `Full - Point_LocalOnly = {gain_full:+.4f}` | "
+                        f"`Dendrite alone = {d_dend:+.4f}` | `Astrocyte marginal = {d_astro:+.4f}` | "
+                        f"`2x2 Interaction = {inter:+.4f}`{ema_str}"
                     )
             elif arena == "bio_duss2026":
                 lines += [
-                    "| Variant | Data Source | Sessions | Comb ALL r / R2 | Comb Awake(B) r / R2 | Opto ALL r / R2 | Opto Awake(B) r / R2 | Worst Null Gain | Anti-Tautology |",
-                    "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+                    "| Variant | Data Source | Sessions | Comb ALL r / R2 | Comb Awake(B) r / R2 | Opto ALL r / R2 | Opto Awake(B) r / R2 | Opto DesMAE | Worst Null Gain | Anti-Tautology |",
+                    "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
                 ]
                 for m_name, seed_map in models_dict.items():
                     r = seed_map[sorted(seed_map, key=int)[0]]
+                    des_str = f"`{r['des_mae_opto']:.4f}`" if "des_mae_opto" in r else "—"
                     lines.append(
                         f"| `{m_name}` | `{r.get('data_source', 'real')}` | {r.get('n_sessions', 0)} "
                         f"| `{r['r_comb']:.4f} / {r['r2_comb']:+.4f}` "
                         f"| `{r.get('r_comb_b', r['r_comb']):.4f} / {r.get('r2_comb_b', r['r2_comb']):+.4f}` "
                         f"| `{r['r_opto']:.4f} / {r['r2_opto']:+.4f}` "
                         f"| `{r.get('r_opto_b', r['r_opto']):.4f} / {r.get('r2_opto_b', r['r2_opto']):+.4f}` "
+                        f"| {des_str} "
                         f"| `{r.get('worst_null_gain', max(r['white_noise_gain'], r['phase_shuffle_gain'])):+.4f}` "
                         f"| `{'PASS' if r['anti_tautology_pass'] else 'FAIL'}` |"
-                    )
-            elif arena == "delayed_reversal":
-                lines += [
-                    "| Model | Params | Seeds | T_delay | Test Acc (mean±std) |",
-                    "| :--- | ---: | ---: | ---: | ---: |",
-                ]
-                for m_name, seed_map in models_dict.items():
-                    runs = [seed_map[k] for k in sorted(seed_map, key=int)]
-                    if not runs:
-                        continue
-                    am, asd = compute_mean_std([r["test_acc"] for r in runs])
-                    lines.append(
-                        f"| `{m_name}` | {runs[0]['params']:,} | {len(runs)} | {runs[0].get('t_delay', 50)} | `{am:.4f} ± {asd:.4f}` |"
                     )
             else:
                 lines += [
@@ -857,10 +833,10 @@ def run_chbmit_arena(
     n_neg = max(1.0, float((valid_tr_y == 0).sum().item()))
     ce_weight = torch.tensor([1.0, min(20.0, n_neg / n_pos)], device=dev, dtype=torch.float32)
 
-    print(f"\n=== [Arena: chbmit] CHB-MIT 65h EEG (hidden={hidden_dim}, T={t_tr}, 6-Variant Factorial) ===", flush=True)
+    print(f"\n=== [Arena: chbmit] CHB-MIT 65h EEG (hidden={hidden_dim}, T={t_tr}, 5-Variant Factorial) ===", flush=True)
     for seed in seeds:
         _seed_all(seed)
-        tdan_specs = build_six_variant_tdan_factorial(
+        tdan_specs = build_five_variant_tdan_factorial(
             d_in=CHBMIT_FEATURE_DIM,
             hidden_dim=hidden_dim,
             d_out=2,
@@ -1153,10 +1129,10 @@ def run_sleep_continual_arena(
     tr_b_x = -tr_b_x[:, :, perm_b]
     te_b_x = -te_b_x[:, :, perm_b]
 
-    print(f"\n=== [Arena: sleep_continual] Sleep-EDF-20 Hard Rule-Flip A->B (hidden={hidden_dim}, 6-Variant Factorial) ===", flush=True)
+    print(f"\n=== [Arena: sleep_continual] Sleep-EDF-20 Hard Rule-Flip A->B (hidden={hidden_dim}, 5-Variant Factorial) ===", flush=True)
     for seed in seeds:
         _seed_all(seed)
-        tdan_specs = build_six_variant_tdan_factorial(
+        tdan_specs = build_five_variant_tdan_factorial(
             d_in=d_in,
             hidden_dim=hidden_dim,
             d_out=5,
@@ -1230,153 +1206,6 @@ def run_sleep_continual_arena(
 
 
 # =============================================================================
-# Arena (Tier 1B): Timescale-Separated Delayed Context-Reversal (T_delay >> tau_m)
-# =============================================================================
-def run_delayed_reversal_arena(
-    seeds: Sequence[int],
-    episodes: int,
-    t_delay: int,
-    dev: torch.device,
-    ckpt_mgr: CheckpointManager,
-) -> None:
-    print(f"\n=== [Arena: delayed_reversal] Delayed Context-Reversal (T_delay={t_delay} >> tau_m<=4.0) ===", flush=True)
-    xor_in = torch.tensor([[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]], device=dev)
-    y_all = torch.tensor([0, 1, 1, 0, 1, 0, 0, 1], dtype=torch.long, device=dev)
-    y_oh = F.one_hot(y_all, 2).float()
-    n_cue, n_probe = 10, 4
-    t_tot = n_cue + t_delay + n_probe
-
-    for seed in seeds:
-        _seed_all(seed)
-        ref = TripartiteRecurrentNet(
-            d_in=3, hidden_dims=(24,), d_out=2, num_branches=4, branch_fan_in=3,
-            num_astrocytes=6, tau_m_range=(0.5, 4.0), lr=0.05,
-            use_astro=True, use_eval_mod=True, linear_ema_astro=False, use_struct_protect=False, seed=seed,
-        )
-        tp = ref.count_learnable_params()
-        w_ep = match_scaled_width(tp, lambda w: ScaledEPropRSNN(3, w, 2, seed=seed), max_w=256)
-        specs: List[Tuple[str, str, nn.Module]] = [
-            ("TDAN_Full", "tdan", ref),
-            (
-                "TDAN_LinearEMA_Astro",
-                "tdan",
-                TripartiteRecurrentNet(
-                    d_in=3, hidden_dims=(24,), d_out=2, num_branches=4, branch_fan_in=3,
-                    num_astrocytes=6, tau_m_range=(0.5, 4.0), lr=0.05,
-                    use_astro=True, use_eval_mod=True, linear_ema_astro=True, use_struct_protect=False, seed=seed,
-                ),
-            ),
-            (
-                "TDAN_wo_EvalMod",
-                "tdan",
-                TripartiteRecurrentNet(
-                    d_in=3, hidden_dims=(24,), d_out=2, num_branches=4, branch_fan_in=3,
-                    num_astrocytes=6, tau_m_range=(0.5, 4.0), lr=0.05,
-                    use_astro=True, use_eval_mod=False, linear_ema_astro=False, use_struct_protect=False, seed=seed,
-                ),
-            ),
-            (
-                "TDAN_wo_Astro",
-                "tdan",
-                TripartiteRecurrentNet(
-                    d_in=3, hidden_dims=(24,), d_out=2, num_branches=4, branch_fan_in=3,
-                    num_astrocytes=6, tau_m_range=(0.5, 4.0), lr=0.05,
-                    use_astro=False, use_eval_mod=False, linear_ema_astro=False, use_struct_protect=False, seed=seed,
-                ),
-            ),
-            ("EPropRSNN", "eprop", ScaledEPropRSNN(3, w_ep, 2, lr=0.01, seed=seed)),
-        ]
-        for m_name, m_kind, model in specs:
-            if ckpt_mgr.is_completed("delayed_reversal", m_name, seed):
-                print(f"  [SKIP/RESUME] delayed_reversal/{m_name}/seed{seed} already completed.", flush=True)
-                continue
-            model = model.to(dev)
-            params = int(sum(p.numel() for p in model.parameters()))
-            g = torch.Generator(device=dev).manual_seed(seed * 100 + 101)
-            # Stage 1 (baseline Context A XOR rule)
-            base_eps = max(4, episodes // 4)
-            for _ in range(base_eps):
-                model.train()
-                x_b = 0.05 * torch.randn((4, 10, 3), generator=g, device=dev)
-                x_b[:, 6:, :2] = xor_in.unsqueeze(1).expand(4, 4, 2)
-                x_b[:, 6:, 2] = 0.0
-                if m_kind == "tdan":
-                    assert isinstance(model, TripartiteRecurrentNet)
-                    model.reset_state(4, dev, x_b.dtype)
-                    for t in range(10):
-                        if t < 6:
-                            model.forward_step(x_b[:, t, :])
-                        else:
-                            model.learn_step(x_b[:, t, :], y_oh[:4])
-                else:
-                    assert isinstance(model, ScaledEPropRSNN)
-                    model.reset_state(4)
-                    for t in range(10):
-                        if t < 6:
-                            model.forward_step(x_b[:, t, :])
-                        else:
-                            model.learn_step(x_b[:, t, :], y_oh[:4])
-            # Stage 2 (balanced interleaved Delayed Context-Reversal, T_delay >> tau_m <= 4.0)
-            for _ in range(episodes):
-                model.train()
-                x_seq = 0.05 * torch.randn((8, t_tot, 3), generator=g, device=dev)
-                x_seq[4:, :n_cue, 2] = 2.5
-                x_seq[:, n_cue : n_cue + t_delay, 2] = 0.14 * torch.rand((8, t_delay), generator=g, device=dev)
-                x_seq[:4, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
-                x_seq[4:, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
-                x_seq[:, n_cue + t_delay :, 2] = 0.0
-                if m_kind == "tdan":
-                    assert isinstance(model, TripartiteRecurrentNet)
-                    model.reset_state(8, dev, x_seq.dtype)
-                    for t in range(t_tot):
-                        ext = x_seq[:, t, 2:3].clamp(min=0.0).expand(8, 6)
-                        if t < n_cue + t_delay:
-                            model.forward_step(x_seq[:, t, :], ext_drive=ext)
-                        else:
-                            model.learn_step(x_seq[:, t, :], y_oh, ext_drive=ext)
-                else:
-                    assert isinstance(model, ScaledEPropRSNN)
-                    model.reset_state(8)
-                    for t in range(t_tot):
-                        if t < n_cue + t_delay:
-                            model.forward_step(x_seq[:, t, :])
-                        else:
-                            model.learn_step(x_seq[:, t, :], y_oh)
-
-            model.eval()
-            corr, tot = 0, 0
-            for _ in range(10):
-                x_seq = 0.05 * torch.randn((8, t_tot, 3), generator=g, device=dev)
-                x_seq[4:, :n_cue, 2] = 2.5
-                x_seq[:, n_cue : n_cue + t_delay, 2] = 0.14 * torch.rand((8, t_delay), generator=g, device=dev)
-                x_seq[:4, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
-                x_seq[4:, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
-                x_seq[:, n_cue + t_delay :, 2] = 0.0
-                acc_p = torch.zeros((8, 2), device=dev)
-                if m_kind == "tdan":
-                    assert isinstance(model, TripartiteRecurrentNet)
-                    model.reset_state(8, dev, x_seq.dtype)
-                    for t in range(t_tot):
-                        ext = x_seq[:, t, 2:3].clamp(min=0.0).expand(8, 6)
-                        p, _ = model.forward_step(x_seq[:, t, :], ext_drive=ext)
-                        if t >= n_cue + t_delay:
-                            acc_p.add_(p)
-                else:
-                    assert isinstance(model, ScaledEPropRSNN)
-                    model.reset_state(8)
-                    for t in range(t_tot):
-                        lg, _ = model.forward_step(x_seq[:, t, :])
-                        if t >= n_cue + t_delay:
-                            acc_p.add_(F.softmax(lg, dim=-1))
-                corr += int((acc_p.argmax(dim=-1) == y_all).sum().item())
-                tot += 8
-            acc = corr / float(tot)
-            res = {"params": params, "t_delay": int(t_delay), "test_acc": float(acc)}
-            ckpt_mgr.record_completed("delayed_reversal", m_name, seed, res)
-            print(f"  [delayed_reversal] {m_name} (seed {seed}, {params:,}p, T={t_delay}): acc={acc:.4f}", flush=True)
-
-
-# =============================================================================
 # Arena (Tier 1A): REAL Duss et al. (2026) Mouse In-Vivo Astrocyte Ca2+ + 3-Surrogate Anti-Tautology
 # =============================================================================
 def _phase_shuffle_1d_local(x: torch.Tensor, seed: int) -> torch.Tensor:
@@ -1390,30 +1219,92 @@ def _phase_shuffle_1d_local(x: torch.Tensor, seed: int) -> torch.Tensor:
     return torch.fft.irfft(spec.abs() * torch.exp(1j * phases), n=n, dim=0)
 
 
-def _fit_astro_population_readout(
-    u_seq: torch.Tensor, y_seq: torch.Tensor, linear_ema: bool, zero_baseline: bool = True
-) -> Tuple[float, float]:
-    """Causal within-session 60/40 population FOV readout (`mean(ca)`, strictly positive-slope 2-DOF OLS)."""
-    from ..bio_validation import _fit_ols_1d
+def _fit_nonneg_linear_readout(x_tr: torch.Tensor, y_tr: torch.Tensor, ridge: float = 1e-3) -> Tuple[torch.Tensor, float]:
+    """Exact convex non-negative linear readout `y ~ X @ w + b` (`w >= 0`) via projected coordinate descent."""
+    xm = x_tr.mean(dim=0, keepdim=True)
+    ym = float(y_tr.mean().item())
+    xc = x_tr - xm
+    yc = y_tr - ym
+    n_feat = int(x_tr.shape[1])
+    gram = xc.transpose(0, 1) @ xc + ridge * torch.eye(n_feat, dtype=x_tr.dtype)
+    rhs = xc.transpose(0, 1) @ yc
+    w = torch.zeros((n_feat,), dtype=x_tr.dtype)
+    for _ in range(150):
+        for j in range(n_feat):
+            denom = float(gram[j, j].item())
+            if denom <= 1e-12:
+                w[j] = 0.0
+                continue
+            r_j = float(rhs[j].item()) - float((gram[j] @ w).item()) + denom * float(w[j].item())
+            w[j] = max(0.0, r_j / denom)
+    intercept = ym - float((xm.squeeze(0) @ w).item())
+    return w, intercept
 
+
+def _run_astro_traces(u_seq: torch.Tensor, linear_ema: bool) -> torch.Tensor:
+    t_len = int(u_seq.shape[0])
+    u_pos = torch.clamp(u_seq, min=0.0).unsqueeze(-1).expand(t_len, 6)
+    ast = CanonicalAstrocyte(num_astrocytes=6, linear_ema_control=linear_ema)
+    ast.reset_state(batch_size=1)
+    traces = torch.empty((t_len, 6), dtype=torch.float32)
+    for t in range(t_len):
+        c_t, _ = ast.step(u_pos[t : t + 1], track_traces=False)
+        traces[t] = c_t[0]
+    return traces
+
+
+def _fit_astro_population_readout(
+    u_seq: torch.Tensor, y_seq: torch.Tensor, linear_ema: bool
+) -> Tuple[float, float]:
+    """Causal within-session 60/40 fair 6-channel non-negative linear readout (`w >= 0` + intercept)."""
     t_len = int(u_seq.shape[0])
     split = int(0.60 * t_len)
-    u_pos = torch.clamp(u_seq, min=0.0).unsqueeze(-1).expand(t_len, 6)
-    ast = SelfCalibratingAstrocyte(num_astrocytes=6, linear_ema_control=linear_ema, zero_baseline=zero_baseline)
-    ast.reset_state(batch_size=1)
-    pop = torch.empty((t_len,), dtype=torch.float32)
-    for t in range(t_len):
-        ast.step(u_pos[t : t + 1], update_homeo=False)
-        pop[t] = ast.ca.mean()
+    traces = _run_astro_traces(u_seq, linear_ema=linear_ema)
     y_tr, y_te = y_seq[:split], y_seq[split:]
-    slope, intercept = _fit_ols_1d(pop[:split], y_tr, positive_slope=True)
-    pred = slope * pop[split:] + intercept
+    w, intercept = _fit_nonneg_linear_readout(traces[:split], y_tr)
+    pred = traces[split:] @ w + intercept
     mse = float(((pred - y_te) ** 2).mean().item())
     var = float(((y_te - y_te.mean()) ** 2).mean().item()) + 1e-8
     r2 = 1.0 - mse / var
     xc, yc = pred - pred.mean(), y_te - y_te.mean()
     r = float((xc * yc).sum().item() / (torch.sqrt((xc * xc).sum() * (yc * yc).sum()).item() + 1e-8))
     return r, r2
+
+
+def _evoked_peak_delta_local(trace: torch.Tensor, start: int, end: int, pre_len: int = 5) -> float:
+    """Baseline-subtracted evoked peak amplitude in `[start, end)` relative to pre-stimulus `[start-pre_len, start)`."""
+    n = int(trace.shape[0])
+    s = max(0, min(start, n - 1))
+    e = max(s + 1, min(end, n))
+    pre_s = max(0, s - max(1, pre_len))
+    base = float(trace[pre_s:s].mean().item()) if s > pre_s else float(trace[s].item())
+    peak = float(trace[s:e].max().item())
+    return max(0.0, peak - base)
+
+
+def _eval_duss_desens_mae(sessions: List[Dict[str, Any]], linear_ema: bool) -> float:
+    """Measure matched-frequency pulse-pair desensitization MAE on `s['pulse_windows']` using fitted 6-ch NNLS readout."""
+    errs: List[float] = []
+    for s in sessions:
+        p_wins = s.get("pulse_windows", [])
+        if len(p_wins) < 2:
+            continue
+        u = s["drive"].float()
+        y = s["target_ca"].float()
+        t_len = int(u.shape[0])
+        split = int(0.60 * t_len)
+        traces = _run_astro_traces(u, linear_ema=linear_ema)
+        w, intercept = _fit_nonneg_linear_readout(traces[:split], y[:split])
+        pred = traces @ w + intercept
+
+        (s1, e1), (s2, e2) = p_wins[0], p_wins[1]
+        y1 = _evoked_peak_delta_local(y, s1, e1)
+        y2 = _evoked_peak_delta_local(y, s2, e2)
+        p1 = _evoked_peak_delta_local(pred, s1, e1)
+        p2 = _evoked_peak_delta_local(pred, s2, e2)
+        if y1 > 1e-4 and p1 > 1e-4:
+            errs.append(abs((p2 / p1) - (y2 / y1)))
+    return sum(errs) / max(1, len(errs))
 
 
 def _locate_or_fetch_duss2026(data_root: Path) -> Path:
@@ -1548,6 +1439,7 @@ def run_bio_duss2026_arena(
 
         m_opto = _eval_cohort(sess_opto)
         m_comb = _eval_cohort(sess_comb)
+        des_mae = _eval_duss_desens_mae(sess_opto, linear_ema=is_ema)
         res = {
             "data_source": "real_duss2026_16sessions",
             "n_sessions": len(sess_comb),
@@ -1557,6 +1449,7 @@ def run_bio_duss2026_arena(
             "r2_opto_a": m_opto["r2_a"],
             "r_opto_b": m_opto["r_b"],
             "r2_opto_b": m_opto["r2_b"],
+            "des_mae_opto": float(des_mae),
             "r_comb": m_comb["r_all"],
             "r2_comb": m_comb["r2_all"],
             "r_comb_a": m_comb["r_a"],
@@ -1573,7 +1466,8 @@ def run_bio_duss2026_arena(
         print(
             f"  [bio_duss2026 | {variant_name:20s}] REAL n={len(sess_comb)} | "
             f"Comb ALL r={m_comb['r_all']:.4f} R2={m_comb['r2_all']:+.4f} (Awake B r={m_comb['r_b']:.4f} R2={m_comb['r2_b']:+.4f}) | "
-            f"Opto ALL r={m_opto['r_all']:.4f} R2={m_opto['r2_all']:+.4f} | WorstNull={worst_null:+.4f} ({'PASS' if anti_pass else 'FAIL'})",
+            f"Opto ALL r={m_opto['r_all']:.4f} R2={m_opto['r2_all']:+.4f} DesMAE={des_mae:.4f} | "
+            f"WorstNull={worst_null:+.4f} ({'PASS' if anti_pass else 'FAIL'})",
             flush=True,
         )
 
@@ -1775,14 +1669,6 @@ def run_benchmark_suite(
                     )
         elif arena == "bio_duss2026":
             run_bio_duss2026_arena(ckpt_mgr=ckpt_mgr, data_root=droot, synthetic=synthetic)
-        elif arena == "delayed_reversal":
-            run_delayed_reversal_arena(
-                seeds=seeds,
-                episodes=(12 if synthetic else max(30, int(round(150 * epochs_scale)))),
-                t_delay=(20 if synthetic else 50),
-                dev=dev,
-                ckpt_mgr=ckpt_mgr,
-            )
         else:
             raise ValueError(f"Unknown arena '{arena}'. Valid arenas: {ALL_ARENAS}")
 

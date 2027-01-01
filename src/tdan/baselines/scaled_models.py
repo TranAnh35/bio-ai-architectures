@@ -22,7 +22,7 @@ def match_scaled_width(
     target_params: int,
     builder: Callable[[int], nn.Module],
     min_w: int = 8,
-    max_w: int = 2048,
+    max_w: int = 4096,
 ) -> int:
     """Binary-search monotonic hidden width matching `target_params` as closely as possible."""
     lo, hi = int(min_w), int(max_w)
@@ -43,7 +43,7 @@ def match_scaled_width(
 
 
 class ScaledDenseMLP(nn.Module):
-    """Non-strawman parameter-matched 2-layer GELU MLP trained with CrossEntropy + AdamW."""
+    """Non-strawman parameter-matched 2-hidden-layer GELU MLP (`O(W^2)` scaling) trained with CE + AdamW."""
 
     def __init__(
         self,
@@ -60,20 +60,21 @@ class ScaledDenseMLP(nn.Module):
         self.d_hidden = int(d_hidden)
         self.d_out = int(d_out)
         self.fc1 = nn.Linear(self.d_in, self.d_hidden)
-        self.fc2 = nn.Linear(self.d_hidden, self.d_out)
+        self.fc2 = nn.Linear(self.d_hidden, self.d_hidden)
+        self.fc3 = nn.Linear(self.d_hidden, self.d_out)
         self.opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=weight_decay)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(F.gelu(self.fc1(x)))
+        return self.fc3(F.gelu(self.fc2(F.gelu(self.fc1(x)))))
 
     def count_learnable_params(self) -> int:
         return int(sum(p.numel() for p in self.parameters()))
 
     def flops_per_step(self) -> int:
-        return 2 * (self.d_in * self.d_hidden + self.d_hidden * self.d_out) + 4 * self.d_hidden
+        return 2 * (self.d_in * self.d_hidden + self.d_hidden * self.d_hidden + self.d_hidden * self.d_out) + 8 * self.d_hidden
 
     def synops_per_step(self) -> int:
-        return self.d_in * self.d_hidden + self.d_hidden * self.d_out
+        return self.d_in * self.d_hidden + self.d_hidden * self.d_hidden + self.d_hidden * self.d_out
 
 
 class ScaledGRU(nn.Module):

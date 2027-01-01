@@ -1,5 +1,5 @@
-"""Tests for Unified Bio-Purified `TripartiteRecurrentNet`, Tiered 6-Variant Factorial Suite,
-Real Duss 2026 Anti-Tautology, Local Per-Territory Ensheathment, and Exact Crash-and-Resume."""
+"""Tests for Zero-Magic-Number `TripartiteRecurrentNet`, 5-Variant Factorial Parity,
+Fair Real-Data Benchmark Suite, Deep Temporal Convergence, and Exact Crash-and-Resume."""
 
 from __future__ import annotations
 
@@ -13,27 +13,28 @@ from src.tdan.baselines.resumable_runner import (
     ALL_ARENAS,
     CheckpointManager,
     _train_eval_seq_cls_resumable,
-    build_six_variant_tdan_factorial,
+    build_five_variant_tdan_factorial,
     make_synthetic_seq_dataset,
     run_benchmark_suite,
 )
-from src.tdan.core import SelfCalibratingAstrocyte, TripartiteRecurrentNet
+from src.tdan.baselines.scaled_models import ScaledDenseMLP, ScaledEPropRSNN, ScaledGRU, match_scaled_width
+from src.tdan.core import CanonicalAstrocyte, TripartiteRecurrentNet
 
 
-def test_zero_baseline_astrocyte_silent_at_rest_and_active_above_threshold() -> None:
-    ast = SelfCalibratingAstrocyte(num_astrocytes=6, zero_baseline=True)
+def test_canonical_astrocyte_silent_at_rest_and_active_above_threshold() -> None:
+    ast = CanonicalAstrocyte(num_astrocytes=6)
     ast.reset_state(batch_size=4)
-    assert torch.equal(ast.current_psi(), torch.zeros((4, 6)))
+    assert torch.equal(ast.ca, torch.zeros((4, 6)))
+    assert torch.equal(ast.ref, torch.zeros((4, 6)))
 
     drive = torch.full((4, 6), 2.5)
     for _ in range(12):
-        ast.step(drive, update_homeo=False)
-    assert float(ast.ca.max()) > 0.10
-    assert float(ast.ref.max()) > 0.01
-    assert float(ast.current_psi().max()) > 0.0
+        ast.step(drive, track_traces=False)
+    assert float(ast.ca.max()) > 0.15
+    assert float(ast.ref.max()) > 0.05
 
 
-def test_multilayer_tripartite_recurrent_local_learning_updates_all_layers() -> None:
+def test_multilayer_tripartite_recurrent_local_learning_updates_all_layers_and_astrocyte() -> None:
     net = TripartiteRecurrentNet(
         d_in=16,
         hidden_dims=(24, 18),
@@ -47,23 +48,20 @@ def test_multilayer_tripartite_recurrent_local_learning_updates_all_layers() -> 
     assert len(net.layers) == 2
     assert not net.layers[0].has_input_feedback
     assert net.layers[1].has_input_feedback
-    assert not hasattr(net, "B_direct_0")
-    assert not hasattr(net, "class_prior")
-    assert not hasattr(net, "class_cert")
-
-    alpha0_init = torch.sigmoid(net.layers[0].theta_alpha).detach().clone()
-    assert float(alpha0_init.min()) < 0.25 and float(alpha0_init.max()) <= 0.87
 
     w0_before = net.layers[0].W_in.detach().clone()
     w1_before = net.layers[1].W_in.detach().clone()
     wrec0_before = net.layers[0].W_rec.detach().clone()
     theta0_before = net.layers[0].theta_alpha.detach().clone()
+    assert net.layers[0].astrocyte is not None
+    th_astro_before = net.layers[0].astrocyte.theta_th.detach().clone()
 
     g = torch.Generator().manual_seed(0)
     x = torch.randn((8, 16), generator=g)
     y = F.one_hot(torch.randint(0, 4, (8,), generator=g), num_classes=4).float()
+    net.train()
     net.reset_state(8)
-    for _ in range(6):
+    for _ in range(8):
         probs = net.learn_step(x, y)
         assert probs.shape == (8, 4)
         assert torch.all(torch.isfinite(probs))
@@ -73,111 +71,35 @@ def test_multilayer_tripartite_recurrent_local_learning_updates_all_layers() -> 
     assert not torch.equal(w1_before, net.layers[1].W_in)
     assert not torch.equal(wrec0_before, net.layers[0].W_rec)
     assert not torch.equal(theta0_before, net.layers[0].theta_alpha)
+    assert not torch.equal(th_astro_before, net.layers[0].astrocyte.theta_th)
     for p in net.parameters():
         assert p.grad is None
 
 
-def test_six_variant_factorial_parameter_parity() -> None:
-    """Verify all 6 factorial ablation variants match learnable parameter count within <= 5%."""
-    specs = build_six_variant_tdan_factorial(d_in=48, hidden_dim=96, d_out=5, branch_fan_in=48, seed=0)
-    assert len(specs) == 6
-    target_p = specs[0][2].count_learnable_params()  # type: ignore[operator]
-    for name, _, model in specs:
-        p = model.count_learnable_params()  # type: ignore[operator]
-        rel = abs(p - target_p) / float(target_p)
-        assert rel <= 0.05, f"Factorial variant {name} param mismatch: {p} vs {target_p} ({rel:.4f})"
+def test_five_variant_factorial_parameter_parity() -> None:
+    """Verify all 5 TDAN factorial variants AND all 3 ML baselines match target params within <= 5%."""
+    for d_in, hidden_dim, d_out, fan_in in ((48, 96, 5, 48), (48, 384, 5, 48), (48, 512, 2, 48)):
+        specs = build_five_variant_tdan_factorial(d_in=d_in, hidden_dim=hidden_dim, d_out=d_out, branch_fan_in=fan_in, seed=0)
+        assert len(specs) == 5
+        target_p = specs[0][2].count_learnable_params()  # type: ignore[operator]
+        for name, _, model in specs:
+            p = model.count_learnable_params()  # type: ignore[operator]
+            rel = abs(p - target_p) / float(target_p)
+            assert rel <= 0.05, f"Factorial variant {name} (H={hidden_dim}) param mismatch: {p} vs {target_p} ({rel:.4f})"
 
-
-def test_local_per_territory_ensheathment_hysteresis_and_readout_kp_contraction() -> None:
-    """Verify strictly local per-territory s_ensheath grows upon local apical error drop, persists across
-    reset_state, retracts 10x slower at rest, and enforces exact 0.3x readout KP column attenuation."""
-    net = TripartiteRecurrentNet(
-        d_in=12,
-        hidden_dims=(24, 18),
-        d_out=5,
-        num_branches=4,
-        branch_fan_in=12,
-        num_astrocytes=6,
-        lr=0.02,
-        use_astro=True,
-        use_struct_protect=True,
-        seed=7,
-    ).double()
-    net.train()
-    net.reset_state(8, dtype=torch.float64)
-    assert torch.equal(net.layers[0].s_ensheath, torch.zeros(6, dtype=torch.float64))
-
-    g = torch.Generator().manual_seed(3)
-    x = torch.randn((8, 12), generator=g, dtype=torch.float64)
-    y = F.one_hot(torch.randint(0, 5, (8,), generator=g), num_classes=5).double()
-
-    # 1. Bootstrap high peak error then simulate low-error local mastery with active Ca2+
-    net.learn_step(x, y)
-    with torch.no_grad():
-        net.layers[0].err_peak.fill_(1.0)
-        net.layers[0].err_ema.fill_(0.1)
-        net.layers[1].err_peak.fill_(1.0)
-        net.layers[1].err_ema.fill_(0.1)
-    for _ in range(15):
-        net.layers[0].astrocyte.ca.fill_(0.85)
-        net.layers[1].astrocyte.ca.fill_(0.85)
-        net.learn_step(x, y)
-    s_grown = net.layers[0].s_ensheath.clone()
-    assert float(s_grown.min()) > 0.05
-
-    # Persists across reset_state() and retracts 10x slower at rest
-    net.reset_state(8, dtype=torch.float64)
-    assert torch.equal(net.layers[0].s_ensheath, s_grown)
-    s_before = net.layers[0].s_ensheath.clone()
-    net.learn_step(torch.zeros_like(x), y)
-    retract_delta = float((s_before - net.layers[0].s_ensheath).mean())
-    assert 0.0 < retract_delta < float(s_grown.mean()) * 0.02
-
-    # 2. Exact external sample_weight scaling & KP readout contraction under p_struct_out
-    last_lyr = net.layers[-1]
-    with torch.no_grad():
-        net.layers[0].s_ensheath.fill_(1.0)
-        last_lyr.s_ensheath.zero_()
-        last_lyr.s_ensheath[0] = 1.0
-        p_expected = 1.0 - 0.70 * last_lyr.s_ensheath[last_lyr.soma_territory_idx]
-        diff_before = (net.W_out - net.B_out).clone()
-        w_before = net.W_out.clone()
-        net.W_out.zero_()
-        net.B_out.copy_(-diff_before)
-    net.learn_step(x, y, sample_weight=torch.full((8,), 2.0, dtype=torch.float64))
-    with torch.no_grad():
-        diff_after = net.W_out - net.B_out
-        expected_diff_after = diff_before * (1.0 - net.lr * 0.005 * p_expected.unsqueeze(0))
-        assert torch.allclose(diff_after, expected_diff_after, atol=1e-12)
-        net.W_out.copy_(w_before)
-
-    # Direct 0.3x attenuation check against identical clone with s_ensheath=0
-    net_naive = TripartiteRecurrentNet(
-        d_in=12, hidden_dims=(24, 18), d_out=5, num_branches=4, branch_fan_in=12,
-        num_astrocytes=6, lr=0.02, use_astro=True, use_struct_protect=True, seed=7,
-    ).double()
-    net_naive.load_state_dict(net.state_dict())
-    net.reset_state(8, dtype=torch.float64)
-    net_naive.reset_state(8, dtype=torch.float64)
-    with torch.no_grad():
-        net.layers[-1].s_ensheath.zero_()
-        net.layers[-1].s_ensheath[0] = 1.0
-        net_naive.layers[-1].s_ensheath.zero_()
-        w0 = net.W_out.clone()
-    net.learn_step(x, y)
-    net_naive.learn_step(x, y)
-    with torch.no_grad():
-        dw_prot = (net.W_out - w0)[:, last_lyr.soma_territory_idx == 0]
-        dw_unprot = (net_naive.W_out - w0)[:, last_lyr.soma_territory_idx == 0]
-        assert float(dw_unprot.abs().max().item()) > 1e-6
-        assert torch.allclose(dw_prot, 0.30 * dw_unprot, atol=1e-12)
-        dw_naive_prot = (net.W_out - w0)[:, last_lyr.soma_territory_idx == 1]
-        dw_naive_ref = (net_naive.W_out - w0)[:, last_lyr.soma_territory_idx == 1]
-        assert torch.allclose(dw_naive_prot, dw_naive_ref, atol=1e-12)
+        for b_name, builder in (
+            ("ScaledDenseMLP", lambda w, di=d_in, do=d_out: ScaledDenseMLP(di, w, do, seed=0)),
+            ("ScaledGRU", lambda w, di=d_in, do=d_out: ScaledGRU(di, w, do, seed=0)),
+            ("ScaledEPropRSNN", lambda w, di=d_in, do=d_out: ScaledEPropRSNN(di, w, do, seed=0)),
+        ):
+            w_m = match_scaled_width(target_p, builder)
+            p_b = sum(p.numel() for p in builder(w_m).parameters())
+            rel_b = abs(p_b - target_p) / float(target_p)
+            assert rel_b <= 0.05, f"Baseline {b_name} (H={hidden_dim}, w={w_m}) param mismatch: {p_b} vs {target_p} ({rel_b:.4f})"
 
 
 def test_multilayer_deep_temporal_convergence_micro_lab() -> None:
-    """Confirm 2-layer bio-purified TripartiteRecurrentNet (ZERO B_direct!) solves temporal classification >= 0.85."""
+    """Confirm 2-layer zero-magic-number TripartiteRecurrentNet solves temporal classification >= 0.85."""
     g = torch.Generator().manual_seed(42)
     n_tot, t_len, d_in, n_cls = 256, 16, 16, 4
     protos = torch.randn((n_cls, d_in), generator=g) * 1.1
@@ -270,7 +192,7 @@ def test_all_tiered_arenas_synthetic_end_to_end_and_resume_skip() -> None:
             assert arena in results, f"Missing arena {arena} in suite results"
         assert results["bio_duss2026"]["LiRinzel_Astrocyte6"]["0"]["anti_tautology_pass"] is True
         assert "TDAN_Point_LocalOnly" in results["sleep_continual"]
-        assert "TDAN_wo_EvalMod" in results["chbmit"]
+        assert "TDAN_wo_Astro" in results["chbmit"]
         assert (out_dir / "summary.md").is_file()
         assert (out_dir / "manifest.json").is_file()
 
