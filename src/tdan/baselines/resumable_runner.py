@@ -1293,34 +1293,55 @@ def run_delayed_reversal_arena(
             model = model.to(dev)
             params = int(sum(p.numel() for p in model.parameters()))
             g = torch.Generator(device=dev).manual_seed(seed * 100 + 101)
-            for ep in range(episodes):
+            # Stage 1 (baseline Context A XOR rule)
+            base_eps = max(4, episodes // 4)
+            for _ in range(base_eps):
                 model.train()
-                order = (0, 1) if (ep % 2 == 0) else (1, 0)
-                for ctx in order:
-                    x_seq = 0.05 * torch.randn((4, t_tot, 3), generator=g, device=dev)
-                    if ctx == 1:
-                        x_seq[:, :n_cue, 2] = 2.5
-                    x_seq[:, n_cue : n_cue + t_delay, 2] = 0.14 * torch.rand((4, t_delay), generator=g, device=dev)
-                    x_seq[:, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
-                    x_seq[:, n_cue + t_delay :, 2] = 0.0
-                    y_c = y_oh[:4] if ctx == 0 else y_oh[4:]
-                    if m_kind == "tdan":
-                        assert isinstance(model, TripartiteRecurrentNet)
-                        model.reset_state(4, dev, x_seq.dtype)
-                        for t in range(t_tot):
-                            ext = x_seq[:, t, 2:3].clamp(min=0.0).expand(4, 6)
-                            if t < n_cue + t_delay:
-                                model.forward_step(x_seq[:, t, :], ext_drive=ext)
-                            else:
-                                model.learn_step(x_seq[:, t, :], y_c, ext_drive=ext)
-                    else:
-                        assert isinstance(model, ScaledEPropRSNN)
-                        model.reset_state(4)
-                        for t in range(t_tot):
-                            if t < n_cue + t_delay:
-                                model.forward_step(x_seq[:, t, :])
-                            else:
-                                model.learn_step(x_seq[:, t, :], y_c)
+                x_b = 0.05 * torch.randn((4, 10, 3), generator=g, device=dev)
+                x_b[:, 6:, :2] = xor_in.unsqueeze(1).expand(4, 4, 2)
+                x_b[:, 6:, 2] = 0.0
+                if m_kind == "tdan":
+                    assert isinstance(model, TripartiteRecurrentNet)
+                    model.reset_state(4, dev, x_b.dtype)
+                    for t in range(10):
+                        if t < 6:
+                            model.forward_step(x_b[:, t, :])
+                        else:
+                            model.learn_step(x_b[:, t, :], y_oh[:4])
+                else:
+                    assert isinstance(model, ScaledEPropRSNN)
+                    model.reset_state(4)
+                    for t in range(10):
+                        if t < 6:
+                            model.forward_step(x_b[:, t, :])
+                        else:
+                            model.learn_step(x_b[:, t, :], y_oh[:4])
+            # Stage 2 (balanced interleaved Delayed Context-Reversal, T_delay >> tau_m <= 4.0)
+            for _ in range(episodes):
+                model.train()
+                x_seq = 0.05 * torch.randn((8, t_tot, 3), generator=g, device=dev)
+                x_seq[4:, :n_cue, 2] = 2.5
+                x_seq[:, n_cue : n_cue + t_delay, 2] = 0.14 * torch.rand((8, t_delay), generator=g, device=dev)
+                x_seq[:4, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
+                x_seq[4:, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
+                x_seq[:, n_cue + t_delay :, 2] = 0.0
+                if m_kind == "tdan":
+                    assert isinstance(model, TripartiteRecurrentNet)
+                    model.reset_state(8, dev, x_seq.dtype)
+                    for t in range(t_tot):
+                        ext = x_seq[:, t, 2:3].clamp(min=0.0).expand(8, 6)
+                        if t < n_cue + t_delay:
+                            model.forward_step(x_seq[:, t, :], ext_drive=ext)
+                        else:
+                            model.learn_step(x_seq[:, t, :], y_oh, ext_drive=ext)
+                else:
+                    assert isinstance(model, ScaledEPropRSNN)
+                    model.reset_state(8)
+                    for t in range(t_tot):
+                        if t < n_cue + t_delay:
+                            model.forward_step(x_seq[:, t, :])
+                        else:
+                            model.learn_step(x_seq[:, t, :], y_oh)
 
             model.eval()
             corr, tot = 0, 0
