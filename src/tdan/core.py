@@ -442,6 +442,8 @@ class TripartiteRecurrentLayer(nn.Module):
         self.num_branches = 1 if self.point_neuron_control else int(num_branches)
         self.branch_fan_in = min(int(branch_fan_in), self.d_in)
         self.inv_sqrt_k = 1.0 / math.sqrt(float(self.num_branches))
+        self.inv_sqrt_f = 1.0 / math.sqrt(float(self.branch_fan_in))
+        self.inv_sqrt_h = 1.0 / math.sqrt(float(self.d_hidden))
         self.use_astro = bool(use_astro)
         self.learn_astro_params = bool(learn_astro_params)
         self.has_input_feedback = bool(has_input_feedback)
@@ -473,31 +475,30 @@ class TripartiteRecurrentLayer(nn.Module):
             for c_i in range(self.n_cohorts)
         )
 
-        # Standard variance-preserving 1/sqrt(fan_in) initialization
-        w_scale = 1.0 / math.sqrt(float(self.branch_fan_in))
+        # Canonical unit-variance N(0, 1) weights paired with explicit 1/sqrt(fan_in) forward scaling
+        # (MuP / Attention variance preservation: exact O(lr) activation step independent of width H & fan-in F!)
         self.W_in = nn.Parameter(
-            torch.randn((self.d_hidden, self.num_branches, self.branch_fan_in), generator=gen) * w_scale
+            torch.randn((self.d_hidden, self.num_branches, self.branch_fan_in), generator=gen)
         )
         self.b_branch = nn.Parameter(torch.zeros((self.d_hidden, self.num_branches)))
         if self.has_input_feedback:
             self.register_buffer(
                 "B_in",
-                torch.randn((self.d_hidden, self.num_branches, self.branch_fan_in), generator=gen) * w_scale,
+                torch.randn((self.d_hidden, self.num_branches, self.branch_fan_in), generator=gen),
             )
 
-        rec_scale = 1.0 / math.sqrt(float(self.d_hidden))
-        self.W_rec = nn.Parameter(torch.randn((self.d_hidden, self.d_hidden), generator=gen) * rec_scale)
+        self.W_rec = nn.Parameter(torch.randn((self.d_hidden, self.d_hidden), generator=gen))
         self.b_soma = nn.Parameter(torch.zeros(self.d_hidden))
 
         # Dual-receptor gliotransmitter modulation (fast c_a D-serine, slow r_a adenosine A1R)
         # Symmetry-breaking init 1/sqrt(H) avoids zero-gradient saddle point while exact rest gain=1 at c=r=0
         if self.use_astro:
-            self.g_c = nn.Parameter(torch.randn((self.d_hidden, self.num_branches), generator=gen) * rec_scale)
-            self.g_r = nn.Parameter(torch.randn((self.d_hidden, self.num_branches), generator=gen) * rec_scale)
-            self.b_c = nn.Parameter(torch.randn((self.d_hidden, self.num_branches), generator=gen) * rec_scale)
-            self.b_r = nn.Parameter(torch.randn((self.d_hidden, self.num_branches), generator=gen) * rec_scale)
-            self.g_rec_c = nn.Parameter(torch.randn(self.d_hidden, generator=gen) * rec_scale)
-            self.g_rec_r = nn.Parameter(torch.randn(self.d_hidden, generator=gen) * rec_scale)
+            self.g_c = nn.Parameter(torch.randn((self.d_hidden, self.num_branches), generator=gen) * self.inv_sqrt_h)
+            self.g_r = nn.Parameter(torch.randn((self.d_hidden, self.num_branches), generator=gen) * self.inv_sqrt_h)
+            self.b_c = nn.Parameter(torch.randn((self.d_hidden, self.num_branches), generator=gen) * self.inv_sqrt_h)
+            self.b_r = nn.Parameter(torch.randn((self.d_hidden, self.num_branches), generator=gen) * self.inv_sqrt_h)
+            self.g_rec_c = nn.Parameter(torch.randn(self.d_hidden, generator=gen) * self.inv_sqrt_h)
+            self.g_rec_r = nn.Parameter(torch.randn(self.d_hidden, generator=gen) * self.inv_sqrt_h)
             self.astrocyte: Optional[CanonicalAstrocyte] = CanonicalAstrocyte(
                 num_astrocytes=num_astrocytes,
                 linear_ema_control=linear_ema_astro,
@@ -570,15 +571,18 @@ class TripartiteRecurrentLayer(nn.Module):
             self.reset_state(bsz, x.device, x.dtype)
 
         if self.branch_fan_in == self.d_in:
-            a_syn = torch.matmul(x, self.W_in.reshape(-1, self.d_in).transpose(0, 1)).view(
-                bsz, self.d_hidden, self.num_branches
+            a_syn = (
+                torch.matmul(x, self.W_in.reshape(-1, self.d_in).transpose(0, 1)).view(
+                    bsz, self.d_hidden, self.num_branches
+                )
+                * self.inv_sqrt_f
             )
         else:
             a_syn = torch.empty((bsz, self.d_hidden, self.num_branches), device=x.device, dtype=x.dtype)
             for lo, hi in self.cohort_bounds:
                 if hi > lo:
                     x_b = x[:, self.branch_idx[lo:hi]]
-                    a_syn[:, lo:hi, :] = (x_b * self.W_in[lo:hi].unsqueeze(0)).sum(dim=-1)
+                    a_syn[:, lo:hi, :] = (x_b * self.W_in[lo:hi].unsqueeze(0)).sum(dim=-1) * self.inv_sqrt_f
 
         if self.use_astro and self.astrocyte is not None:
             c_a = self.astrocyte.ca
@@ -623,7 +627,7 @@ class TripartiteRecurrentLayer(nn.Module):
             d_act = mm * th_u + (1.0 - mm) * d_res
             d_prime = mm * (1.0 - th_u * th_u) + (1.0 - mm) * dp_res
 
-        rec_raw = torch.matmul(self.h_prev, self.W_rec.transpose(0, 1))
+        rec_raw = torch.matmul(self.h_prev, self.W_rec.transpose(0, 1)) * self.inv_sqrt_h
         u_soma = d_act.sum(dim=-1) * self.inv_sqrt_k + g_rec * rec_raw + self.b_soma.unsqueeze(0)
 
         alpha = torch.sigmoid(self.theta_alpha.to(dtype=x.dtype)).unsqueeze(0)
@@ -724,7 +728,7 @@ class TripartiteRecurrentNet(nn.Module):
         num_branches: int = 4,
         branch_fan_in: int = 64,
         num_astrocytes: int = 6,
-        lr: float = 0.02,
+        lr: float = 0.05,
         wd: float = 0.001,
         use_astro: bool = True,
         linear_ema_astro: bool = False,
@@ -766,10 +770,10 @@ class TripartiteRecurrentNet(nn.Module):
         self.layers = nn.ModuleList(layers)
 
         gen = torch.Generator().manual_seed(seed * 97 + 11)
-        out_scale = 1.0 / math.sqrt(float(self.d_hidden))
-        self.W_out = nn.Parameter(torch.randn((self.d_out, self.d_hidden), generator=gen) * out_scale)
+        self.inv_sqrt_h_out = 1.0 / math.sqrt(float(self.d_hidden))
+        self.W_out = nn.Parameter(torch.randn((self.d_out, self.d_hidden), generator=gen))
         self.b_out = nn.Parameter(torch.zeros(self.d_out))
-        self.register_buffer("B_out", torch.randn((self.d_out, self.d_hidden), generator=gen) * out_scale)
+        self.register_buffer("B_out", torch.randn((self.d_out, self.d_hidden), generator=gen))
 
     def count_learnable_params(self) -> int:
         return int(sum(p.numel() for p in self.parameters()))
@@ -806,7 +810,7 @@ class TripartiteRecurrentNet(nn.Module):
             layer_caches.append(lc)
 
         # Exponential Escape-Rate Divisive PV-WTA readout (Nessler et al., 2013 — honestly declared L3)
-        v_out = torch.matmul(h, self.W_out.transpose(0, 1)) + self.b_out.unsqueeze(0)
+        v_out = torch.matmul(h, self.W_out.transpose(0, 1)) * self.inv_sqrt_h_out + self.b_out.unsqueeze(0)
         if self.d_out >= 2:
             v_shift = v_out - v_out.max(dim=-1, keepdim=True).values
             q_out = torch.exp(v_shift)
@@ -847,13 +851,14 @@ class TripartiteRecurrentNet(nn.Module):
         if m_col is not None:
             err_out = err_out * m_col
 
-        # Symmetric Kolen-Pollack readout update (single lr, single wd on W_out/B_out only)
-        g_wout = _smooth_rms_bound(torch.matmul(err_out.transpose(0, 1), cache["h_last"]) * inv_b)
+        # Width-invariant Kolen-Pollack readout update (1/sqrt(H) forward => O(lr) logit step for ALL widths H!)
+        g_wout = _smooth_rms_bound(torch.matmul(err_out.transpose(0, 1), cache["h_last"]) * (self.inv_sqrt_h_out * inv_b))
         g_bout = _smooth_rms_bound(err_out.sum(dim=0) * inv_b)
         self.W_out.add_(has_valid * self.lr * (g_wout - self.wd * self.W_out))
         self.b_out.add_(has_valid * self.lr * g_bout)
         self.B_out.add_(has_valid * self.lr * (g_wout - self.wd * self.B_out))
 
+        # MuP-aligned O(1)-RMS apical feedback into top hidden layer (B_out lives at unit scale N(0,1))
         u_ap = torch.matmul(err_out, self.B_out)
         layer_caches: List[Dict[str, torch.Tensor]] = cache["layers"]
 
@@ -879,39 +884,45 @@ class TripartiteRecurrentNet(nn.Module):
             da_inst = da * one_minus_a.unsqueeze(-1)
             da_gain_inst = da_gain * one_minus_a.unsqueeze(-1)
 
-            # Layer-to-layer Kolen-Pollack apical signal (exact instantaneous 1-alpha scaling) BEFORE mutating B_in
+            # Layer-to-layer Kolen-Pollack apical signal (O(1) RMS via inv_sqrt_h) BEFORE mutating B_in
             if idx > 0:
                 if lyr.branch_fan_in == lyr.d_in:
-                    u_ap = torch.matmul(da_gain_inst.reshape(bsz, -1), lyr.B_in.reshape(-1, lyr.d_in))
+                    u_ap = (
+                        torch.matmul(da_gain_inst.reshape(bsz, -1), lyr.B_in.reshape(-1, lyr.d_in))
+                        * lyr.inv_sqrt_h
+                    )
                 else:
                     contrib = da_gain_inst.unsqueeze(-1) * lyr.B_in.unsqueeze(0)
                     u_ap = torch.zeros((bsz, lyr.d_in), device=x.device, dtype=x.dtype)
                     u_ap.scatter_add_(1, lyr.branch_idx.reshape(1, -1).expand(bsz, -1), contrib.reshape(bsz, -1))
+                    u_ap = u_ap * lyr.inv_sqrt_h
 
             dv_rec = dv * lc["g_rec"]
             g_wrec = torch.empty_like(lyr.W_rec)
             g_win = torch.empty_like(lyr.W_in)
             for c_i, (lo, hi) in enumerate(lyr.cohort_bounds):
                 if hi > lo:
-                    g_wrec[lo:hi] = torch.matmul(dv_rec[:, lo:hi].transpose(0, 1), lyr.h_filt_c[c_i]) * inv_b
+                    g_wrec[lo:hi] = (
+                        torch.matmul(dv_rec[:, lo:hi].transpose(0, 1), lyr.h_filt_c[c_i]) * (lyr.inv_sqrt_h * inv_b)
+                    )
                     if lyr.branch_fan_in == lyr.d_in:
                         g_win[lo:hi] = (
                             torch.matmul(
                                 da_gain[:, lo:hi, :].reshape(bsz, -1).transpose(0, 1), lyr.x_filt_c[c_i]
                             ).view(hi - lo, lyr.num_branches, lyr.d_in)
-                            * inv_b
+                            * (lyr.inv_sqrt_f * inv_b)
                         )
                     else:
                         xf_b = lyr.x_filt_c[c_i][:, lyr.branch_idx[lo:hi]]
-                        g_win[lo:hi] = (da_gain[:, lo:hi, :].unsqueeze(-1) * xf_b).sum(dim=0) * inv_b
+                        g_win[lo:hi] = (da_gain[:, lo:hi, :].unsqueeze(-1) * xf_b).sum(dim=0) * (lyr.inv_sqrt_f * inv_b)
 
-            # Dimensionally invariant Benna-Fusi 1 / (1 + F * W^2) + single lr & scoped wd on (W, B)
-            meta_rec = 1.0 / (1.0 + float(lyr.d_hidden) * lyr.W_rec * lyr.W_rec)
+            # Canonical unit-scale Benna-Fusi 1 / (1 + W^2) + single lr & scoped wd on (W, B)
+            meta_rec = 1.0 / (1.0 + lyr.W_rec * lyr.W_rec)
             g_wrec_b = _smooth_rms_bound(g_wrec)
             lyr.W_rec.add_(has_valid * self.lr * (g_wrec_b * meta_rec - self.wd * lyr.W_rec))
             lyr.b_soma.add_(has_valid * self.lr * _smooth_rms_bound(dv.sum(dim=0) * inv_b))
 
-            meta_in = 1.0 / (1.0 + float(lyr.branch_fan_in) * lyr.W_in * lyr.W_in)
+            meta_in = 1.0 / (1.0 + lyr.W_in * lyr.W_in)
             g_win_b = _smooth_rms_bound(g_win)
             lyr.W_in.add_(has_valid * self.lr * (g_win_b * meta_in - self.wd * lyr.W_in))
             if lyr.has_input_feedback:
