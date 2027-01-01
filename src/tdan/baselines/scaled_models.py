@@ -2,7 +2,7 @@
 
 Isolated inside `src/tdan/baselines/` (exempt from Bio core ML Blacklist) so every ML & bio-peer
 baseline receives its full fair advantage (`CrossEntropyLoss`, class weighting, `AdamW`, `GELU`,
-and full/truncated BPTT) at equal learnable parameter budget (`<= 5%` parity vs `TDANCore`):
+and full/truncated BPTT) at equal learnable parameter budget (`<= 5%` parity vs `TripartiteRecurrentNet`):
   - `ScaledDenseMLP`: 2-layer `Linear -> GELU -> Linear` + `AdamW` + `CrossEntropyLoss`
   - `ScaledGRU`: 1-layer `nn.GRU` + `Linear` readout + `AdamW` + full/truncated BPTT `CrossEntropyLoss`
   - `ScaledEPropRSNN`: Online O(1)-VRAM `e-prop` leaky-integrator RSNN (Bellec et al., Nat. Comm. 2020)

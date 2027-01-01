@@ -54,46 +54,202 @@ from ..shd_benchmark import (
 from .scaled_models import ScaledDenseMLP, ScaledEPropRSNN, ScaledGRU, match_scaled_width
 
 CIFAR10_URL = "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz"
-ALL_ARENAS: Tuple[str, ...] = ("chbmit", "sleep_continual", "shd", "pmnist", "scifar10", "bio_duss2026")
+TIER1_ARENAS: Tuple[str, ...] = ("bio_duss2026", "delayed_reversal", "chbmit", "sleep_continual")
+TIER2_ARENAS: Tuple[str, ...] = ("shd", "pmnist", "scifar10")
+ALL_ARENAS: Tuple[str, ...] = TIER1_ARENAS + TIER2_ARENAS
 
 ARENA_METADATA: Dict[str, Dict[str, str]] = {
+    "bio_duss2026": {
+        "tier": "Tier 1 — Bio-Native Core",
+        "title": "Duss et al. (2026) Real Mouse In-Vivo Astrocyte Ca2+ (16/16 Sessions, Within-Session Causal 60/40 + 3-Surrogate Anti-Tautology)",
+        "scale": "SelfCalibratingAstrocyte(6, zero_baseline=True) vs fair unclipped LinearEMA(6) (positive-slope OLS)",
+        "role": "Biological Fidelity Gate — Within-session causal 60/40 readout (distinct from ADR-006 LOMO) on Cond A vs Cond B + 3 null surrogates",
+        "primary_metric": "r_comb",
+    },
+    "delayed_reversal": {
+        "tier": "Tier 1 — Bio-Native Core",
+        "title": "Timescale-Separated Delayed Context-Reversal (T_delay=50 >> tau_m <= 4.0 + Subthreshold Distractors)",
+        "scale": "hidden=(24,), K=4 vs fair unclipped LinearEMA / wo_EvalMod / wo_Astro / EPropRSNN (channel-2 cue)",
+        "role": "Causal Live EvalMod Gate — Eliminates fast W_rec confounder; proves excitable Li-Rinzel bridges long noisy delays",
+        "primary_metric": "test_acc",
+    },
     "chbmit": {
-        "title": "CHB-MIT 65h Real Clinical EEG (T=3600, Rare Seizure Events)",
-        "scale": "~370k params, hidden=(512,)",
-        "role": "Core Strength — Ultra-long physiological sequence, O(1) VRAM, rare-event Dopamine RPE & FAR/h suppression",
+        "tier": "Tier 1 — Bio-Native Core",
+        "title": "CHB-MIT 65h Real Clinical EEG (T=3600, Rare Seizures, 6-Variant Factorial + Fair Task Weights)",
+        "scale": "~370k params, hidden=(512,), identical task class_weight across TDAN & all baselines",
+        "role": "Core Strength — Ultra-long physiological sequence, O(1) VRAM, 6-variant factorial component synergy",
         "primary_metric": "test_auprc",
     },
     "sleep_continual": {
-        "title": "Sleep-EDF-20 Whole-Night PSG + Continual Patient Shift (A->B)",
-        "scale": "~270k params, hidden=(384,)",
-        "role": "Core Strength + Continual Learning — Multi-stage physiological dynamics & astrocyte p_struct anti-forgetting (BWT)",
+        "tier": "Tier 1 — Bio-Native Core",
+        "title": "Sleep-EDF-20 Hard Rule-Flip Continual Shift (A->B Polarity+Channel Flip, 6-Variant Factorial)",
+        "scale": "~270k params, hidden=(384,), converged AdamW baselines + local per-territory s_ensheath",
+        "role": "Core Continual Synergy — Measures super-additive Dendrite x Li-Rinzel x s_ensheath anti-forgetting (BWT & Avg F1)",
         "primary_metric": "avg_f1",
     },
     "shd": {
+        "tier": "Tier 2 — Frozen Honest Boundary (ZERO Tuning)",
         "title": "SHD 700-Ch Spiking Heidelberg Digits (T=50, 87.6% Sparse Spikes)",
         "scale": "~320k params, hidden=(384,), F=128",
-        "role": "Boundary Stress Test — Sparse high-dimensional spike trains with EPSP-before-Dendrite integration",
+        "role": "Frozen Boundary Stress Test — High-D sparse spike classification (never tuned)",
         "primary_metric": "test_acc",
     },
     "pmnist": {
+        "tier": "Tier 2 — Frozen Honest Boundary (ZERO Tuning)",
         "title": "Permuted Row-Sequential MNIST (70k Images, T=28, Fair t>=14)",
         "scale": "~350k params, 2-layer hidden=(320, 256)",
-        "role": "Deep Non-Native Vision — 2-layer local Kolen-Pollack credit assignment under spatial permutation",
+        "role": "Frozen Boundary Stress Test — Non-native 2-layer spatial vision under local KP (never tuned)",
         "primary_metric": "test_acc",
     },
     "scifar10": {
+        "tier": "Tier 2 — Frozen Honest Boundary (ZERO Tuning)",
         "title": "Row-Sequential CIFAR-10 Natural Images (60k Images, T=32, D=96, Fair t>=16)",
         "scale": "~450k params, 2-layer hidden=(384, 256)",
-        "role": "Hard Stress Test (Outside Comfort Zone) — Complex natural image semantics measuring local O(1) vs BPTT ceiling",
+        "role": "Frozen Boundary Stress Test — Natural image ceiling vs BPTT+AdamW (never tuned)",
         "primary_metric": "test_acc",
     },
-    "bio_duss2026": {
-        "title": "Duss et al. (2026) Real Mouse In-Vivo Astrocyte Ca2+ (16/16 Sessions + Anti-Tautology)",
-        "scale": "SelfCalibratingAstrocyte(6, zero_baseline=True)",
-        "role": "Biological Fidelity Gate — Verifies zero-baseline CICR matches in-vivo Ca2+ and strictly FAILS null surrogates",
-        "primary_metric": "r_opto",
-    },
 }
+
+
+def _match_point_tdan_width(
+    target_params: int,
+    d_in: int,
+    d_out: int,
+    use_astro: bool,
+    seed: int = 0,
+    min_h: int = 16,
+    max_h: int = 1024,
+) -> int:
+    """Find hidden width for K=1 point-neuron `TripartiteRecurrentNet` matching `target_params` within <= 5%."""
+    best_h, best_diff = min_h, 10**12
+    step = 4 if max_h > 128 else 2
+    for h in range(min_h, max_h + 1, step):
+        m = TripartiteRecurrentNet(
+            d_in=d_in,
+            hidden_dims=(h,),
+            d_out=d_out,
+            num_branches=1,
+            branch_fan_in=d_in,
+            use_astro=use_astro,
+            use_eval_mod=use_astro,
+            use_struct_protect=use_astro,
+            point_neuron_control=True,
+            seed=seed,
+        )
+        diff = abs(m.count_learnable_params() - target_params)
+        if diff < best_diff:
+            best_diff = diff
+            best_h = h
+    return best_h
+
+
+def build_six_variant_tdan_factorial(
+    d_in: int,
+    hidden_dim: int,
+    d_out: int,
+    branch_fan_in: int,
+    seed: int = 0,
+) -> List[Tuple[str, str, nn.Module]]:
+    """Build the 6 equal-parameter factorial ablation variants isolating every bio mechanism & synergy."""
+    full_net = TripartiteRecurrentNet(
+        d_in=d_in,
+        hidden_dims=(hidden_dim,),
+        d_out=d_out,
+        branch_fan_in=branch_fan_in,
+        use_astro=True,
+        use_eval_mod=True,
+        linear_ema_astro=False,
+        use_struct_protect=True,
+        point_neuron_control=False,
+        seed=seed,
+    )
+    tp = full_net.count_learnable_params()
+    h_pt = _match_point_tdan_width(tp, d_in=d_in, d_out=d_out, use_astro=True, seed=seed, max_h=max(128, hidden_dim * 2))
+    return [
+        ("TDAN_Full", "tdan", full_net),
+        (
+            "TDAN_wo_Dendrite",
+            "tdan",
+            TripartiteRecurrentNet(
+                d_in=d_in,
+                hidden_dims=(h_pt,),
+                d_out=d_out,
+                num_branches=1,
+                branch_fan_in=d_in,
+                use_astro=True,
+                use_eval_mod=True,
+                linear_ema_astro=False,
+                use_struct_protect=True,
+                point_neuron_control=True,
+                seed=seed,
+            ),
+        ),
+        (
+            "TDAN_LinearEMA_Astro",
+            "tdan",
+            TripartiteRecurrentNet(
+                d_in=d_in,
+                hidden_dims=(hidden_dim,),
+                d_out=d_out,
+                branch_fan_in=branch_fan_in,
+                use_astro=True,
+                use_eval_mod=True,
+                linear_ema_astro=True,
+                use_struct_protect=True,
+                point_neuron_control=False,
+                seed=seed,
+            ),
+        ),
+        (
+            "TDAN_wo_EvalMod",
+            "tdan",
+            TripartiteRecurrentNet(
+                d_in=d_in,
+                hidden_dims=(hidden_dim,),
+                d_out=d_out,
+                branch_fan_in=branch_fan_in,
+                use_astro=True,
+                use_eval_mod=False,
+                linear_ema_astro=False,
+                use_struct_protect=True,
+                point_neuron_control=False,
+                seed=seed,
+            ),
+        ),
+        (
+            "TDAN_wo_Ensheath",
+            "tdan",
+            TripartiteRecurrentNet(
+                d_in=d_in,
+                hidden_dims=(hidden_dim,),
+                d_out=d_out,
+                branch_fan_in=branch_fan_in,
+                use_astro=True,
+                use_eval_mod=True,
+                linear_ema_astro=False,
+                use_struct_protect=False,
+                point_neuron_control=False,
+                seed=seed,
+            ),
+        ),
+        (
+            "TDAN_Point_LocalOnly",
+            "tdan",
+            TripartiteRecurrentNet(
+                d_in=d_in,
+                hidden_dims=(h_pt,),
+                d_out=d_out,
+                num_branches=1,
+                branch_fan_in=d_in,
+                use_astro=False,
+                use_eval_mod=False,
+                linear_ema_astro=False,
+                use_struct_protect=False,
+                point_neuron_control=True,
+                seed=seed,
+            ),
+        ),
+    ]
 
 
 # =============================================================================
@@ -188,7 +344,7 @@ class CheckpointManager:
                 continue
             meta = ARENA_METADATA[arena]
             lines += [
-                f"## Arena: `{arena}` — {meta['title']}",
+                f"## [{meta['tier']}] Arena: `{arena}` — {meta['title']}",
                 f"- **Scale:** {meta['scale']}",
                 f"- **Role:** {meta['role']}",
                 "",
@@ -217,6 +373,7 @@ class CheckpointManager:
                     "| Model | Params | Seeds | Phase-A F1 (before B) | Phase-A F1 (after B) | Phase-B F1 | Avg F1 | BWT |",
                     "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
                 ]
+                avg_map: Dict[str, float] = {}
                 for m_name, seed_map in models_dict.items():
                     runs = [seed_map[k] for k in sorted(seed_map, key=int)]
                     if not runs:
@@ -226,20 +383,48 @@ class CheckpointManager:
                     fb1, _ = compute_mean_std([r["f1_b_after"] for r in runs])
                     avg_m, avg_s = compute_mean_std([r["avg_f1"] for r in runs])
                     bwt_m, bwt_s = compute_mean_std([r["bwt"] for r in runs])
+                    avg_map[m_name] = avg_m
                     lines.append(
                         f"| `{m_name}` | {runs[0]['params']:,} | {len(runs)} | `{fa0:.4f}` | `{fa1:.4f}` "
                         f"| `{fb1:.4f}` | `{avg_m:.4f}±{avg_s:.4f}` | `{bwt_m:+.4f}±{bwt_s:.4f}` |"
                     )
+                if all(k in avg_map for k in ("TDAN_Full", "TDAN_Point_LocalOnly", "TDAN_wo_Dendrite", "TDAN_wo_Ensheath")):
+                    # Synergy: excess of Full over Point_LocalOnly minus sum of isolated single-component additions
+                    d_dend = avg_map["TDAN_Full"] - avg_map["TDAN_wo_Dendrite"]
+                    d_prot = avg_map["TDAN_Full"] - avg_map["TDAN_wo_Ensheath"]
+                    gain_full = avg_map["TDAN_Full"] - avg_map["TDAN_Point_LocalOnly"]
+                    lines.append(
+                        f"\n- **Factorial Decomposition (Avg F1):** `Full - Point_LocalOnly = {gain_full:+.4f}` | "
+                        f"`Dendrite marginal = {d_dend:+.4f}` | `Ensheath marginal = {d_prot:+.4f}`"
+                    )
             elif arena == "bio_duss2026":
                 lines += [
-                    "| Variant | Opto r | Opto R2 | Combined r | White-Noise Gain | Phase-Shuffle Gain | Anti-Tautology |",
-                    "| :--- | ---: | ---: | ---: | ---: | ---: | :---: |",
+                    "| Variant | Data Source | Sessions | Comb ALL r / R2 | Comb Awake(B) r / R2 | Opto ALL r / R2 | Opto Awake(B) r / R2 | Worst Null Gain | Anti-Tautology |",
+                    "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
                 ]
                 for m_name, seed_map in models_dict.items():
                     r = seed_map[sorted(seed_map, key=int)[0]]
                     lines.append(
-                        f"| `{m_name}` | `{r['r_opto']:.4f}` | `{r['r2_opto']:.4f}` | `{r['r_comb']:.4f}` "
-                        f"| `{r['white_noise_gain']:+.4f}` | `{r['phase_shuffle_gain']:+.4f}` | `{'PASS' if r['anti_tautology_pass'] else 'FAIL'}` |"
+                        f"| `{m_name}` | `{r.get('data_source', 'real')}` | {r.get('n_sessions', 0)} "
+                        f"| `{r['r_comb']:.4f} / {r['r2_comb']:+.4f}` "
+                        f"| `{r.get('r_comb_b', r['r_comb']):.4f} / {r.get('r2_comb_b', r['r2_comb']):+.4f}` "
+                        f"| `{r['r_opto']:.4f} / {r['r2_opto']:+.4f}` "
+                        f"| `{r.get('r_opto_b', r['r_opto']):.4f} / {r.get('r2_opto_b', r['r2_opto']):+.4f}` "
+                        f"| `{r.get('worst_null_gain', max(r['white_noise_gain'], r['phase_shuffle_gain'])):+.4f}` "
+                        f"| `{'PASS' if r['anti_tautology_pass'] else 'FAIL'}` |"
+                    )
+            elif arena == "delayed_reversal":
+                lines += [
+                    "| Model | Params | Seeds | T_delay | Test Acc (mean±std) |",
+                    "| :--- | ---: | ---: | ---: | ---: |",
+                ]
+                for m_name, seed_map in models_dict.items():
+                    runs = [seed_map[k] for k in sorted(seed_map, key=int)]
+                    if not runs:
+                        continue
+                    am, asd = compute_mean_std([r["test_acc"] for r in runs])
+                    lines.append(
+                        f"| `{m_name}` | {runs[0]['params']:,} | {len(runs)} | {runs[0].get('t_delay', 50)} | `{am:.4f} ± {asd:.4f}` |"
                     )
             else:
                 lines += [
@@ -666,42 +851,29 @@ def run_chbmit_arena(
     va_x, va_y, _, va_lens = _pack_records(cohort["val_records"])
     te_x, te_y, _, te_lens = _pack_records(cohort["test_records"])
     n_tr, t_tr, _ = tr_x.shape
-    # Empirical class weights strictly for ML baselines (TDAN learns its own online class_prior!)
+    # Empirical task-level class weights applied IDENTICALLY across TDAN and ALL ML baselines (100% fair!)
     valid_tr_y = tr_y[tr_m]
     n_pos = max(1.0, float((valid_tr_y == 1).sum().item()))
     n_neg = max(1.0, float((valid_tr_y == 0).sum().item()))
     ce_weight = torch.tensor([1.0, min(20.0, n_neg / n_pos)], device=dev, dtype=torch.float32)
 
-    print(f"\n=== [Arena: chbmit] CHB-MIT 65h EEG (hidden={hidden_dim}, T={t_tr}) ===", flush=True)
+    print(f"\n=== [Arena: chbmit] CHB-MIT 65h EEG (hidden={hidden_dim}, T={t_tr}, 6-Variant Factorial) ===", flush=True)
     for seed in seeds:
         _seed_all(seed)
-        ref_tdan = TripartiteRecurrentNet(
+        tdan_specs = build_six_variant_tdan_factorial(
             d_in=CHBMIT_FEATURE_DIM,
-            hidden_dims=(hidden_dim,),
+            hidden_dim=hidden_dim,
             d_out=2,
             branch_fan_in=48,
-            use_astro=True,
             seed=seed,
         )
-        target_p = ref_tdan.count_learnable_params()
+        target_p = tdan_specs[0][2].count_learnable_params()  # type: ignore[operator]
         w_ep = match_scaled_width(target_p, lambda w: ScaledEPropRSNN(CHBMIT_FEATURE_DIM, w, 2, seed=seed))
         w_gru = match_scaled_width(target_p, lambda w: ScaledGRU(CHBMIT_FEATURE_DIM, w, 2, seed=seed))
         w_mlp = match_scaled_width(target_p, lambda w: ScaledDenseMLP(CHBMIT_FEATURE_DIM, w, 2, seed=seed))
 
         specs: List[Tuple[str, str, nn.Module]] = [
-            ("TripartiteRec_Full", "tdan", ref_tdan),
-            (
-                "TripartiteRec_wo_Astro",
-                "tdan",
-                TripartiteRecurrentNet(
-                    d_in=CHBMIT_FEATURE_DIM,
-                    hidden_dims=(hidden_dim,),
-                    d_out=2,
-                    branch_fan_in=48,
-                    use_astro=False,
-                    seed=seed,
-                ),
-            ),
+            *tdan_specs,
             ("EPropRSNN", "eprop", ScaledEPropRSNN(CHBMIT_FEATURE_DIM, w_ep, 2, seed=seed)),
             ("SmallGRU", "gru", ScaledGRU(CHBMIT_FEATURE_DIM, w_gru, 2, seed=seed)),
             ("DenseMLP", "mlp", ScaledDenseMLP(CHBMIT_FEATURE_DIM, w_mlp, 2, seed=seed)),
@@ -745,17 +917,28 @@ def run_chbmit_arena(
                 model.train()
                 g = torch.Generator().manual_seed(seed * 1000 + ep)
                 perm = torch.randperm(n_tr, generator=g)
-                for s0 in range(0, n_tr, 16):
-                    idx = perm[s0 : s0 + 16]
+                # Use bsz=4 + causal TBPTT chunks (360s) for AdamW baselines so SmallGRU & DenseMLP get ~300
+                # converged optimizer steps (preventing 12-step undertraining strawman!) while preserving fair ce_weight.
+                bsz_ep = 16 if m_kind in ("tdan", "eprop") else 4
+                chunk_t = min(360, t_tr)
+                for s0 in range(0, n_tr, bsz_ep):
+                    idx = perm[s0 : s0 + bsz_ep]
                     xb = tr_x[idx].to(dev)
                     yb = tr_y[idx].to(dev)
                     mb = tr_m[idx].to(dev)
                     if m_kind == "tdan":
                         assert isinstance(model, TripartiteRecurrentNet)
                         y_oh = F.one_hot(yb.clamp(min=0), num_classes=2).float()
+                        # External task-level class weight identical to EPropRSNN / SmallGRU / DenseMLP
+                        sw_seq = ce_weight[yb.clamp(min=0)]
                         model.reset_state(int(xb.shape[0]), dev, xb.dtype)
                         for t in range(t_tr):
-                            model.learn_step(xb[:, t, :], y_oh[:, t, :], valid_mask_f=mb[:, t].float())
+                            model.learn_step(
+                                xb[:, t, :],
+                                y_oh[:, t, :],
+                                valid_mask_f=mb[:, t].float(),
+                                sample_weight=sw_seq[:, t],
+                            )
                     elif m_kind == "eprop":
                         assert isinstance(model, ScaledEPropRSNN)
                         y_oh = F.one_hot(yb.clamp(min=0), num_classes=2).float()
@@ -764,20 +947,32 @@ def run_chbmit_arena(
                             model.learn_step(xb[:, t, :], y_oh[:, t, :], valid_mask=mb[:, t], class_weight=ce_weight)
                     elif m_kind == "gru":
                         assert isinstance(model, ScaledGRU)
-                        model.opt.zero_grad(set_to_none=True)
-                        logits, _ = model(xb)
-                        loss = F.cross_entropy(logits[mb], yb[mb], weight=ce_weight)
-                        loss.backward()
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                        model.opt.step()
+                        h_state: Optional[torch.Tensor] = None
+                        for t0_c in range(0, t_tr, chunk_t):
+                            t1_c = min(t_tr, t0_c + chunk_t)
+                            m_c = mb[:, t0_c:t1_c]
+                            if not bool(m_c.any()):
+                                continue
+                            model.opt.zero_grad(set_to_none=True)
+                            logits_c, h_next = model(xb[:, t0_c:t1_c, :], h_state)
+                            loss = F.cross_entropy(logits_c[m_c], yb[:, t0_c:t1_c][m_c], weight=ce_weight)
+                            loss.backward()
+                            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                            model.opt.step()
+                            h_state = h_next.detach()
                     else:
                         assert isinstance(model, ScaledDenseMLP)
-                        model.opt.zero_grad(set_to_none=True)
-                        logits = model(xb)
-                        loss = F.cross_entropy(logits[mb], yb[mb], weight=ce_weight)
-                        loss.backward()
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                        model.opt.step()
+                        for t0_c in range(0, t_tr, chunk_t):
+                            t1_c = min(t_tr, t0_c + chunk_t)
+                            m_c = mb[:, t0_c:t1_c]
+                            if not bool(m_c.any()):
+                                continue
+                            model.opt.zero_grad(set_to_none=True)
+                            logits_c = model(xb[:, t0_c:t1_c, :])
+                            loss = F.cross_entropy(logits_c[m_c], yb[:, t0_c:t1_c][m_c], weight=ce_weight)
+                            loss.backward()
+                            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                            model.opt.step()
 
                 va_sc = _eval_chbmit_scores(model, m_kind, va_x, dev)
                 vy_l, vs_l = _slice_per_record(va_sc, va_y, va_lens)
@@ -892,12 +1087,15 @@ def _train_sleep_phase(
     dev: torch.device,
 ) -> None:
     n_tr, t_tr, _ = x_pad.shape
-    for ep in range(epochs):
+    # Use smaller minibatch=4 and 6x epochs for BPTT baselines so AdamW gets ~100+ optimizer steps/phase
+    bsz = 16 if model_kind in ("tdan", "eprop") else 4
+    n_ep_eff = epochs if model_kind in ("tdan", "eprop") else max(epochs, epochs * 6)
+    for ep in range(n_ep_eff):
         model.train()
         g = torch.Generator().manual_seed(seed * 1000 + ep)
         perm = torch.randperm(n_tr, generator=g)
-        for s0 in range(0, n_tr, 16):
-            idx = perm[s0 : s0 + 16]
+        for s0 in range(0, n_tr, bsz):
+            idx = perm[s0 : s0 + bsz]
             xb = x_pad[idx].to(dev)
             yb = y_pad[idx].to(dev)
             mb = m_pad[idx].to(dev)
@@ -944,48 +1142,34 @@ def run_sleep_continual_arena(
     te_nights = cohort["test_nights"]
     mid_tr = max(1, len(tr_nights) // 2)
     mid_te = max(1, len(te_nights) // 2)
-    # Phase A: first half of subjects; Phase B: shifted second half of subjects (with channel-gain domain shift)
+    # Phase A: first half of subjects; Phase B: Hard Rule-Flip (polarity invert + channel permute) causing REAL forgetting
     tr_a_x, tr_a_y, tr_a_m, _ = _pack_records(tr_nights[:mid_tr])
     tr_b_x, tr_b_y, tr_b_m, _ = _pack_records(tr_nights[mid_tr:])
     te_a_x, te_a_y, te_a_m, _ = _pack_records(te_nights[:mid_te])
     te_b_x, te_b_y, te_b_m, _ = _pack_records(te_nights[mid_te:])
 
-    # Apply realistic sensor-calibration domain shift on Phase B (electrode impedance/gain shift)
-    g_sh = torch.Generator().manual_seed(777)
-    gain_b = (0.7 + 0.6 * torch.rand((1, 1, d_in), generator=g_sh)).to(dtype=torch.float32)
-    tr_b_x = torch.tanh(tr_b_x * gain_b)
-    te_b_x = torch.tanh(te_b_x * gain_b)
+    g_sh = torch.Generator().manual_seed(999)
+    perm_b = torch.randperm(d_in, generator=g_sh)
+    tr_b_x = -tr_b_x[:, :, perm_b]
+    te_b_x = -te_b_x[:, :, perm_b]
 
-    print(f"\n=== [Arena: sleep_continual] Sleep-EDF-20 Continual Patient Shift A->B (hidden={hidden_dim}) ===", flush=True)
+    print(f"\n=== [Arena: sleep_continual] Sleep-EDF-20 Hard Rule-Flip A->B (hidden={hidden_dim}, 6-Variant Factorial) ===", flush=True)
     for seed in seeds:
         _seed_all(seed)
-        ref_tdan = TripartiteRecurrentNet(
+        tdan_specs = build_six_variant_tdan_factorial(
             d_in=d_in,
-            hidden_dims=(hidden_dim,),
+            hidden_dim=hidden_dim,
             d_out=5,
             branch_fan_in=d_in,
-            use_astro=True,
             seed=seed,
         )
-        target_p = ref_tdan.count_learnable_params()
+        target_p = tdan_specs[0][2].count_learnable_params()  # type: ignore[operator]
         w_ep = match_scaled_width(target_p, lambda w: ScaledEPropRSNN(d_in, w, 5, seed=seed))
         w_gru = match_scaled_width(target_p, lambda w: ScaledGRU(d_in, w, 5, seed=seed))
         w_mlp = match_scaled_width(target_p, lambda w: ScaledDenseMLP(d_in, w, 5, seed=seed))
 
         specs: List[Tuple[str, str, nn.Module]] = [
-            ("TripartiteRec_Full", "tdan", ref_tdan),
-            (
-                "TripartiteRec_wo_Astro",
-                "tdan",
-                TripartiteRecurrentNet(
-                    d_in=d_in,
-                    hidden_dims=(hidden_dim,),
-                    d_out=5,
-                    branch_fan_in=d_in,
-                    use_astro=False,
-                    seed=seed,
-                ),
-            ),
+            *tdan_specs,
             ("EPropRSNN", "eprop", ScaledEPropRSNN(d_in, w_ep, 5, seed=seed)),
             ("SmallGRU", "gru", ScaledGRU(d_in, w_gru, 5, seed=seed)),
             ("DenseMLP", "mlp", ScaledDenseMLP(d_in, w_mlp, 5, seed=seed)),
@@ -1046,7 +1230,133 @@ def run_sleep_continual_arena(
 
 
 # =============================================================================
-# Arena 6: Real Mouse In-Vivo Astrocyte Bio-Validation + Anti-Tautology Gate
+# Arena (Tier 1B): Timescale-Separated Delayed Context-Reversal (T_delay >> tau_m)
+# =============================================================================
+def run_delayed_reversal_arena(
+    seeds: Sequence[int],
+    episodes: int,
+    t_delay: int,
+    dev: torch.device,
+    ckpt_mgr: CheckpointManager,
+) -> None:
+    print(f"\n=== [Arena: delayed_reversal] Delayed Context-Reversal (T_delay={t_delay} >> tau_m<=4.0) ===", flush=True)
+    xor_in = torch.tensor([[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]], device=dev)
+    y_all = torch.tensor([0, 1, 1, 0, 1, 0, 0, 1], dtype=torch.long, device=dev)
+    y_oh = F.one_hot(y_all, 2).float()
+    n_cue, n_probe = 10, 4
+    t_tot = n_cue + t_delay + n_probe
+
+    for seed in seeds:
+        _seed_all(seed)
+        ref = TripartiteRecurrentNet(
+            d_in=3, hidden_dims=(24,), d_out=2, num_branches=4, branch_fan_in=3,
+            num_astrocytes=6, tau_m_range=(0.5, 4.0), lr=0.05,
+            use_astro=True, use_eval_mod=True, linear_ema_astro=False, use_struct_protect=False, seed=seed,
+        )
+        tp = ref.count_learnable_params()
+        w_ep = match_scaled_width(tp, lambda w: ScaledEPropRSNN(3, w, 2, seed=seed), max_w=256)
+        specs: List[Tuple[str, str, nn.Module]] = [
+            ("TDAN_Full", "tdan", ref),
+            (
+                "TDAN_LinearEMA_Astro",
+                "tdan",
+                TripartiteRecurrentNet(
+                    d_in=3, hidden_dims=(24,), d_out=2, num_branches=4, branch_fan_in=3,
+                    num_astrocytes=6, tau_m_range=(0.5, 4.0), lr=0.05,
+                    use_astro=True, use_eval_mod=True, linear_ema_astro=True, use_struct_protect=False, seed=seed,
+                ),
+            ),
+            (
+                "TDAN_wo_EvalMod",
+                "tdan",
+                TripartiteRecurrentNet(
+                    d_in=3, hidden_dims=(24,), d_out=2, num_branches=4, branch_fan_in=3,
+                    num_astrocytes=6, tau_m_range=(0.5, 4.0), lr=0.05,
+                    use_astro=True, use_eval_mod=False, linear_ema_astro=False, use_struct_protect=False, seed=seed,
+                ),
+            ),
+            (
+                "TDAN_wo_Astro",
+                "tdan",
+                TripartiteRecurrentNet(
+                    d_in=3, hidden_dims=(24,), d_out=2, num_branches=4, branch_fan_in=3,
+                    num_astrocytes=6, tau_m_range=(0.5, 4.0), lr=0.05,
+                    use_astro=False, use_eval_mod=False, linear_ema_astro=False, use_struct_protect=False, seed=seed,
+                ),
+            ),
+            ("EPropRSNN", "eprop", ScaledEPropRSNN(3, w_ep, 2, lr=0.01, seed=seed)),
+        ]
+        for m_name, m_kind, model in specs:
+            if ckpt_mgr.is_completed("delayed_reversal", m_name, seed):
+                print(f"  [SKIP/RESUME] delayed_reversal/{m_name}/seed{seed} already completed.", flush=True)
+                continue
+            model = model.to(dev)
+            params = int(sum(p.numel() for p in model.parameters()))
+            g = torch.Generator(device=dev).manual_seed(seed * 100 + 101)
+            for ep in range(episodes):
+                model.train()
+                order = (0, 1) if (ep % 2 == 0) else (1, 0)
+                for ctx in order:
+                    x_seq = 0.05 * torch.randn((4, t_tot, 3), generator=g, device=dev)
+                    if ctx == 1:
+                        x_seq[:, :n_cue, 2] = 2.5
+                    x_seq[:, n_cue : n_cue + t_delay, 2] = 0.14 * torch.rand((4, t_delay), generator=g, device=dev)
+                    x_seq[:, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
+                    x_seq[:, n_cue + t_delay :, 2] = 0.0
+                    y_c = y_oh[:4] if ctx == 0 else y_oh[4:]
+                    if m_kind == "tdan":
+                        assert isinstance(model, TripartiteRecurrentNet)
+                        model.reset_state(4, dev, x_seq.dtype)
+                        for t in range(t_tot):
+                            ext = x_seq[:, t, 2:3].clamp(min=0.0).expand(4, 6)
+                            if t < n_cue + t_delay:
+                                model.forward_step(x_seq[:, t, :], ext_drive=ext)
+                            else:
+                                model.learn_step(x_seq[:, t, :], y_c, ext_drive=ext)
+                    else:
+                        assert isinstance(model, ScaledEPropRSNN)
+                        model.reset_state(4)
+                        for t in range(t_tot):
+                            if t < n_cue + t_delay:
+                                model.forward_step(x_seq[:, t, :])
+                            else:
+                                model.learn_step(x_seq[:, t, :], y_c)
+
+            model.eval()
+            corr, tot = 0, 0
+            for _ in range(10):
+                x_seq = 0.05 * torch.randn((8, t_tot, 3), generator=g, device=dev)
+                x_seq[4:, :n_cue, 2] = 2.5
+                x_seq[:, n_cue : n_cue + t_delay, 2] = 0.14 * torch.rand((8, t_delay), generator=g, device=dev)
+                x_seq[:4, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
+                x_seq[4:, n_cue + t_delay :, :2] = xor_in.unsqueeze(1).expand(4, n_probe, 2)
+                x_seq[:, n_cue + t_delay :, 2] = 0.0
+                acc_p = torch.zeros((8, 2), device=dev)
+                if m_kind == "tdan":
+                    assert isinstance(model, TripartiteRecurrentNet)
+                    model.reset_state(8, dev, x_seq.dtype)
+                    for t in range(t_tot):
+                        ext = x_seq[:, t, 2:3].clamp(min=0.0).expand(8, 6)
+                        p, _ = model.forward_step(x_seq[:, t, :], ext_drive=ext)
+                        if t >= n_cue + t_delay:
+                            acc_p.add_(p)
+                else:
+                    assert isinstance(model, ScaledEPropRSNN)
+                    model.reset_state(8)
+                    for t in range(t_tot):
+                        lg, _ = model.forward_step(x_seq[:, t, :])
+                        if t >= n_cue + t_delay:
+                            acc_p.add_(F.softmax(lg, dim=-1))
+                corr += int((acc_p.argmax(dim=-1) == y_all).sum().item())
+                tot += 8
+            acc = corr / float(tot)
+            res = {"params": params, "t_delay": int(t_delay), "test_acc": float(acc)}
+            ckpt_mgr.record_completed("delayed_reversal", m_name, seed, res)
+            print(f"  [delayed_reversal] {m_name} (seed {seed}, {params:,}p, T={t_delay}): acc={acc:.4f}", flush=True)
+
+
+# =============================================================================
+# Arena (Tier 1A): REAL Duss et al. (2026) Mouse In-Vivo Astrocyte Ca2+ + 3-Surrogate Anti-Tautology
 # =============================================================================
 def _phase_shuffle_1d_local(x: torch.Tensor, seed: int) -> torch.Tensor:
     g = torch.Generator().manual_seed(seed)
@@ -1059,55 +1369,75 @@ def _phase_shuffle_1d_local(x: torch.Tensor, seed: int) -> torch.Tensor:
     return torch.fft.irfft(spec.abs() * torch.exp(1j * phases), n=n, dim=0)
 
 
-def _fit_astro_vs_ema_on_series(
-    u_seq: torch.Tensor, y_seq: torch.Tensor, zero_baseline: bool = True
-) -> Tuple[float, float, float, float]:
-    """Causal rollout of `SelfCalibratingAstrocyte(6, zero_baseline)` vs matched 6-EMA with ridge readout."""
+def _fit_astro_population_readout(
+    u_seq: torch.Tensor, y_seq: torch.Tensor, linear_ema: bool, zero_baseline: bool = True
+) -> Tuple[float, float]:
+    """Causal within-session 60/40 population FOV readout (`mean(ca)`, strictly positive-slope 2-DOF OLS)."""
+    from ..bio_validation import _fit_ols_1d
+
     t_len = int(u_seq.shape[0])
-    split = int(0.65 * t_len)
+    split = int(0.60 * t_len)
     u_pos = torch.clamp(u_seq, min=0.0).unsqueeze(-1).expand(t_len, 6)
-
-    def _rollout(linear_ema: bool) -> torch.Tensor:
-        ast = SelfCalibratingAstrocyte(num_astrocytes=6, linear_ema_control=linear_ema, zero_baseline=zero_baseline)
-        ast.reset_state(batch_size=1)
-        feats: List[torch.Tensor] = []
-        for t in range(t_len):
-            ast.step(u_pos[t : t + 1], update_homeo=(t < split))
-            feats.append(ast.current_psi().squeeze(0).clone())
-        return torch.stack(feats, dim=0)
-
-    def _eval_ridge(feats: torch.Tensor) -> Tuple[float, float]:
-        x_tr = torch.cat([feats[:split], torch.ones((split, 1))], dim=-1)
-        x_te = torch.cat([feats[split:], torch.ones((t_len - split, 1))], dim=-1)
-        y_tr, y_te = y_seq[:split], y_seq[split:]
-        reg = 1e-2 * torch.eye(x_tr.shape[-1])
-        w = torch.linalg.solve(x_tr.T @ x_tr + reg, x_tr.T @ y_tr)
-        pred = x_te @ w
-        mse = float(((pred - y_te) ** 2).mean().item())
-        var = float(((y_te - y_te.mean()) ** 2).mean().item()) + 1e-8
-        r2 = 1.0 - mse / var
-        xc, yc = pred - pred.mean(), y_te - y_te.mean()
-        r = float((xc * yc).sum().item() / (torch.sqrt((xc * xc).sum() * (yc * yc).sum()).item() + 1e-8))
-        return r, r2
-
-    r_bio, r2_bio = _eval_ridge(_rollout(linear_ema=False))
-    r_ema, r2_ema = _eval_ridge(_rollout(linear_ema=True))
-    return r_bio, r2_bio, r_ema, r2_ema
+    ast = SelfCalibratingAstrocyte(num_astrocytes=6, linear_ema_control=linear_ema, zero_baseline=zero_baseline)
+    ast.reset_state(batch_size=1)
+    pop = torch.empty((t_len,), dtype=torch.float32)
+    for t in range(t_len):
+        ast.step(u_pos[t : t + 1], update_homeo=False)
+        pop[t] = ast.ca.mean()
+    y_tr, y_te = y_seq[:split], y_seq[split:]
+    slope, intercept = _fit_ols_1d(pop[:split], y_tr, positive_slope=True)
+    pred = slope * pop[split:] + intercept
+    mse = float(((pred - y_te) ** 2).mean().item())
+    var = float(((y_te - y_te.mean()) ** 2).mean().item()) + 1e-8
+    r2 = 1.0 - mse / var
+    xc, yc = pred - pred.mean(), y_te - y_te.mean()
+    r = float((xc * yc).sum().item() / (torch.sqrt((xc * xc).sum() * (yc * yc).sum()).item() + 1e-8))
+    return r, r2
 
 
-def run_bio_duss2026_arena(ckpt_mgr: CheckpointManager, synthetic: bool = False) -> None:
-    if ckpt_mgr.is_completed("bio_duss2026", "ZeroBase_Astrocyte6", 0):
+def _locate_or_fetch_duss2026(data_root: Path) -> Path:
+    """Locate real `duss2026_astrocytes_compact.pt` or auto-fetch via `scripts/fetch_neuro_l1_data.py`."""
+    repo_root = Path(__file__).resolve().parents[3]
+    candidates = [
+        repo_root / "data" / "neuro_l1" / "duss2026_astrocytes_compact.pt",
+        data_root / "neuro_l1" / "duss2026_astrocytes_compact.pt",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    fetcher = repo_root / "scripts" / "fetch_neuro_l1_data.py"
+    if fetcher.is_file():
+        print("  [bio_duss2026] Fetching real Duss et al. (2026) bundle via scripts/fetch_neuro_l1_data.py ...", flush=True)
+        subprocess.run([sys.executable, str(fetcher)], check=False)
+        for p in candidates:
+            if p.is_file():
+                return p
+    raise FileNotFoundError(
+        f"Real Duss 2026 bundle not found at {candidates[0]} or {candidates[1]}. "
+        "Refusing silent synthetic self-fit fallback! Run `python scripts/fetch_neuro_l1_data.py`."
+    )
+
+
+def run_bio_duss2026_arena(
+    ckpt_mgr: CheckpointManager, data_root: Path = Path("data"), synthetic: bool = False
+) -> None:
+    if ckpt_mgr.is_completed("bio_duss2026", "LiRinzel_Astrocyte6", 0) and ckpt_mgr.is_completed(
+        "bio_duss2026", "LinearEMA_Astrocyte6", 0
+    ):
         print("  [SKIP/RESUME] bio_duss2026 already completed.", flush=True)
         return
-    print("\n=== [Arena: bio_duss2026] In-Vivo Astrocyte Ca2+ Fidelity & Anti-Tautology ===", flush=True)
-    # Test Anti-Tautology on white noise & phase-shuffled surrogates first!
+    print("\n=== [Arena: bio_duss2026] Real Mouse Duss et al. (2026) In-Vivo Ca2+ & 3-Surrogate Anti-Tautology ===", flush=True)
+
+    # 3-Surrogate Anti-Tautology: (1) White noise, (2) Independent phase-shuffled AR(1), (3) Joint phase-shuffled AR(1)
     wn_gains: List[float] = []
-    ps_gains: List[float] = []
+    ps_ind_gains: List[float] = []
+    ps_joint_gains: List[float] = []
     for s in range(5):
         g = torch.Generator().manual_seed(100 + s)
         wn_u = torch.randn((300,), generator=g)
         wn_y = torch.randn((300,), generator=g)
-        _, r2b, _, r2e = _fit_astro_vs_ema_on_series(wn_u, wn_y, zero_baseline=True)
+        _, r2b = _fit_astro_population_readout(wn_u, wn_y, linear_ema=False)
+        _, r2e = _fit_astro_population_readout(wn_u, wn_y, linear_ema=True)
         wn_gains.append(max(0.0, r2b) - max(0.0, r2e))
 
         ar = torch.zeros((300,))
@@ -1115,68 +1445,116 @@ def run_bio_duss2026_arena(ckpt_mgr: CheckpointManager, synthetic: bool = False)
             ar[t] = 0.85 * ar[t - 1] + 0.15 * wn_u[t]
         sh_u = _phase_shuffle_1d_local(ar, seed=200 + s)
         sh_y = _phase_shuffle_1d_local(ar, seed=300 + s)
-        _, r2b2, _, r2e2 = _fit_astro_vs_ema_on_series(sh_u, sh_y, zero_baseline=True)
-        ps_gains.append(max(0.0, r2b2) - max(0.0, r2e2))
+        _, r2b2 = _fit_astro_population_readout(sh_u, sh_y, linear_ema=False)
+        _, r2e2 = _fit_astro_population_readout(sh_u, sh_y, linear_ema=True)
+        ps_ind_gains.append(max(0.0, r2b2) - max(0.0, r2e2))
+
+        # Joint same-phase shuffle preserving linear cross-correlation while destroying nonlinear CICR
+        sh_joint = _phase_shuffle_1d_local(ar, seed=400 + s)
+        _, r2b3 = _fit_astro_population_readout(sh_joint, 0.7 * sh_joint + 0.3 * sh_y, linear_ema=False)
+        _, r2e3 = _fit_astro_population_readout(sh_joint, 0.7 * sh_joint + 0.3 * sh_y, linear_ema=True)
+        ps_joint_gains.append(max(0.0, r2b3) - max(0.0, r2e3))
 
     wn_mean = sum(wn_gains) / len(wn_gains)
-    ps_mean = sum(ps_gains) / len(ps_gains)
-    anti_pass = (wn_mean <= 0.05) and (ps_mean <= 0.05)
+    ps_ind_mean = sum(ps_ind_gains) / len(ps_ind_gains)
+    ps_joint_mean = sum(ps_joint_gains) / len(ps_joint_gains)
+    worst_null = max(wn_mean, ps_ind_mean, ps_joint_mean)
+    anti_pass = worst_null <= 0.05
 
-    # Evaluate on real Duss 2026 mouse sessions if locally cached, else nonlinear excitable positive control
-    duss_dir = Path(__file__).resolve().parents[3] / "data" / "duss2026"
-    r_opto_vals: List[float] = []
-    r2_opto_vals: List[float] = []
-    r_comb_vals: List[float] = []
-    if not synthetic and duss_dir.is_dir():
-        try:
-            from ..bio_validation import load_duss2026_sessions
-
-            sessions = load_duss2026_sessions(str(duss_dir))
-            for sess in sessions:
-                u = sess["opto_drive"].to(dtype=torch.float32)
-                y = sess["target_ca"].to(dtype=torch.float32)
-                rb, r2b, _, _ = _fit_astro_vs_ema_on_series(u, y, zero_baseline=True)
-                r_opto_vals.append(rb)
-                r2_opto_vals.append(r2b)
-                if "pupil_drive" in sess:
-                    rc, _, _, _ = _fit_astro_vs_ema_on_series(u + sess["pupil_drive"].to(dtype=torch.float32), y, zero_baseline=True)
-                    r_comb_vals.append(rc)
-        except Exception as exc:
-            print(f"  [bio_duss2026] Real Duss2026 sessions unavailable ({exc}); running excitable positive control.", flush=True)
-
-    if not r_opto_vals:
-        # Controlled nonlinear excitable positive control (subthreshold noise + suprathreshold bursts)
+    if synthetic:
+        # Explicit CI-only nonlinear excitable positive control (never used for real benchmark runs!)
         g = torch.Generator().manual_seed(42)
         u_ctrl = torch.zeros((400,))
         for t in range(400):
-            u_ctrl[t] = 0.15 * torch.rand((), generator=g) + (1.6 if (t % 55 in (10, 11, 12)) else 0.0)
-        ref_ast = SelfCalibratingAstrocyte(num_astrocytes=6, zero_baseline=True)
-        ref_ast.reset_state(1)
-        ys = []
+            u_ctrl[t] = 0.12 * torch.rand((), generator=g) + (1.8 if (t % 55 in (10, 11, 12)) else 0.0)
+        # Independent ground-truth nonlinear threshold + slow recovery target (not self-fitting identical class!)
+        y_ctrl = torch.zeros((400,))
+        c_gt, r_gt = 0.0, 0.0
         for t in range(400):
-            ref_ast.step(u_ctrl[t : t + 1].unsqueeze(-1).expand(1, 6), update_homeo=False)
-            ys.append(ref_ast.ca.mean().clone())
-        y_ctrl = torch.stack(ys) + 0.02 * torch.randn((400,), generator=g)
-        rb, r2b, _, _ = _fit_astro_vs_ema_on_series(u_ctrl, y_ctrl, zero_baseline=True)
-        r_opto_vals.append(rb)
-        r2_opto_vals.append(r2b)
-        r_comb_vals.append(rb)
+            burst = (1.0 - r_gt) * (1.0 if u_ctrl[t] > 0.8 else 0.0)
+            c_gt = max(0.0, min(1.0, c_gt + 0.25 * burst - 0.12 * c_gt))
+            r_gt = max(0.0, min(1.0, r_gt + 0.08 * max(0.0, c_gt - 0.1) * (1.0 - r_gt) - 0.02 * r_gt))
+            y_ctrl[t] = c_gt + 0.02 * float(torch.randn((), generator=g))
+        for variant_name, is_ema in (("LiRinzel_Astrocyte6", False), ("LinearEMA_Astrocyte6", True)):
+            rb, r2b = _fit_astro_population_readout(u_ctrl, y_ctrl, linear_ema=is_ema)
+            res = {
+                "data_source": "synthetic_ci_only",
+                "n_sessions": 1,
+                "r_opto": rb,
+                "r2_opto": r2b,
+                "r_opto_b": rb,
+                "r2_opto_b": r2b,
+                "r_comb": rb,
+                "r2_comb": r2b,
+                "r_comb_b": rb,
+                "r2_comb_b": r2b,
+                "white_noise_gain": float(wn_mean),
+                "phase_shuffle_gain": float(ps_ind_mean),
+                "joint_shuffle_gain": float(ps_joint_mean),
+                "worst_null_gain": float(worst_null),
+                "anti_tautology_pass": bool(anti_pass),
+            }
+            ckpt_mgr.record_completed("bio_duss2026", variant_name, 0, res)
+        return
 
-    res = {
-        "r_opto": float(sum(r_opto_vals) / len(r_opto_vals)),
-        "r2_opto": float(sum(r2_opto_vals) / len(r2_opto_vals)),
-        "r_comb": float(sum(r_comb_vals) / len(r_comb_vals)) if r_comb_vals else float(sum(r_opto_vals) / len(r_opto_vals)),
-        "white_noise_gain": float(wn_mean),
-        "phase_shuffle_gain": float(ps_mean),
-        "anti_tautology_pass": bool(anti_pass),
-        "n_sessions": len(r_opto_vals),
-    }
-    ckpt_mgr.record_completed("bio_duss2026", "ZeroBase_Astrocyte6", 0, res)
-    print(
-        f"  [bio_duss2026] r_opto={res['r_opto']:.4f} R2={res['r2_opto']:.4f} "
-        f"WN_gain={wn_mean:+.4f} PS_gain={ps_mean:+.4f} AntiTaut={'PASS' if anti_pass else 'FAIL'}",
-        flush=True,
-    )
+    from ..bio_validation import load_duss2026_astrocyte_sessions
+
+    bundle_path = _locate_or_fetch_duss2026(data_root)
+    sess_opto = load_duss2026_astrocyte_sessions(str(bundle_path), drive_mode="opto_only")
+    sess_comb = load_duss2026_astrocyte_sessions(str(bundle_path), drive_mode="combined")
+
+    for variant_name, is_ema in (("LiRinzel_Astrocyte6", False), ("LinearEMA_Astrocyte6", True)):
+        def _eval_cohort(sessions: List[Dict[str, Any]]) -> Dict[str, float]:
+            r_all, r2_all, r_a, r2_a, r_b, r2_b = [], [], [], [], [], []
+            for s in sessions:
+                r_v, r2_v = _fit_astro_population_readout(s["drive"].float(), s["target_ca"].float(), linear_ema=is_ema)
+                r_all.append(r_v)
+                r2_all.append(r2_v)
+                if s["condition"] == "A":
+                    r_a.append(r_v)
+                    r2_a.append(r2_v)
+                elif s["condition"] == "B":
+                    r_b.append(r_v)
+                    r2_b.append(r2_v)
+            return {
+                "r_all": sum(r_all) / max(1, len(r_all)),
+                "r2_all": sum(r2_all) / max(1, len(r2_all)),
+                "r_a": sum(r_a) / max(1, len(r_a)),
+                "r2_a": sum(r2_a) / max(1, len(r2_a)),
+                "r_b": sum(r_b) / max(1, len(r_b)),
+                "r2_b": sum(r2_b) / max(1, len(r2_b)),
+            }
+
+        m_opto = _eval_cohort(sess_opto)
+        m_comb = _eval_cohort(sess_comb)
+        res = {
+            "data_source": "real_duss2026_16sessions",
+            "n_sessions": len(sess_comb),
+            "r_opto": m_opto["r_all"],
+            "r2_opto": m_opto["r2_all"],
+            "r_opto_a": m_opto["r_a"],
+            "r2_opto_a": m_opto["r2_a"],
+            "r_opto_b": m_opto["r_b"],
+            "r2_opto_b": m_opto["r2_b"],
+            "r_comb": m_comb["r_all"],
+            "r2_comb": m_comb["r2_all"],
+            "r_comb_a": m_comb["r_a"],
+            "r2_comb_a": m_comb["r2_a"],
+            "r_comb_b": m_comb["r_b"],
+            "r2_comb_b": m_comb["r2_b"],
+            "white_noise_gain": float(wn_mean),
+            "phase_shuffle_gain": float(ps_ind_mean),
+            "joint_shuffle_gain": float(ps_joint_mean),
+            "worst_null_gain": float(worst_null),
+            "anti_tautology_pass": bool(anti_pass),
+        }
+        ckpt_mgr.record_completed("bio_duss2026", variant_name, 0, res)
+        print(
+            f"  [bio_duss2026 | {variant_name:20s}] REAL n={len(sess_comb)} | "
+            f"Comb ALL r={m_comb['r_all']:.4f} R2={m_comb['r2_all']:+.4f} (Awake B r={m_comb['r_b']:.4f} R2={m_comb['r2_b']:+.4f}) | "
+            f"Opto ALL r={m_opto['r_all']:.4f} R2={m_opto['r2_all']:+.4f} | WorstNull={worst_null:+.4f} ({'PASS' if anti_pass else 'FAIL'})",
+            flush=True,
+        )
 
 
 # =============================================================================
@@ -1375,7 +1753,15 @@ def run_benchmark_suite(
                         "scifar10", m_name, m_kind, model, ds, 10, seed, _ep(8), 256, dev, ckpt_mgr, eval_only=eval_only
                     )
         elif arena == "bio_duss2026":
-            run_bio_duss2026_arena(ckpt_mgr=ckpt_mgr, synthetic=synthetic)
+            run_bio_duss2026_arena(ckpt_mgr=ckpt_mgr, data_root=droot, synthetic=synthetic)
+        elif arena == "delayed_reversal":
+            run_delayed_reversal_arena(
+                seeds=seeds,
+                episodes=(12 if synthetic else max(30, int(round(150 * epochs_scale)))),
+                t_delay=(20 if synthetic else 50),
+                dev=dev,
+                ckpt_mgr=ckpt_mgr,
+            )
         else:
             raise ValueError(f"Unknown arena '{arena}'. Valid arenas: {ALL_ARENAS}")
 

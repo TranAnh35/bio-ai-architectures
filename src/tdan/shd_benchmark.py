@@ -1,14 +1,11 @@
-"""Task 20 Arena #1 — Spiking Heidelberg Digits (SHD, 700 Sparse Spike Channels, ~109k Params).
+"""Spiking Heidelberg Digits (SHD, 700 Sparse Spike Channels) Dataset Loader & Causal Binning.
 
-Strictly zero-leakage loader, causal spike binning, speaker-disjoint train/val split, Pareto
-FLOPs/SynOps accounting, and Single Universal Default `TDANCore` variant builders for SHD:
+Strictly zero-leakage loader, causal spike binning, and speaker-disjoint train/val split for SHD:
   - Source: Zenke Lab / CompNeuro public HDF5 archives (`shd_train.h5.gz`, `shd_test.h5.gz`).
   - Encoding: 700 cochlear channels binned causally into `T = 50` steps (`dt = 20 ms`, `t_max = 1.0 s`)
     via bounded firing-rate compression `tanh(spike_count / 2.0)` preserving `>95%` structural sparsity.
   - Leakage Guard: Internal validation split is strictly speaker-disjoint (`speaker_overlap == 0`)
     drawn only from `shd_train.h5`; `shd_test.h5` is untouched until final evaluation of `best_weights/`.
-  - Universal Default (`ADR-010`): `TDANCore(dims=[700, 256, 128, 20], lr=0.02, num_branches=4,
-    num_astrocytes=6, branch_fan_in=(64, 64, 64))` (`108,676` params, ZERO per-dataset bio tuning).
 
 Strictly adheres to the TDAN ML Blacklist (zero AdamW/ReLU/softmax/cross_entropy/.backward()/.item()/.numpy()).
 """
@@ -22,8 +19,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
 
 import torch
-
-from .core import TDANCore
 
 SHD_NUM_CHANNELS: int = 700
 SHD_NUM_CLASSES: int = 20
@@ -188,54 +183,6 @@ def load_shd_dataset(
         "num_steps": int(num_steps),
         "num_channels": SHD_NUM_CHANNELS,
         "num_classes": SHD_NUM_CLASSES,
-    }
-
-
-def tdan_core_flops_and_synops(net: TDANCore) -> Tuple[int, int]:
-    """Return `(flops_per_step, synops_per_step)` for `TDANCore` across all sparse dendritic layers."""
-    total_synops = 0
-    total_flops = 0
-    for lyr in net.layers:
-        hk = lyr.d_out * lyr.num_branches
-        syn = hk * lyr.branch_fan_in
-        total_synops += syn
-        # Multiply-add on sparse branch dot + pre-nonlinearity modulation + hybrid NMDA/dCaAP + astrocyte step
-        total_flops += 2 * syn + 18 * hk + 24 * lyr.num_astrocytes
-    return int(total_flops), int(total_synops)
-
-
-def build_shd_tdan_variants(seed: int = 0) -> Dict[str, TDANCore]:
-    """Build parameter-matched (`<= 5%`) `TDANCore` variants at `~109k` params using the Single Universal Default."""
-    # Full & wo_ExcitableCa: [700, 256, 128, 20], K=4, F=(64, 64, 64) -> 108,676 params
-    # wo_Dendrite (K=1): matched to ~109k params via wider sparse fan-in [700, 320, 160, 20], F=(224, 212, 160) -> 109,520 (+0.78%)
-    return {
-        "TDANCore_Full": TDANCore(
-            dims=[SHD_NUM_CHANNELS, 256, 128, SHD_NUM_CLASSES],
-            lr=UNIVERSAL_LR,
-            num_branches=UNIVERSAL_BRANCHES,
-            num_astrocytes=UNIVERSAL_ASTROCYTES,
-            seed=seed,
-            branch_fan_in=(64, 64, 64),
-            ablation="none",
-        ),
-        "TDANCore_wo_ExcitableCa": TDANCore(
-            dims=[SHD_NUM_CHANNELS, 256, 128, SHD_NUM_CLASSES],
-            lr=UNIVERSAL_LR,
-            num_branches=UNIVERSAL_BRANCHES,
-            num_astrocytes=UNIVERSAL_ASTROCYTES,
-            seed=seed,
-            branch_fan_in=(64, 64, 64),
-            ablation="wo_excitable_ca",
-        ),
-        "TDANCore_wo_Dendrite": TDANCore(
-            dims=[SHD_NUM_CHANNELS, 320, 160, SHD_NUM_CLASSES],
-            lr=UNIVERSAL_LR,
-            num_branches=UNIVERSAL_BRANCHES,
-            num_astrocytes=UNIVERSAL_ASTROCYTES,
-            seed=seed,
-            branch_fan_in=(224, 212, 160),
-            ablation="wo_dendrite",
-        ),
     }
 
 

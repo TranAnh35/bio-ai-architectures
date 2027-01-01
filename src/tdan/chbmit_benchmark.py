@@ -12,8 +12,6 @@ Real multi-hour clinical EEG seizure detection from PhysioNet (`https://physione
   - Continuous multi-hour streaming horizon (`T = 3,600` steps per 1-hour EDF file, rare seizure ratio `< 1-2%`).
   - Clinical event metrics: Window `AUROC`, Window `AUPRC`, `Event F1`, `Event Sensitivity`, and
     `FAR/h` (False-Alarm Rate per hour), with decision threshold chosen strictly on `Val`.
-  - Universal Single Default (`ADR-010`): `TDANCore(dims=[108, 384, 256, 2], lr=0.02, num_branches=4,
-    num_astrocytes=6, branch_fan_in=(64, 96, 64))` (`205,466` params, ZERO per-dataset bio tuning).
 
 Strictly adheres to the TDAN ML Blacklist (zero AdamW/ReLU/softmax/cross_entropy/.backward()/.item()/.numpy()).
 """
@@ -30,7 +28,6 @@ from typing import Any, Dict, List, Sequence, Tuple
 
 import torch
 
-from .core import TDANCore
 from .edf_io import parse_edf_header
 
 CHBMIT_BASE_URL: str = "https://physionet.org/files/chbmit/1.0.0"
@@ -496,41 +493,6 @@ def select_val_threshold(
             best_key = key
             best_th = th
     return best_th
-
-
-def build_chbmit_tdan_variants(d_in: int = CHBMIT_FEATURE_DIM, seed: int = 0) -> Dict[str, TDANCore]:
-    """Build parameter-matched (`<= 5%`) `TDANCore` variants at `~205k` params using the Single Universal Default."""
-    # Full & wo_ExcitableCa: [108, 384, 256, 2], K=4, F=(64, 96, 64) -> 205,466 params
-    # wo_Dendrite (K=1): [108, 448, 384, 2], F=(108, 408, 384) -> 206,978 params (+0.74%)
-    return {
-        "TDANCore_Full": TDANCore(
-            dims=[d_in, 384, 256, 2],
-            lr=UNIVERSAL_LR,
-            num_branches=UNIVERSAL_BRANCHES,
-            num_astrocytes=UNIVERSAL_ASTROCYTES,
-            seed=seed,
-            branch_fan_in=(64, 96, 64),
-            ablation="none",
-        ),
-        "TDANCore_wo_ExcitableCa": TDANCore(
-            dims=[d_in, 384, 256, 2],
-            lr=UNIVERSAL_LR,
-            num_branches=UNIVERSAL_BRANCHES,
-            num_astrocytes=UNIVERSAL_ASTROCYTES,
-            seed=seed,
-            branch_fan_in=(64, 96, 64),
-            ablation="wo_excitable_ca",
-        ),
-        "TDANCore_wo_Dendrite": TDANCore(
-            dims=[d_in, 448, 384, 2],
-            lr=UNIVERSAL_LR,
-            num_branches=UNIVERSAL_BRANCHES,
-            num_astrocytes=UNIVERSAL_ASTROCYTES,
-            seed=seed,
-            branch_fan_in=(d_in, 408, 384),
-            ablation="wo_dendrite",
-        ),
-    }
 
 
 def make_synthetic_chbmit_cohort(
