@@ -4,3 +4,4 @@ import TDAN.LocalPlasticity
 import TDAN.HybridDendrite
 import TDAN.DivisiveSoftWTA
 import TDAN.AsymmetricLiRinzel
+import TDAN.CanonicalCore

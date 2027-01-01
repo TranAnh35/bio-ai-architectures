@@ -601,12 +601,8 @@ def _eval_seq_cls_model(
         if model_kind == "tdan":
             assert isinstance(model, TripartiteRecurrentNet)
             model.reset_state(bsz, dev, xb.dtype)
-            acc = torch.zeros((bsz, n_cls), device=dev)
-            for t in range(t_len):
-                p_t, _ = model.forward_step(xb[:, t, :], freeze_astro=freeze_astro)
-                if t >= t_start:
-                    acc.add_(p_t)
-            preds.append(acc.argmax(dim=-1))
+            probs_seq = model.forward_sequence(xb, freeze_astro=freeze_astro)
+            preds.append(probs_seq[:, t_start:, :].sum(dim=1).argmax(dim=-1))
         elif model_kind == "eprop":
             assert isinstance(model, ScaledEPropRSNN)
             model.reset_state(bsz)
@@ -699,11 +695,9 @@ def _train_eval_seq_cls_resumable(
                 assert isinstance(model, TripartiteRecurrentNet)
                 y_oh = F.one_hot(yb, num_classes=n_cls).float()
                 model.reset_state(bsz, dev, xb.dtype)
-                for t in range(t_len):
-                    if t < t_start:
-                        model.forward_step(xb[:, t, :])
-                    else:
-                        model.learn_step(xb[:, t, :], y_oh)
+                if t_start > 0:
+                    model.forward_sequence(xb[:, :t_start, :])
+                model.learn_sequence(xb[:, t_start:, :], y_oh)
             elif model_kind == "eprop":
                 assert isinstance(model, ScaledEPropRSNN)
                 y_oh = F.one_hot(yb, num_classes=n_cls).float()
@@ -773,6 +767,8 @@ def _train_eval_seq_cls_resumable(
     if model_kind == "tdan" and getattr(model, "use_astro", False):
         wo_acc, _ = _eval_seq_cls_model(model, model_kind, te_x, te_y, n_cls, dev, freeze_astro=True)
         res["wo_eval_ca_test_acc"] = wo_acc
+    if isinstance(model, TripartiteRecurrentNet):
+        model.clear_graph_cache()
     ckpt_mgr.record_completed(arena, model_name, seed, res)
     print(f"  [{arena}] {model_name} (seed {seed}, {params:,}p): test_acc={te_acc:.4f} f1={te_f1:.4f} vram={vram_mb:.1f}MB ({elapsed_s:.1f}s)", flush=True)
     return res
@@ -794,9 +790,8 @@ def _eval_chbmit_scores(
         if model_kind == "tdan":
             assert isinstance(model, TripartiteRecurrentNet)
             model.reset_state(s1 - s0, dev, xb.dtype)
-            for t in range(t_len):
-                p_t, _ = model.forward_step(xb[:, t, :], freeze_astro=freeze_astro)
-                scores[s0:s1, t] = p_t[:, 1].detach().cpu()
+            probs_seq = model.forward_sequence(xb, freeze_astro=freeze_astro)
+            scores[s0:s1] = probs_seq[:, :, 1].detach().cpu()
         elif model_kind == "eprop":
             assert isinstance(model, ScaledEPropRSNN)
             model.reset_state(s1 - s0)
@@ -908,13 +903,7 @@ def run_chbmit_arena(
                         # External task-level class weight identical to EPropRSNN / SmallGRU / DenseMLP
                         sw_seq = ce_weight[yb.clamp(min=0)]
                         model.reset_state(int(xb.shape[0]), dev, xb.dtype)
-                        for t in range(t_tr):
-                            model.learn_step(
-                                xb[:, t, :],
-                                y_oh[:, t, :],
-                                valid_mask_f=mb[:, t].float(),
-                                sample_weight=sw_seq[:, t],
-                            )
+                        model.learn_sequence(xb, y_oh, valid_mask_seq=mb.float(), sample_weight_seq=sw_seq)
                     elif m_kind == "eprop":
                         assert isinstance(model, ScaledEPropRSNN)
                         y_oh = F.one_hot(yb.clamp(min=0), num_classes=2).float()
@@ -1002,6 +991,8 @@ def run_chbmit_arena(
                 wm = compute_seizure_event_metrics(wy_l, ws_l, threshold=best_th)
                 res["wo_eval_ca_auprc"] = float(wm["auprc"])
                 res["wo_eval_ca_far_h"] = float(wm["far_per_hour"])
+            if isinstance(model, TripartiteRecurrentNet):
+                model.clear_graph_cache()
             ckpt_mgr.record_completed("chbmit", m_name, seed, res)
             print(
                 f"  [chbmit] {m_name} (seed {seed}, {params:,}p): AUROC={res['test_auroc']:.4f} "
@@ -1030,10 +1021,7 @@ def _eval_sleep_f1(
         if model_kind == "tdan":
             assert isinstance(model, TripartiteRecurrentNet)
             model.reset_state(s1 - s0, dev, xb.dtype)
-            out_s = torch.empty((s1 - s0, t_len, 5), device=dev)
-            for t in range(t_len):
-                p_t, _ = model.forward_step(xb[:, t, :])
-                out_s[:, t, :] = p_t
+            out_s = model.forward_sequence(xb)
         elif model_kind == "eprop":
             assert isinstance(model, ScaledEPropRSNN)
             model.reset_state(s1 - s0)
@@ -1079,8 +1067,7 @@ def _train_sleep_phase(
                 assert isinstance(model, TripartiteRecurrentNet)
                 y_oh = F.one_hot(yb.clamp(min=0), num_classes=5).float()
                 model.reset_state(int(xb.shape[0]), dev, xb.dtype)
-                for t in range(t_tr):
-                    model.learn_step(xb[:, t, :], y_oh[:, t, :], valid_mask_f=mb[:, t].float())
+                model.learn_sequence(xb, y_oh, valid_mask_seq=mb.float())
             elif model_kind == "eprop":
                 assert isinstance(model, ScaledEPropRSNN)
                 y_oh = F.one_hot(yb.clamp(min=0), num_classes=5).float()
@@ -1197,6 +1184,8 @@ def run_sleep_continual_arena(
                 "avg_f1": avg_f1,
                 "bwt": bwt,
             }
+            if isinstance(model, TripartiteRecurrentNet):
+                model.clear_graph_cache()
             ckpt_mgr.record_completed("sleep_continual", m_name, seed, res)
             print(
                 f"  [sleep_continual] {m_name} (seed {seed}, {params:,}p): A0={f1_a0:.4f} -> A1={f1_a1:.4f} "

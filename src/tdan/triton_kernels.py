@@ -1,17 +1,22 @@
-"""SRAM-Fused Triton Astrocyte Kernel for `CanonicalAstrocyte` (`src/tdan/core.py`).
+"""SRAM-Fused Triton Kernels & Static-Buffer CUDA Graph Sequence Runner (`src/tdan/triton_kernels.py`).
 
-Provides zero-host-sync, CUDA-Graph-compatible 1-launch fused execution of BOTH:
-  - Inference (`track_traces=False`): convex tetrameric Hill-4 + 1D radial chain Cx43 + exact
-    removable-singularity exponential-Euler Li-Rinzel `(ca, ref)` step, AND
-  - Training (`track_traces=True`): simultaneous fused update of `(ca, ref)` AND territory-local
-    causal forward-mode e-prop sensitivities `(ec_dp, er_dp)` in SRAM (~10x fewer CUDA launches!).
+Provides zero-host-sync, CUDA-Graph-compatible hardware acceleration with ZERO mathematical delta:
+  1. `triton_core_astrocyte_step`: 1-launch SRAM-fused convex tetrameric Hill-4 + 1D radial chain
+     Cx43 + exact removable-singularity exponential-Euler `(ca, ref)` + causal forward-mode e-prop
+     sensitivities `(ec_dp, er_dp)` for both `eval()` and `train()`.
+  2. `triton_core_dendrite_soma_step`: 1-launch SRAM-fused branch dual-receptor modulation +
+     unit-slope hybrid NMDA/dCaAP (`tanh(u)` + `u/(1+u^4)`) + branch reduction + soma recurrent
+     modulation + membrane integration + smooth Carandini-Heeger shunting + masked rollback.
+  3. `TripartiteGraphSequenceRunner`: static-buffer chunked `torch.cuda.CUDAGraph` replay engine
+     for `TripartiteRecurrentNet.learn_sequence()` and `forward_sequence()` (zero mutation during
+     capture via `valid_mask_f = 0`, pointer-keyed cache preventing stale-pointer bugs).
 
 Strictly adheres to the TDAN AST ML Blacklist AND AST Zero-Magic-Number Guardrail.
 """
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 
@@ -276,3 +281,495 @@ def triton_core_astrocyte_step(
         TRACK_TRACES=bool(track_traces),
         HAS_MASK=bool(has_mask),
     )
+
+
+if TRITON_AVAILABLE:
+
+    @triton.jit
+    def _core_dendrite_soma_step_kernel(
+        a_syn_ptr,
+        rec_raw_ptr,
+        b_branch_ptr,
+        b_soma_ptr,
+        theta_alpha_ptr,
+        mm_ptr,
+        ca_ptr,
+        ref_ptr,
+        g_c_ptr,
+        g_r_ptr,
+        b_c_ptr,
+        b_r_ptr,
+        g_rec_c_ptr,
+        g_rec_r_ptr,
+        t_idx_ptr,
+        st_idx_ptr,
+        v_soma_ptr,
+        h_prev_ptr,
+        e_alpha_ptr,
+        mask_ptr,
+        v_cand_out_ptr,
+        s_norm_out_ptr,
+        d_prime_out_ptr,
+        log_g_out_ptr,
+        gain_out_ptr,
+        c_br_out_ptr,
+        r_br_out_ptr,
+        c_sm_out_ptr,
+        r_sm_out_ptr,
+        log_rec_out_ptr,
+        g_rec_out_ptr,
+        inv_sqrt_f,
+        inv_sqrt_h,
+        inv_sqrt_k,
+        inv_h_float,
+        H,
+        A,
+        K: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        USE_ASTRO: tl.constexpr,
+        POINT_NEURON: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        SAVE_CACHE: tl.constexpr,
+    ):
+        """1-launch SRAM-fused branch modulation + hybrid NMDA/dCaAP + soma integration + Carandini-Heeger shunting."""
+        b = tl.program_id(0)
+        h_offs = tl.arange(0, BLOCK_H)
+        h_mask = h_offs < H
+        bh_offs = b * H + h_offs
+
+        d_sum = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        for k in tl.static_range(K):
+            hk_offs = h_offs * K + k
+            bhk_offs = bh_offs * K + k
+            a_s = tl.load(a_syn_ptr + bhk_offs, mask=h_mask, other=0.0).to(tl.float32)
+            b_br = tl.load(b_branch_ptr + hk_offs, mask=h_mask, other=0.0).to(tl.float32) * inv_sqrt_f
+
+            if USE_ASTRO:
+                ti = tl.load(t_idx_ptr + hk_offs, mask=h_mask, other=0)
+                cb = tl.load(ca_ptr + b * A + ti, mask=h_mask, other=0.0).to(tl.float32)
+                rb = tl.load(ref_ptr + b * A + ti, mask=h_mask, other=0.0).to(tl.float32)
+                gc = tl.load(g_c_ptr + hk_offs, mask=h_mask, other=0.0).to(tl.float32)
+                gr = tl.load(g_r_ptr + hk_offs, mask=h_mask, other=0.0).to(tl.float32)
+                bc = tl.load(b_c_ptr + hk_offs, mask=h_mask, other=0.0).to(tl.float32)
+                br = tl.load(b_r_ptr + hk_offs, mask=h_mask, other=0.0).to(tl.float32)
+                lg = tl_libdevice.tanh(gc * cb + gr * rb)
+                gn = tl.exp(lg)
+                u = gn * a_s + b_br + bc * cb + br * rb
+                if SAVE_CACHE:
+                    tl.store(c_br_out_ptr + bhk_offs, cb, mask=h_mask)
+                    tl.store(r_br_out_ptr + bhk_offs, rb, mask=h_mask)
+                    tl.store(log_g_out_ptr + bhk_offs, lg, mask=h_mask)
+                    tl.store(gain_out_ptr + bhk_offs, gn, mask=h_mask)
+            else:
+                u = a_s + b_br
+
+            th_u = tl_libdevice.tanh(u)
+            if POINT_NEURON:
+                d_act = th_u
+                dp = 1.0 - th_u * th_u
+            else:
+                u2 = u * u
+                u4 = u2 * u2
+                inv_d = 1.0 / (1.0 + u4)
+                d_res = u * inv_d
+                dp_res = (1.0 - 3.0 * u4) * (inv_d * inv_d)
+                mm_k = tl.load(mm_ptr + k).to(tl.float32)
+                d_act = mm_k * th_u + (1.0 - mm_k) * d_res
+                dp = mm_k * (1.0 - th_u * th_u) + (1.0 - mm_k) * dp_res
+
+            if SAVE_CACHE:
+                tl.store(d_prime_out_ptr + bhk_offs, dp, mask=h_mask)
+            d_sum = d_sum + d_act
+
+        rec_r = tl.load(rec_raw_ptr + bh_offs, mask=h_mask, other=0.0).to(tl.float32)
+        bsm = tl.load(b_soma_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32) * inv_sqrt_h
+        if USE_ASTRO:
+            sti = tl.load(st_idx_ptr + h_offs, mask=h_mask, other=0)
+            cs = tl.load(ca_ptr + b * A + sti, mask=h_mask, other=0.0).to(tl.float32)
+            rs = tl.load(ref_ptr + b * A + sti, mask=h_mask, other=0.0).to(tl.float32)
+            grc = tl.load(g_rec_c_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+            grr = tl.load(g_rec_r_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+            lrec = tl_libdevice.tanh(grc * cs + grr * rs)
+            grec = tl.exp(lrec)
+            if SAVE_CACHE:
+                tl.store(c_sm_out_ptr + bh_offs, cs, mask=h_mask)
+                tl.store(r_sm_out_ptr + bh_offs, rs, mask=h_mask)
+                tl.store(log_rec_out_ptr + bh_offs, lrec, mask=h_mask)
+                tl.store(g_rec_out_ptr + bh_offs, grec, mask=h_mask)
+        else:
+            grec = tl.zeros((BLOCK_H,), dtype=tl.float32) + 1.0
+
+        u_soma = d_sum * inv_sqrt_k + grec * rec_r + bsm
+        al = tl.sigmoid(tl.load(theta_alpha_ptr + h_offs, mask=h_mask, other=0.0).to(tl.float32))
+        v_p = tl.load(v_soma_ptr + bh_offs, mask=h_mask, other=0.0).to(tl.float32)
+        h_p = tl.load(h_prev_ptr + bh_offs, mask=h_mask, other=0.0).to(tl.float32)
+        ea_p = tl.load(e_alpha_ptr + bh_offs, mask=h_mask, other=0.0).to(tl.float32)
+
+        v_cand = al * v_p + (1.0 - al) * u_soma
+        ea_cand = al * ea_p + (v_p - u_soma)
+
+        v2_sum = tl.sum(tl.where(h_mask, v_cand * v_cand, 0.0), axis=0)
+        s_norm = tl.sqrt(1.0 + v2_sum * inv_h_float)
+        h_cand = v_cand / s_norm
+
+        if HAS_MASK:
+            m_b = tl.load(mask_ptr + b).to(tl.float32)
+            v_n = m_b * v_cand + (1.0 - m_b) * v_p
+            h_n = m_b * h_cand + (1.0 - m_b) * h_p
+            ea_n = m_b * ea_cand + (1.0 - m_b) * ea_p
+        else:
+            v_n = v_cand
+            h_n = h_cand
+            ea_n = ea_cand
+
+        tl.store(v_soma_ptr + bh_offs, v_n, mask=h_mask)
+        tl.store(h_prev_ptr + bh_offs, h_n, mask=h_mask)
+        tl.store(e_alpha_ptr + bh_offs, ea_n, mask=h_mask)
+
+        if SAVE_CACHE:
+            tl.store(v_cand_out_ptr + bh_offs, v_cand, mask=h_mask)
+            tl.store(s_norm_out_ptr + b, s_norm)
+
+
+def triton_core_dendrite_soma_step(
+    a_syn: torch.Tensor,
+    rec_raw: torch.Tensor,
+    b_branch: torch.Tensor,
+    b_soma: torch.Tensor,
+    theta_alpha: torch.Tensor,
+    monotone_mask: torch.Tensor,
+    ca: torch.Tensor,
+    ref: torch.Tensor,
+    g_c: torch.Tensor,
+    g_r: torch.Tensor,
+    b_c: torch.Tensor,
+    b_r: torch.Tensor,
+    g_rec_c: torch.Tensor,
+    g_rec_r: torch.Tensor,
+    territory_idx: torch.Tensor,
+    soma_territory_idx: torch.Tensor,
+    v_soma: torch.Tensor,
+    h_prev: torch.Tensor,
+    e_alpha: torch.Tensor,
+    *,
+    inv_sqrt_f: float,
+    inv_sqrt_h: float,
+    inv_sqrt_k: float,
+    use_astro: bool,
+    point_neuron_control: bool,
+    save_cache: bool,
+    valid_mask_f: Optional[torch.Tensor] = None,
+) -> Dict[str, torch.Tensor]:
+    """In-place 1-launch SRAM-fused Triton dendrite+soma+shunting step returning training cache tensors."""
+    if not TRITON_AVAILABLE:
+        raise RuntimeError("Triton is not available")
+    a_syn_c = a_syn.contiguous()
+    rec_c = rec_raw.contiguous()
+    bsz, n_hid, n_br = int(a_syn_c.shape[0]), int(a_syn_c.shape[1]), int(a_syn_c.shape[2])
+    if n_hid > 1024 or n_br > 8:
+        raise ValueError(f"triton_core_dendrite_soma_step supports H<=1024, K<=8; got H={n_hid}, K={n_br}")
+    if not (v_soma.is_contiguous() and h_prev.is_contiguous() and e_alpha.is_contiguous()):
+        raise ValueError("v_soma, h_prev, and e_alpha must be contiguous for in-place Triton update")
+
+    block_h = max(32, 1 << (n_hid - 1).bit_length())
+    has_mask = valid_mask_f is not None
+    mask_c = (
+        valid_mask_f.to(device=a_syn_c.device, dtype=torch.float32).contiguous()
+        if valid_mask_f is not None
+        else rec_c
+    )
+    n_astro = int(ca.shape[1]) if use_astro else 1
+
+    if save_cache:
+        v_cand_out = torch.empty((bsz, n_hid), device=a_syn_c.device, dtype=torch.float32)
+        s_norm_out = torch.empty((bsz, 1), device=a_syn_c.device, dtype=torch.float32)
+        d_prime_out = torch.empty((bsz, n_hid, n_br), device=a_syn_c.device, dtype=torch.float32)
+        if use_astro:
+            log_g_out = torch.empty((bsz, n_hid, n_br), device=a_syn_c.device, dtype=torch.float32)
+            gain_out = torch.empty((bsz, n_hid, n_br), device=a_syn_c.device, dtype=torch.float32)
+            c_br_out = torch.empty((bsz, n_hid, n_br), device=a_syn_c.device, dtype=torch.float32)
+            r_br_out = torch.empty((bsz, n_hid, n_br), device=a_syn_c.device, dtype=torch.float32)
+            c_sm_out = torch.empty((bsz, n_hid), device=a_syn_c.device, dtype=torch.float32)
+            r_sm_out = torch.empty((bsz, n_hid), device=a_syn_c.device, dtype=torch.float32)
+            log_rec_out = torch.empty((bsz, n_hid), device=a_syn_c.device, dtype=torch.float32)
+            g_rec_out = torch.empty((bsz, n_hid), device=a_syn_c.device, dtype=torch.float32)
+        else:
+            log_g_out = torch.zeros((bsz, n_hid, n_br), device=a_syn_c.device, dtype=torch.float32)
+            gain_out = torch.ones((bsz, n_hid, n_br), device=a_syn_c.device, dtype=torch.float32)
+            c_br_out = torch.zeros((bsz, n_hid, n_br), device=a_syn_c.device, dtype=torch.float32)
+            r_br_out = torch.zeros((bsz, n_hid, n_br), device=a_syn_c.device, dtype=torch.float32)
+            c_sm_out = torch.zeros((bsz, n_hid), device=a_syn_c.device, dtype=torch.float32)
+            r_sm_out = torch.zeros((bsz, n_hid), device=a_syn_c.device, dtype=torch.float32)
+            log_rec_out = torch.zeros((bsz, n_hid), device=a_syn_c.device, dtype=torch.float32)
+            g_rec_out = torch.ones((bsz, n_hid), device=a_syn_c.device, dtype=torch.float32)
+    else:
+        v_cand_out = rec_c
+        s_norm_out = rec_c
+        d_prime_out = a_syn_c
+        log_g_out = a_syn_c
+        gain_out = a_syn_c
+        c_br_out = a_syn_c
+        r_br_out = a_syn_c
+        c_sm_out = rec_c
+        r_sm_out = rec_c
+        log_rec_out = rec_c
+        g_rec_out = rec_c
+
+    _core_dendrite_soma_step_kernel[(bsz,)](
+        a_syn_c,
+        rec_c,
+        b_branch.contiguous(),
+        b_soma.contiguous(),
+        theta_alpha.contiguous(),
+        monotone_mask.reshape(-1).contiguous(),
+        ca.contiguous(),
+        ref.contiguous(),
+        g_c.contiguous(),
+        g_r.contiguous(),
+        b_c.contiguous(),
+        b_r.contiguous(),
+        g_rec_c.contiguous(),
+        g_rec_r.contiguous(),
+        territory_idx.contiguous(),
+        soma_territory_idx.contiguous(),
+        v_soma,
+        h_prev,
+        e_alpha,
+        mask_c,
+        v_cand_out,
+        s_norm_out,
+        d_prime_out,
+        log_g_out,
+        gain_out,
+        c_br_out,
+        r_br_out,
+        c_sm_out,
+        r_sm_out,
+        log_rec_out,
+        g_rec_out,
+        float(inv_sqrt_f),
+        float(inv_sqrt_h),
+        float(inv_sqrt_k),
+        1.0 / float(n_hid),
+        n_hid,
+        n_astro,
+        K=n_br,
+        BLOCK_H=block_h,
+        USE_ASTRO=bool(use_astro),
+        POINT_NEURON=bool(point_neuron_control),
+        HAS_MASK=bool(has_mask),
+        SAVE_CACHE=bool(save_cache),
+    )
+
+    if not save_cache:
+        return {}
+    return {
+        "c_br": c_br_out,
+        "r_br": r_br_out,
+        "log_g": log_g_out,
+        "gain": gain_out,
+        "d_prime": d_prime_out,
+        "c_sm": c_sm_out,
+        "r_sm": r_sm_out,
+        "log_rec": log_rec_out,
+        "g_rec": g_rec_out,
+        "v_next": v_cand_out,
+        "s_norm": s_norm_out,
+    }
+
+
+class TripartiteGraphSequenceRunner:
+    """Static-buffer chunked `torch.cuda.CUDAGraph` replay engine for `TripartiteRecurrentNet`.
+
+    Eliminates per-timestep Python/CUDA dispatch overhead across long sequences (`T=3610` CHB-MIT,
+    `T=1000` Sleep-EDF, `T=50` SHD, `T=28` pMNIST, `T=32` sCIFAR-10) while guaranteeing:
+      - ZERO weight or state mutation during warm-up and capture (`m_buf = 0` exact masking),
+      - ZERO stale-pointer bugs (cache key includes live `.data_ptr()` of every layer's `v_soma`),
+      - Exact `atol <= 1e-5` (fp32) parity against eager step-by-step execution.
+    """
+
+    def __init__(self) -> None:
+        self._cache: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        self._streams: Dict[torch.device, torch.cuda.Stream] = {}
+
+    def clear(self) -> None:
+        self._cache.clear()
+        self._streams.clear()
+
+    def _get_stream(self, dev: torch.device) -> torch.cuda.Stream:
+        if dev not in self._streams:
+            self._streams[dev] = torch.cuda.Stream(device=dev)
+        return self._streams[dev]
+
+    @staticmethod
+    def _state_ptrs(net: Any) -> Tuple[int, ...]:
+        ptrs = [int(net.W_out.data_ptr())]
+        for lyr in net.layers:
+            ptrs.extend(
+                (
+                    int(lyr.v_soma.data_ptr()),
+                    int(lyr.h_prev.data_ptr()),
+                    int(lyr.e_alpha.data_ptr()),
+                    int(lyr.x_filt_c.data_ptr()),
+                    int(lyr.h_filt_c.data_ptr()),
+                )
+            )
+            if lyr.astrocyte is not None:
+                ptrs.extend(
+                    (
+                        int(lyr.astrocyte.ca.data_ptr()),
+                        int(lyr.astrocyte.ref.data_ptr()),
+                        int(lyr.astrocyte.ec_dp.data_ptr()),
+                        int(lyr.astrocyte.er_dp.data_ptr()),
+                    )
+                )
+        return tuple(ptrs)
+
+    @torch.no_grad()
+    def learn_sequence(
+        self,
+        net: Any,
+        x_seq: torch.Tensor,
+        y_oh_seq: torch.Tensor,
+        valid_mask_seq: Optional[torch.Tensor] = None,
+        sample_weight_seq: Optional[torch.Tensor] = None,
+        chunk_size: int = 16,
+    ) -> None:
+        bsz, t_len, d_in = int(x_seq.shape[0]), int(x_seq.shape[1]), int(x_seq.shape[2])
+        dev, dtp = x_seq.device, x_seq.dtype
+        c_len = min(int(chunk_size), t_len)
+        if net.layers[0].v_soma.shape[0] != bsz or net.layers[0].v_soma.device != dev or net.layers[0].v_soma.dtype != dtp:
+            net.reset_state(bsz, dev, dtp)
+
+        key = ("learn", bool(net.training), bsz, c_len, d_in, int(net.d_out), dev, dtp)
+        cur_ptrs = self._state_ptrs(net)
+        entry = self._cache.get(key)
+        if entry is None or entry["state_ptrs"] != cur_ptrs:
+            if key in self._cache:
+                del self._cache[key]
+            x_buf = torch.zeros((c_len, bsz, d_in), device=dev, dtype=dtp)
+            y_buf = torch.zeros((c_len, bsz, int(net.d_out)), device=dev, dtype=dtp)
+            m_buf = torch.zeros((c_len, bsz), device=dev, dtype=dtp)
+            sw_buf = torch.ones((c_len, bsz), device=dev, dtype=dtp)
+            cap_stream = self._get_stream(dev)
+            cap_stream.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(cap_stream):
+                for _ in range(2):
+                    for k in range(c_len):
+                        net.learn_step(x_buf[k], y_buf[k], valid_mask_f=m_buf[k], sample_weight=sw_buf[k])
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=cap_stream):
+                for k in range(c_len):
+                    net.learn_step(x_buf[k], y_buf[k], valid_mask_f=m_buf[k], sample_weight=sw_buf[k])
+            torch.cuda.current_stream(dev).wait_stream(cap_stream)
+            entry = {
+                "state_ptrs": cur_ptrs,
+                "graph": graph,
+                "x_buf": x_buf,
+                "y_buf": y_buf,
+                "m_buf": m_buf,
+                "sw_buf": sw_buf,
+            }
+            self._cache[key] = entry
+
+        graph = entry["graph"]
+        x_buf = entry["x_buf"]
+        y_buf = entry["y_buf"]
+        m_buf = entry["m_buf"]
+        sw_buf = entry["sw_buf"]
+
+        y_is_2d = y_oh_seq.ndim == 2
+        if y_is_2d:
+            y_buf.copy_(y_oh_seq.unsqueeze(0).expand(c_len, bsz, int(net.d_out)))
+
+        for t0 in range(0, t_len, c_len):
+            t1 = min(t_len, t0 + c_len)
+            n_step = t1 - t0
+            x_buf[:n_step].copy_(x_seq[:, t0:t1, :].transpose(0, 1))
+            if not y_is_2d:
+                y_buf[:n_step].copy_(y_oh_seq[:, t0:t1, :].transpose(0, 1))
+            if valid_mask_seq is not None:
+                m_buf[:n_step].copy_(valid_mask_seq[:, t0:t1].transpose(0, 1))
+            else:
+                m_buf[:n_step].fill_(1.0)
+            if n_step < c_len:
+                m_buf[n_step:].zero_()
+            if sample_weight_seq is not None:
+                sw_buf[:n_step].copy_(sample_weight_seq[:, t0:t1].transpose(0, 1))
+            else:
+                sw_buf[:n_step].fill_(1.0)
+            graph.replay()
+
+    @torch.no_grad()
+    def forward_sequence(
+        self,
+        net: Any,
+        x_seq: torch.Tensor,
+        freeze_astro: bool = False,
+        valid_mask_seq: Optional[torch.Tensor] = None,
+        chunk_size: int = 16,
+    ) -> torch.Tensor:
+        bsz, t_len, d_in = int(x_seq.shape[0]), int(x_seq.shape[1]), int(x_seq.shape[2])
+        dev, dtp = x_seq.device, x_seq.dtype
+        c_len = min(int(chunk_size), t_len)
+        if net.layers[0].v_soma.shape[0] != bsz or net.layers[0].v_soma.device != dev or net.layers[0].v_soma.dtype != dtp:
+            net.reset_state(bsz, dev, dtp)
+
+        key = (
+            "fwd",
+            bool(net.training),
+            bool(freeze_astro),
+            bsz,
+            c_len,
+            d_in,
+            int(net.d_out),
+            dev,
+            dtp,
+        )
+        cur_ptrs = self._state_ptrs(net)
+        entry = self._cache.get(key)
+        if entry is None or entry["state_ptrs"] != cur_ptrs:
+            if key in self._cache:
+                del self._cache[key]
+            x_buf = torch.zeros((c_len, bsz, d_in), device=dev, dtype=dtp)
+            m_buf = torch.zeros((c_len, bsz), device=dev, dtype=dtp)
+            out_buf = torch.zeros((c_len, bsz, int(net.d_out)), device=dev, dtype=dtp)
+            cap_stream = self._get_stream(dev)
+            cap_stream.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(cap_stream):
+                for _ in range(2):
+                    for k in range(c_len):
+                        p_k, _ = net.forward_step(
+                            x_buf[k], freeze_astro=freeze_astro, valid_mask_f=m_buf[k], save_cache=False
+                        )
+                        out_buf[k].copy_(p_k)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=cap_stream):
+                for k in range(c_len):
+                    p_k, _ = net.forward_step(
+                        x_buf[k], freeze_astro=freeze_astro, valid_mask_f=m_buf[k], save_cache=False
+                    )
+                    out_buf[k].copy_(p_k)
+            torch.cuda.current_stream(dev).wait_stream(cap_stream)
+            entry = {"state_ptrs": cur_ptrs, "graph": graph, "x_buf": x_buf, "m_buf": m_buf, "out_buf": out_buf}
+            self._cache[key] = entry
+
+        graph = entry["graph"]
+        x_buf = entry["x_buf"]
+        m_buf = entry["m_buf"]
+        out_buf = entry["out_buf"]
+
+        probs_out = torch.empty((bsz, t_len, int(net.d_out)), device=dev, dtype=dtp)
+        for t0 in range(0, t_len, c_len):
+            t1 = min(t_len, t0 + c_len)
+            n_step = t1 - t0
+            x_buf[:n_step].copy_(x_seq[:, t0:t1, :].transpose(0, 1))
+            if valid_mask_seq is not None:
+                m_buf[:n_step].copy_(valid_mask_seq[:, t0:t1].transpose(0, 1))
+            else:
+                m_buf[:n_step].fill_(1.0)
+            if n_step < c_len:
+                m_buf[n_step:].zero_()
+            graph.replay()
+            probs_out[:, t0:t1, :].copy_(out_buf[:n_step].transpose(0, 1))
+        return probs_out

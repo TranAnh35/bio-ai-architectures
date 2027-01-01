@@ -48,7 +48,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .triton_kernels import can_use_triton_for, triton_core_astrocyte_step
+from .triton_kernels import (
+    TripartiteGraphSequenceRunner,
+    can_use_triton_for,
+    triton_core_astrocyte_step,
+    triton_core_dendrite_soma_step,
+)
 
 
 def _inv_softplus(val: float) -> float:
@@ -569,13 +574,25 @@ class TripartiteRecurrentLayer(nn.Module):
         device: Optional[torch.device] = None,
         dtype: Optional[torch.dtype] = None,
     ) -> None:
-        dev = self.W_in.device if device is None else device
+        ref_dev = self.W_in.device
+        dev = (
+            ref_dev
+            if device is None
+            else (ref_dev if (device.type == ref_dev.type and device.index is None) else device)
+        )
         dtp = self.W_in.dtype if dtype is None else dtype
-        self.v_soma = torch.zeros((batch_size, self.d_hidden), device=dev, dtype=dtp)
-        self.h_prev = torch.zeros((batch_size, self.d_hidden), device=dev, dtype=dtp)
-        self.e_alpha = torch.zeros((batch_size, self.d_hidden), device=dev, dtype=dtp)
-        self.x_filt_c = torch.zeros((self.n_cohorts, batch_size, self.d_in), device=dev, dtype=dtp)
-        self.h_filt_c = torch.zeros((self.n_cohorts, batch_size, self.d_hidden), device=dev, dtype=dtp)
+        if self.v_soma.shape == (batch_size, self.d_hidden) and self.v_soma.device == dev and self.v_soma.dtype == dtp:
+            self.v_soma.zero_()
+            self.h_prev.zero_()
+            self.e_alpha.zero_()
+            self.x_filt_c.zero_()
+            self.h_filt_c.zero_()
+        else:
+            self.v_soma = torch.zeros((batch_size, self.d_hidden), device=dev, dtype=dtp)
+            self.h_prev = torch.zeros((batch_size, self.d_hidden), device=dev, dtype=dtp)
+            self.e_alpha = torch.zeros((batch_size, self.d_hidden), device=dev, dtype=dtp)
+            self.x_filt_c = torch.zeros((self.n_cohorts, batch_size, self.d_in), device=dev, dtype=dtp)
+            self.h_filt_c = torch.zeros((self.n_cohorts, batch_size, self.d_hidden), device=dev, dtype=dtp)
         if self.astrocyte is not None:
             self.astrocyte.reset_state(batch_size=batch_size, device=dev, dtype=dtp)
 
@@ -586,6 +603,8 @@ class TripartiteRecurrentLayer(nn.Module):
         freeze_astro: bool = False,
         valid_mask_f: Optional[torch.Tensor] = None,
         ext_drive: Optional[torch.Tensor] = None,
+        save_cache: bool = True,
+        use_triton: bool = True,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         bsz = int(x.shape[0])
         if self.v_soma.shape[0] != bsz or self.v_soma.device != x.device or self.v_soma.dtype != x.dtype:
@@ -605,72 +624,10 @@ class TripartiteRecurrentLayer(nn.Module):
                     x_b = x[:, self.branch_idx[lo:hi]]
                     a_syn[:, lo:hi, :] = (x_b * self.W_in[lo:hi].unsqueeze(0)).sum(dim=-1) * self.inv_sqrt_f
 
-        b_br_scaled = self.b_branch.unsqueeze(0) * self.inv_sqrt_f
-        if self.use_astro and self.astrocyte is not None:
-            c_a = self.astrocyte.ca
-            r_a = self.astrocyte.ref
-            c_br = c_a[:, self.territory_idx]
-            r_br = r_a[:, self.territory_idx]
-            log_g = torch.tanh(self.g_c.unsqueeze(0) * c_br + self.g_r.unsqueeze(0) * r_br)
-            gain = torch.exp(log_g)
-            u = gain * a_syn + b_br_scaled + self.b_c.unsqueeze(0) * c_br + self.b_r.unsqueeze(0) * r_br
-
-            c_sm = c_a[:, self.soma_territory_idx]
-            r_sm = r_a[:, self.soma_territory_idx]
-            log_rec = torch.tanh(self.g_rec_c.unsqueeze(0) * c_sm + self.g_rec_r.unsqueeze(0) * r_sm)
-            g_rec = torch.exp(log_rec)
-            ec_dp_snap = self.astrocyte.ec_dp.clone()
-            er_dp_snap = self.astrocyte.er_dp.clone()
-        else:
-            c_br = torch.zeros_like(a_syn)
-            r_br = torch.zeros_like(a_syn)
-            log_g = torch.zeros_like(a_syn)
-            gain = torch.ones_like(a_syn)
-            u = a_syn + b_br_scaled
-            c_sm = torch.zeros((bsz, self.d_hidden), device=x.device, dtype=x.dtype)
-            r_sm = torch.zeros_like(c_sm)
-            log_rec = torch.zeros_like(c_sm)
-            g_rec = torch.ones_like(c_sm)
-            ec_dp_snap = torch.zeros((1, bsz, 1), device=x.device, dtype=x.dtype)
-            er_dp_snap = torch.zeros((1, bsz, 1), device=x.device, dtype=x.dtype)
-
-        th_u = torch.tanh(u)
-        if self.point_neuron_control:
-            d_act = th_u
-            d_prime = 1.0 - th_u * th_u
-        else:
-            # Canonical unit-slope hybrid NMDA tanh(u) + resonant dCaAP u / (1 + u^4)
-            u2 = u * u
-            u4 = u2 * u2
-            inv_d = 1.0 / (1.0 + u4)
-            d_res = u * inv_d
-            dp_res = (1.0 - 3.0 * u4) * (inv_d * inv_d)
-            mm = self.monotone_mask.to(dtype=u.dtype)
-            d_act = mm * th_u + (1.0 - mm) * d_res
-            d_prime = mm * (1.0 - th_u * th_u) + (1.0 - mm) * dp_res
-
         rec_raw = torch.matmul(self.h_prev, self.W_rec.transpose(0, 1)) * self.inv_sqrt_h
-        u_soma = d_act.sum(dim=-1) * self.inv_sqrt_k + g_rec * rec_raw + self.b_soma.unsqueeze(0) * self.inv_sqrt_h
-
         alpha = torch.sigmoid(self.theta_alpha.to(dtype=x.dtype)).unsqueeze(0)
-        v_prev = self.v_soma
-        v_cand = alpha * v_prev + (1.0 - alpha) * u_soma
-        e_alpha_cand = alpha * self.e_alpha + (v_prev - u_soma)
 
-        # Smooth canonical Carandini-Heeger E/I shunting (0 magic constants)
-        s_norm = torch.sqrt(1.0 + (v_cand * v_cand).mean(dim=-1, keepdim=True))
-        h_cand = v_cand / s_norm
-
-        if valid_mask_f is not None:
-            m_col = valid_mask_f.to(device=x.device, dtype=x.dtype).unsqueeze(-1)
-            v_next = m_col * v_cand + (1.0 - m_col) * v_prev
-            h_next = m_col * h_cand + (1.0 - m_col) * self.h_prev
-            self.e_alpha.copy_(m_col * e_alpha_cand + (1.0 - m_col) * self.e_alpha)
-        else:
-            v_next = v_cand
-            h_next = h_cand
-            self.e_alpha.copy_(e_alpha_cand)
-
+        # Update filtered pre-synaptic cohort traces BEFORE mutating self.h_prev in-place
         for c_i, (lo, hi) in enumerate(self.cohort_bounds):
             if hi > lo:
                 a_c = alpha[0, lo:hi].mean()
@@ -682,6 +639,147 @@ class TripartiteRecurrentLayer(nn.Module):
                 else:
                     self.x_filt_c[c_i].lerp_(x, one_minus_a)
                     self.h_filt_c[c_i].lerp_(self.h_prev, one_minus_a)
+
+        if save_cache:
+            if self.use_astro and self.astrocyte is not None:
+                ec_dp_snap = self.astrocyte.ec_dp.clone()
+                er_dp_snap = self.astrocyte.er_dp.clone()
+            else:
+                ec_dp_snap = torch.zeros((1, bsz, 1), device=x.device, dtype=x.dtype)
+                er_dp_snap = torch.zeros((1, bsz, 1), device=x.device, dtype=x.dtype)
+        else:
+            ec_dp_snap = torch.empty((0,), device=x.device, dtype=x.dtype)
+            er_dp_snap = ec_dp_snap
+
+        if can_use_triton_for(x, use_triton) and self.d_hidden <= 1024 and self.num_branches <= 8:
+            ca_t = self.astrocyte.ca if (self.use_astro and self.astrocyte is not None) else rec_raw
+            ref_t = self.astrocyte.ref if (self.use_astro and self.astrocyte is not None) else rec_raw
+            tri_cache = triton_core_dendrite_soma_step(
+                a_syn,
+                rec_raw,
+                self.b_branch,
+                self.b_soma,
+                self.theta_alpha,
+                self.monotone_mask,
+                ca_t,
+                ref_t,
+                self.g_c,
+                self.g_r,
+                self.b_c,
+                self.b_r,
+                self.g_rec_c,
+                self.g_rec_r,
+                self.territory_idx,
+                self.soma_territory_idx,
+                self.v_soma,
+                self.h_prev,
+                self.e_alpha,
+                inv_sqrt_f=self.inv_sqrt_f,
+                inv_sqrt_h=self.inv_sqrt_h,
+                inv_sqrt_k=self.inv_sqrt_k,
+                use_astro=(self.use_astro and self.astrocyte is not None),
+                point_neuron_control=self.point_neuron_control,
+                save_cache=save_cache,
+                valid_mask_f=valid_mask_f,
+            )
+            h_next = self.h_prev
+            if save_cache:
+                cache = {
+                    "a_syn": a_syn,
+                    "rec_raw": rec_raw,
+                    "alpha": alpha,
+                    "h_next": h_next,
+                    "ec_dp_snap": ec_dp_snap,
+                    "er_dp_snap": er_dp_snap,
+                    **tri_cache,
+                }
+            else:
+                cache = {}
+        else:
+            b_br_scaled = self.b_branch.unsqueeze(0) * self.inv_sqrt_f
+            if self.use_astro and self.astrocyte is not None:
+                c_a = self.astrocyte.ca
+                r_a = self.astrocyte.ref
+                c_br = c_a[:, self.territory_idx]
+                r_br = r_a[:, self.territory_idx]
+                log_g = torch.tanh(self.g_c.unsqueeze(0) * c_br + self.g_r.unsqueeze(0) * r_br)
+                gain = torch.exp(log_g)
+                u = gain * a_syn + b_br_scaled + self.b_c.unsqueeze(0) * c_br + self.b_r.unsqueeze(0) * r_br
+
+                c_sm = c_a[:, self.soma_territory_idx]
+                r_sm = r_a[:, self.soma_territory_idx]
+                log_rec = torch.tanh(self.g_rec_c.unsqueeze(0) * c_sm + self.g_rec_r.unsqueeze(0) * r_sm)
+                g_rec = torch.exp(log_rec)
+            else:
+                c_br = torch.zeros_like(a_syn)
+                r_br = torch.zeros_like(a_syn)
+                log_g = torch.zeros_like(a_syn)
+                gain = torch.ones_like(a_syn)
+                u = a_syn + b_br_scaled
+                c_sm = torch.zeros((bsz, self.d_hidden), device=x.device, dtype=x.dtype)
+                r_sm = torch.zeros_like(c_sm)
+                log_rec = torch.zeros_like(c_sm)
+                g_rec = torch.ones_like(c_sm)
+
+            th_u = torch.tanh(u)
+            if self.point_neuron_control:
+                d_act = th_u
+                d_prime = 1.0 - th_u * th_u
+            else:
+                # Canonical unit-slope hybrid NMDA tanh(u) + resonant dCaAP u / (1 + u^4)
+                u2 = u * u
+                u4 = u2 * u2
+                inv_d = 1.0 / (1.0 + u4)
+                d_res = u * inv_d
+                dp_res = (1.0 - 3.0 * u4) * (inv_d * inv_d)
+                mm = self.monotone_mask.to(dtype=u.dtype)
+                d_act = mm * th_u + (1.0 - mm) * d_res
+                d_prime = mm * (1.0 - th_u * th_u) + (1.0 - mm) * dp_res
+
+            u_soma = d_act.sum(dim=-1) * self.inv_sqrt_k + g_rec * rec_raw + self.b_soma.unsqueeze(0) * self.inv_sqrt_h
+
+            v_prev = self.v_soma
+            v_cand = alpha * v_prev + (1.0 - alpha) * u_soma
+            e_alpha_cand = alpha * self.e_alpha + (v_prev - u_soma)
+
+            # Smooth canonical Carandini-Heeger E/I shunting (0 magic constants)
+            s_norm = torch.sqrt(1.0 + (v_cand * v_cand).mean(dim=-1, keepdim=True))
+            h_cand = v_cand / s_norm
+
+            if valid_mask_f is not None:
+                m_col = valid_mask_f.to(device=x.device, dtype=x.dtype).unsqueeze(-1)
+                self.v_soma.copy_(m_col * v_cand + (1.0 - m_col) * v_prev)
+                self.h_prev.copy_(m_col * h_cand + (1.0 - m_col) * self.h_prev)
+                self.e_alpha.copy_(m_col * e_alpha_cand + (1.0 - m_col) * self.e_alpha)
+            else:
+                self.v_soma.copy_(v_cand)
+                self.h_prev.copy_(h_cand)
+                self.e_alpha.copy_(e_alpha_cand)
+
+            h_next = self.h_prev
+            cache = (
+                {
+                    "a_syn": a_syn,
+                    "c_br": c_br,
+                    "r_br": r_br,
+                    "log_g": log_g,
+                    "gain": gain,
+                    "d_prime": d_prime,
+                    "c_sm": c_sm,
+                    "r_sm": r_sm,
+                    "log_rec": log_rec,
+                    "g_rec": g_rec,
+                    "rec_raw": rec_raw,
+                    "alpha": alpha,
+                    "v_next": v_cand,
+                    "s_norm": s_norm,
+                    "h_next": h_next,
+                    "ec_dp_snap": ec_dp_snap,
+                    "er_dp_snap": er_dp_snap,
+                }
+                if save_cache
+                else {}
+            )
 
         if self.use_astro and self.astrocyte is not None and not freeze_astro:
             raw_drive = torch.matmul(
@@ -701,31 +799,10 @@ class TripartiteRecurrentLayer(nn.Module):
             self.astrocyte.step(
                 raw_drive,
                 valid_mask_f=valid_mask_f,
-                use_triton=True,
+                use_triton=use_triton,
                 track_traces=(self.training and self.learn_astro_params),
             )
 
-        cache = {
-            "a_syn": a_syn,
-            "c_br": c_br,
-            "r_br": r_br,
-            "log_g": log_g,
-            "gain": gain,
-            "d_prime": d_prime,
-            "c_sm": c_sm,
-            "r_sm": r_sm,
-            "log_rec": log_rec,
-            "g_rec": g_rec,
-            "rec_raw": rec_raw,
-            "alpha": alpha,
-            "v_next": v_cand,
-            "s_norm": s_norm,
-            "h_next": h_next,
-            "ec_dp_snap": ec_dp_snap,
-            "er_dp_snap": er_dp_snap,
-        }
-        self.v_soma = v_next
-        self.h_prev = h_next
         return h_next, cache
 
 
@@ -797,6 +874,10 @@ class TripartiteRecurrentNet(nn.Module):
         self.W_out = nn.Parameter(torch.randn((self.d_out, self.d_hidden), generator=gen))
         self.b_out = nn.Parameter(torch.zeros(self.d_out))
         self.register_buffer("B_out", torch.randn((self.d_out, self.d_hidden), generator=gen))
+        self._graph_runner = TripartiteGraphSequenceRunner()
+
+    def clear_graph_cache(self) -> None:
+        self._graph_runner.clear()
 
     def count_learnable_params(self) -> int:
         return int(sum(p.numel() for p in self.parameters()))
@@ -820,6 +901,8 @@ class TripartiteRecurrentNet(nn.Module):
         freeze_astro: bool = False,
         valid_mask_f: Optional[torch.Tensor] = None,
         ext_drive: Optional[torch.Tensor] = None,
+        save_cache: bool = True,
+        use_triton: bool = True,
     ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         h = x
         layer_caches: List[Dict[str, torch.Tensor]] = []
@@ -829,6 +912,8 @@ class TripartiteRecurrentNet(nn.Module):
                 freeze_astro=freeze_astro,
                 valid_mask_f=valid_mask_f,
                 ext_drive=(ext_drive if idx == 0 else None),
+                save_cache=save_cache,
+                use_triton=use_triton,
             )
             layer_caches.append(lc)
 
@@ -841,7 +926,64 @@ class TripartiteRecurrentNet(nn.Module):
             probs = q_out / q_out.sum(dim=-1, keepdim=True)
         else:
             probs = torch.tanh(v_out)
+        if not save_cache:
+            return probs, {}
         return probs, {"layers": layer_caches, "h_last": h, "v_out": v_out}
+
+    @torch.no_grad()
+    def forward_sequence(
+        self,
+        x_seq: torch.Tensor,
+        freeze_astro: bool = False,
+        valid_mask_seq: Optional[torch.Tensor] = None,
+        chunk_size: int = 16,
+        use_cuda_graph: bool = True,
+    ) -> torch.Tensor:
+        """Run full sequence `[B, T, d_in]` returning `[B, T, d_out]` via chunked CUDA Graph on CUDA."""
+        bsz, t_len = int(x_seq.shape[0]), int(x_seq.shape[1])
+        if use_cuda_graph and x_seq.is_cuda and t_len >= 4:
+            return self._graph_runner.forward_sequence(
+                self,
+                x_seq,
+                freeze_astro=freeze_astro,
+                valid_mask_seq=valid_mask_seq,
+                chunk_size=chunk_size,
+            )
+        probs_out = torch.empty((bsz, t_len, self.d_out), device=x_seq.device, dtype=x_seq.dtype)
+        for t in range(t_len):
+            m_t = valid_mask_seq[:, t] if valid_mask_seq is not None else None
+            p_t, _ = self.forward_step(x_seq[:, t, :], freeze_astro=freeze_astro, valid_mask_f=m_t, save_cache=False)
+            probs_out[:, t, :] = p_t
+        return probs_out
+
+    @torch.no_grad()
+    def learn_sequence(
+        self,
+        x_seq: torch.Tensor,
+        y_oh_seq: torch.Tensor,
+        valid_mask_seq: Optional[torch.Tensor] = None,
+        sample_weight_seq: Optional[torch.Tensor] = None,
+        chunk_size: int = 16,
+        use_cuda_graph: bool = True,
+    ) -> None:
+        """Run full local 3-factor learning sequence `[B, T, d_in]` via chunked CUDA Graph on CUDA."""
+        t_len = int(x_seq.shape[1])
+        if use_cuda_graph and x_seq.is_cuda and t_len >= 4:
+            self._graph_runner.learn_sequence(
+                self,
+                x_seq,
+                y_oh_seq,
+                valid_mask_seq=valid_mask_seq,
+                sample_weight_seq=sample_weight_seq,
+                chunk_size=chunk_size,
+            )
+            return
+        y_is_2d = y_oh_seq.ndim == 2
+        for t in range(t_len):
+            y_t = y_oh_seq if y_is_2d else y_oh_seq[:, t, :]
+            m_t = valid_mask_seq[:, t] if valid_mask_seq is not None else None
+            sw_t = sample_weight_seq[:, t] if sample_weight_seq is not None else None
+            self.learn_step(x_seq[:, t, :], y_t, valid_mask_f=m_t, sample_weight=sw_t)
 
     @torch.no_grad()
     def learn_step(
