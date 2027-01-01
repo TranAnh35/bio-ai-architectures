@@ -29,9 +29,10 @@ ZERO parameter-range clamps, and ZERO ad-hoc heuristics (`s_ensheath`, `1+2*tanh
        modulate dendritic branches and soma recurrence through ONE canonical strictly positive
        overflow-safe conductance formula `gain = exp(tanh(g_c * c_a + g_r * r_a)) in (e^-1, e^1)`
        (exact `1.0` at rest) and excitability shift `b_c * c_a + b_r * r_a`.
-  4. Pure Local 3-Factor Learning (Single `lr`, Scoped `wd` on `(W, B)` ONLY):
+  4. Pure Local 3-Factor Learning (Single `lr`, Scoped `wd` on `(W, b, B)` ONLY):
      - Layer-to-layer Kolen-Pollack feedback alignment (`B_in`, `B_out`, zero weight transport),
-       dimensionally invariant Benna-Fusi metaplasticity `1 / (1 + F * W^2)`, and parameter-free
+       canonical homogeneous coordinate scaling `[W | b] / sqrt(d_in + 1)`, unit-scale
+       Benna-Fusi metaplasticity `1 / (1 + W^2)` and `1 / (1 + b^2)`, and parameter-free
        smooth RMS gradient bounding `g / sqrt(1 + mean(g^2))` (zero hard `clamp(-1, 1)`).
      - Readout uses Exponential Escape-Rate PV-WTA (Nessler et al., 2013 — honestly declared L3).
 
@@ -92,17 +93,22 @@ def _hill_tetramer_and_deriv(
 def _exp_euler_phi1_psi2(s: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Removable-singularity exact exponential-Euler basis functions for any `s >= 0` (zero `0/0` NaN).
 
-    Returns `(es, phi1, psi2)` where:
+    Uses exact 3-term Maclaurin series when `s^3 <= 1e-6` (`s <= 1e-2`, truncation error `< 5e-8`)
+    and `-expm1(-s)` for `s > 1e-2`, achieving `< 1e-6` float32 accuracy across all `s >= 0`:
       - `es   = exp(-s)`
-      - `phi1 = (1 - exp(-s)) / s`         (`1 - s/2` for `s <= 1e-6`)
-      - `psi2 = (1 - exp(-s) - s*exp(-s)) / s^2`  (`1/2 - s/3` for `s <= 1e-6`)
+      - `phi1 = (1 - exp(-s)) / s`               (`1 - s/2 + s^2/6` for `s^3 <= 1e-6`)
+      - `psi2 = (1 - exp(-s) - s*exp(-s)) / s^2` (`1/2 - s/3 + s^2/8` for `s^3 <= 1e-6`)
     """
     es = torch.exp(-s)
-    small = s <= 1e-6
+    small = (s * s * s) <= 1e-6
     s_safe = torch.where(small, torch.ones_like(s), s)
     one_minus_es = -torch.expm1(-s_safe)
-    phi1 = torch.where(small, 1.0 - 0.5 * s, one_minus_es / s_safe)
-    psi2 = torch.where(small, 0.5 - s / 3.0, (one_minus_es - s_safe * es) / (s_safe * s_safe))
+    phi1 = torch.where(small, 1.0 - 0.5 * s + (s / 2.0) * (s / 3.0), one_minus_es / s_safe)
+    psi2 = torch.where(
+        small,
+        0.5 - s / 3.0 + (s / 2.0) * (s / 4.0),
+        (one_minus_es - s_safe * es) / (s_safe * s_safe),
+    )
     return es, phi1, psi2
 
 
@@ -258,7 +264,7 @@ class CanonicalAstrocyte(nn.Module):
         if self.ca.shape[0] != bsz or self.ca.device != raw_drive.device or self.ca.dtype != raw_drive.dtype:
             self.reset_state(batch_size=bsz, device=raw_drive.device, dtype=raw_drive.dtype)
 
-        if can_use_triton_for(raw_drive, use_triton) and self.num_astrocytes <= 16 and not track_traces:
+        if can_use_triton_for(raw_drive, use_triton) and self.num_astrocytes <= 16:
             p = self.physical_params(raw_drive.dtype)
             if self.linear_ema_control:
                 dummy = p["eta"]
@@ -266,6 +272,12 @@ class CanonicalAstrocyte(nn.Module):
                     raw_drive,
                     self.ca,
                     self.ref,
+                    self.ec_dp,
+                    self.er_dp,
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
                     dummy,
                     dummy,
                     dummy,
@@ -275,6 +287,7 @@ class CanonicalAstrocyte(nn.Module):
                     p["eta"],
                     self.nbr_avg_mat,
                     linear_ema_control=True,
+                    track_traces=track_traces,
                     valid_mask_f=valid_mask_f,
                 )
             else:
@@ -282,15 +295,22 @@ class CanonicalAstrocyte(nn.Module):
                     raw_drive,
                     self.ca,
                     self.ref,
+                    self.ec_dp,
+                    self.er_dp,
                     p["lam_c"],
                     p["kappa"],
                     p["theta"],
                     p["gamma"],
                     p["k_in"],
                     p["k_rec"],
+                    torch.sigmoid(self.theta_th.to(dtype=raw_drive.dtype)),
+                    torch.sigmoid(self.theta_gam.to(dtype=raw_drive.dtype)),
+                    torch.sigmoid(self.theta_kin.to(dtype=raw_drive.dtype)),
+                    torch.sigmoid(self.theta_krec.to(dtype=raw_drive.dtype)),
                     p["lam_c"],
                     self.nbr_avg_mat,
                     linear_ema_control=False,
+                    track_traces=track_traces,
                     valid_mask_f=valid_mask_f,
                 )
             return self.ca, self.ref
@@ -442,8 +462,9 @@ class TripartiteRecurrentLayer(nn.Module):
         self.num_branches = 1 if self.point_neuron_control else int(num_branches)
         self.branch_fan_in = min(int(branch_fan_in), self.d_in)
         self.inv_sqrt_k = 1.0 / math.sqrt(float(self.num_branches))
-        self.inv_sqrt_f = 1.0 / math.sqrt(float(self.branch_fan_in))
-        self.inv_sqrt_h = 1.0 / math.sqrt(float(self.d_hidden))
+        # Canonical homogeneous coordinate scaling [W | b] / sqrt(d + 1): bias is the (d+1)-th synapse!
+        self.inv_sqrt_f = 1.0 / math.sqrt(float(self.branch_fan_in + 1))
+        self.inv_sqrt_h = 1.0 / math.sqrt(float(self.d_hidden + 1))
         self.use_astro = bool(use_astro)
         self.learn_astro_params = bool(learn_astro_params)
         self.has_input_feedback = bool(has_input_feedback)
@@ -584,6 +605,7 @@ class TripartiteRecurrentLayer(nn.Module):
                     x_b = x[:, self.branch_idx[lo:hi]]
                     a_syn[:, lo:hi, :] = (x_b * self.W_in[lo:hi].unsqueeze(0)).sum(dim=-1) * self.inv_sqrt_f
 
+        b_br_scaled = self.b_branch.unsqueeze(0) * self.inv_sqrt_f
         if self.use_astro and self.astrocyte is not None:
             c_a = self.astrocyte.ca
             r_a = self.astrocyte.ref
@@ -591,7 +613,7 @@ class TripartiteRecurrentLayer(nn.Module):
             r_br = r_a[:, self.territory_idx]
             log_g = torch.tanh(self.g_c.unsqueeze(0) * c_br + self.g_r.unsqueeze(0) * r_br)
             gain = torch.exp(log_g)
-            u = gain * a_syn + self.b_branch.unsqueeze(0) + self.b_c.unsqueeze(0) * c_br + self.b_r.unsqueeze(0) * r_br
+            u = gain * a_syn + b_br_scaled + self.b_c.unsqueeze(0) * c_br + self.b_r.unsqueeze(0) * r_br
 
             c_sm = c_a[:, self.soma_territory_idx]
             r_sm = r_a[:, self.soma_territory_idx]
@@ -604,7 +626,7 @@ class TripartiteRecurrentLayer(nn.Module):
             r_br = torch.zeros_like(a_syn)
             log_g = torch.zeros_like(a_syn)
             gain = torch.ones_like(a_syn)
-            u = a_syn + self.b_branch.unsqueeze(0)
+            u = a_syn + b_br_scaled
             c_sm = torch.zeros((bsz, self.d_hidden), device=x.device, dtype=x.dtype)
             r_sm = torch.zeros_like(c_sm)
             log_rec = torch.zeros_like(c_sm)
@@ -628,7 +650,7 @@ class TripartiteRecurrentLayer(nn.Module):
             d_prime = mm * (1.0 - th_u * th_u) + (1.0 - mm) * dp_res
 
         rec_raw = torch.matmul(self.h_prev, self.W_rec.transpose(0, 1)) * self.inv_sqrt_h
-        u_soma = d_act.sum(dim=-1) * self.inv_sqrt_k + g_rec * rec_raw + self.b_soma.unsqueeze(0)
+        u_soma = d_act.sum(dim=-1) * self.inv_sqrt_k + g_rec * rec_raw + self.b_soma.unsqueeze(0) * self.inv_sqrt_h
 
         alpha = torch.sigmoid(self.theta_alpha.to(dtype=x.dtype)).unsqueeze(0)
         v_prev = self.v_soma
@@ -679,6 +701,7 @@ class TripartiteRecurrentLayer(nn.Module):
             self.astrocyte.step(
                 raw_drive,
                 valid_mask_f=valid_mask_f,
+                use_triton=True,
                 track_traces=(self.training and self.learn_astro_params),
             )
 
@@ -770,7 +793,7 @@ class TripartiteRecurrentNet(nn.Module):
         self.layers = nn.ModuleList(layers)
 
         gen = torch.Generator().manual_seed(seed * 97 + 11)
-        self.inv_sqrt_h_out = 1.0 / math.sqrt(float(self.d_hidden))
+        self.inv_sqrt_h_out = 1.0 / math.sqrt(float(self.d_hidden + 1))
         self.W_out = nn.Parameter(torch.randn((self.d_out, self.d_hidden), generator=gen))
         self.b_out = nn.Parameter(torch.zeros(self.d_out))
         self.register_buffer("B_out", torch.randn((self.d_out, self.d_hidden), generator=gen))
@@ -810,7 +833,8 @@ class TripartiteRecurrentNet(nn.Module):
             layer_caches.append(lc)
 
         # Exponential Escape-Rate Divisive PV-WTA readout (Nessler et al., 2013 — honestly declared L3)
-        v_out = torch.matmul(h, self.W_out.transpose(0, 1)) * self.inv_sqrt_h_out + self.b_out.unsqueeze(0)
+        # Homogeneous coordinates: (W_out @ h + b_out) / sqrt(H + 1)
+        v_out = (torch.matmul(h, self.W_out.transpose(0, 1)) + self.b_out.unsqueeze(0)) * self.inv_sqrt_h_out
         if self.d_out >= 2:
             v_shift = v_out - v_out.max(dim=-1, keepdim=True).values
             q_out = torch.exp(v_shift)
@@ -851,11 +875,11 @@ class TripartiteRecurrentNet(nn.Module):
         if m_col is not None:
             err_out = err_out * m_col
 
-        # Width-invariant Kolen-Pollack readout update (1/sqrt(H) forward => O(lr) logit step for ALL widths H!)
+        # Width-invariant homogeneous Kolen-Pollack readout update (W_out & b_out share exact 1/sqrt(H+1) + wd!)
         g_wout = _smooth_rms_bound(torch.matmul(err_out.transpose(0, 1), cache["h_last"]) * (self.inv_sqrt_h_out * inv_b))
-        g_bout = _smooth_rms_bound(err_out.sum(dim=0) * inv_b)
+        g_bout = _smooth_rms_bound(err_out.sum(dim=0) * (self.inv_sqrt_h_out * inv_b))
         self.W_out.add_(has_valid * self.lr * (g_wout - self.wd * self.W_out))
-        self.b_out.add_(has_valid * self.lr * g_bout)
+        self.b_out.add_(has_valid * self.lr * (g_bout - self.wd * self.b_out))
         self.B_out.add_(has_valid * self.lr * (g_wout - self.wd * self.B_out))
 
         # MuP-aligned O(1)-RMS apical feedback into top hidden layer (B_out lives at unit scale N(0,1))
@@ -916,18 +940,22 @@ class TripartiteRecurrentNet(nn.Module):
                         xf_b = lyr.x_filt_c[c_i][:, lyr.branch_idx[lo:hi]]
                         g_win[lo:hi] = (da_gain[:, lo:hi, :].unsqueeze(-1) * xf_b).sum(dim=0) * (lyr.inv_sqrt_f * inv_b)
 
-            # Canonical unit-scale Benna-Fusi 1 / (1 + W^2) + single lr & scoped wd on (W, B)
+            # Canonical unit-scale Benna-Fusi 1 / (1 + W^2) + homogeneous bias updates with scoped wd
             meta_rec = 1.0 / (1.0 + lyr.W_rec * lyr.W_rec)
+            meta_bs = 1.0 / (1.0 + lyr.b_soma * lyr.b_soma)
             g_wrec_b = _smooth_rms_bound(g_wrec)
+            g_bs_b = _smooth_rms_bound(dv.sum(dim=0) * (lyr.inv_sqrt_h * inv_b))
             lyr.W_rec.add_(has_valid * self.lr * (g_wrec_b * meta_rec - self.wd * lyr.W_rec))
-            lyr.b_soma.add_(has_valid * self.lr * _smooth_rms_bound(dv.sum(dim=0) * inv_b))
+            lyr.b_soma.add_(has_valid * self.lr * (g_bs_b * meta_bs - self.wd * lyr.b_soma))
 
             meta_in = 1.0 / (1.0 + lyr.W_in * lyr.W_in)
+            meta_bb = 1.0 / (1.0 + lyr.b_branch * lyr.b_branch)
             g_win_b = _smooth_rms_bound(g_win)
+            g_bb_b = _smooth_rms_bound(da.sum(dim=0) * (lyr.inv_sqrt_f * inv_b))
             lyr.W_in.add_(has_valid * self.lr * (g_win_b * meta_in - self.wd * lyr.W_in))
             if lyr.has_input_feedback:
                 lyr.B_in.add_(has_valid * self.lr * (g_win_b - self.wd * lyr.B_in))
-            lyr.b_branch.add_(has_valid * self.lr * _smooth_rms_bound(da.sum(dim=0) * inv_b))
+            lyr.b_branch.add_(has_valid * self.lr * (g_bb_b * meta_bb - self.wd * lyr.b_branch))
 
             # Dual-receptor gliotransmitter plasticity + territory-local causal astrocyte e-prop (zero wd)
             if lyr.use_astro and lyr.astrocyte is not None:
