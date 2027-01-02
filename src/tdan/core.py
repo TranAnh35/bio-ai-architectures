@@ -566,11 +566,6 @@ class TripartiteRecurrentLayer(nn.Module):
         self.register_buffer(
             "h_filt_c", torch.zeros((self.n_cohorts, 1, self.d_hidden), dtype=torch.float32), persistent=False
         )
-        # Presynaptic short-term adaptation traces (Tsodyks-Markram) for predictive surprise sensing (0 magic numbers)
-        self.register_buffer(
-            "a_bar", torch.zeros((1, self.d_hidden, self.num_branches), dtype=torch.float32), persistent=False
-        )
-        self.register_buffer("m_bar", torch.zeros((1, int(num_astrocytes)), dtype=torch.float32), persistent=False)
 
     @torch.no_grad()
     def reset_state(
@@ -586,23 +581,18 @@ class TripartiteRecurrentLayer(nn.Module):
             else (ref_dev if (device.type == ref_dev.type and device.index is None) else device)
         )
         dtp = self.W_in.dtype if dtype is None else dtype
-        n_ast = int(self.m_bar.shape[-1])
         if self.v_soma.shape == (batch_size, self.d_hidden) and self.v_soma.device == dev and self.v_soma.dtype == dtp:
             self.v_soma.zero_()
             self.h_prev.zero_()
             self.e_alpha.zero_()
             self.x_filt_c.zero_()
             self.h_filt_c.zero_()
-            self.a_bar.zero_()
-            self.m_bar.zero_()
         else:
             self.v_soma = torch.zeros((batch_size, self.d_hidden), device=dev, dtype=dtp)
             self.h_prev = torch.zeros((batch_size, self.d_hidden), device=dev, dtype=dtp)
             self.e_alpha = torch.zeros((batch_size, self.d_hidden), device=dev, dtype=dtp)
             self.x_filt_c = torch.zeros((self.n_cohorts, batch_size, self.d_in), device=dev, dtype=dtp)
             self.h_filt_c = torch.zeros((self.n_cohorts, batch_size, self.d_hidden), device=dev, dtype=dtp)
-            self.a_bar = torch.zeros((batch_size, self.d_hidden, self.num_branches), device=dev, dtype=dtp)
-            self.m_bar = torch.zeros((batch_size, n_ast), device=dev, dtype=dtp)
         if self.astrocyte is not None:
             self.astrocyte.reset_state(batch_size=batch_size, device=dev, dtype=dtp)
 
@@ -792,22 +782,10 @@ class TripartiteRecurrentLayer(nn.Module):
             )
 
         if self.use_astro and self.astrocyte is not None and not freeze_astro:
-            # Presynaptic short-term adaptation & predictive surprise (0 magic numbers: territory's own k_rec / eta)
-            p_ast = self.astrocyte.physical_params(x.dtype)
-            eta_ad = p_ast["eta"] if self.astrocyte.linear_ema_control else -torch.expm1(-p_ast["k_rec"])
-            eta_br = eta_ad[self.territory_idx].unsqueeze(0)
-            innov_m = torch.matmul(
-                (a_syn - self.a_bar).abs().reshape(bsz, -1),
+            raw_drive = torch.matmul(
+                a_syn.abs().reshape(bsz, -1),
                 self.territory_avg_mat.to(device=x.device, dtype=x.dtype),
             )
-            raw_drive = torch.clamp(innov_m - self.m_bar, min=0.0)
-            if valid_mask_f is not None:
-                m_v = valid_mask_f.to(device=x.device, dtype=x.dtype)
-                self.a_bar.add_(m_v.view(bsz, 1, 1) * eta_br * (a_syn - self.a_bar))
-                self.m_bar.add_(m_v.view(bsz, 1) * eta_ad.unsqueeze(0) * (innov_m - self.m_bar))
-            else:
-                self.a_bar.add_(eta_br * (a_syn - self.a_bar))
-                self.m_bar.add_(eta_ad.unsqueeze(0) * (innov_m - self.m_bar))
             if ext_drive is not None:
                 ed = ext_drive.to(device=x.device, dtype=x.dtype)
                 if ed.ndim == 0:
@@ -1104,36 +1082,19 @@ class TripartiteRecurrentNet(nn.Module):
                         xf_b = lyr.x_filt_c[c_i][:, lyr.branch_idx[lo:hi]]
                         g_win[lo:hi] = (da_gain[:, lo:hi, :].unsqueeze(-1) * xf_b).sum(dim=0) * (lyr.inv_sqrt_f * inv_b)
 
-            # Canonical unit-scale Benna-Fusi 1 / (1 + W^2) + zero-magic tripartite plasticity gate (1 + c) / (1 + r)
-            if lyr.use_astro and lyr.astrocyte is not None:
-                if m_col is not None:
-                    c_br_m = (lc["c_br"] * m_col.unsqueeze(-1)).sum(dim=0) * inv_b
-                    r_br_m = (lc["r_br"] * m_col.unsqueeze(-1)).sum(dim=0) * inv_b
-                    c_sm_m = (lc["c_sm"] * m_col).sum(dim=0) * inv_b
-                    r_sm_m = (lc["r_sm"] * m_col).sum(dim=0) * inv_b
-                else:
-                    c_br_m = lc["c_br"].mean(dim=0)
-                    r_br_m = lc["r_br"].mean(dim=0)
-                    c_sm_m = lc["c_sm"].mean(dim=0)
-                    r_sm_m = lc["r_sm"].mean(dim=0)
-                gp_in: float | torch.Tensor = ((1.0 + c_br_m) / (1.0 + r_br_m)).unsqueeze(-1)
-                gp_rec: float | torch.Tensor = ((1.0 + c_sm_m) / (1.0 + r_sm_m)).unsqueeze(-1)
-            else:
-                gp_in = 1.0
-                gp_rec = 1.0
-
+            # Canonical unit-scale Benna-Fusi 1 / (1 + W^2) + homogeneous bias updates with scoped wd
             meta_rec = 1.0 / (1.0 + lyr.W_rec * lyr.W_rec)
             meta_bs = 1.0 / (1.0 + lyr.b_soma * lyr.b_soma)
             g_wrec_b = _smooth_rms_bound(g_wrec)
             g_bs_b = _smooth_rms_bound(dv.sum(dim=0) * (lyr.inv_sqrt_h * inv_b))
-            lyr.W_rec.add_(has_valid * self.lr * (gp_rec * g_wrec_b * meta_rec - self.wd * lyr.W_rec))
+            lyr.W_rec.add_(has_valid * self.lr * (g_wrec_b * meta_rec - self.wd * lyr.W_rec))
             lyr.b_soma.add_(has_valid * self.lr * (g_bs_b * meta_bs - self.wd * lyr.b_soma))
 
             meta_in = 1.0 / (1.0 + lyr.W_in * lyr.W_in)
             meta_bb = 1.0 / (1.0 + lyr.b_branch * lyr.b_branch)
             g_win_b = _smooth_rms_bound(g_win)
             g_bb_b = _smooth_rms_bound(da.sum(dim=0) * (lyr.inv_sqrt_f * inv_b))
-            lyr.W_in.add_(has_valid * self.lr * (gp_in * g_win_b * meta_in - self.wd * lyr.W_in))
+            lyr.W_in.add_(has_valid * self.lr * (g_win_b * meta_in - self.wd * lyr.W_in))
             if lyr.has_input_feedback:
                 lyr.B_in.add_(has_valid * self.lr * (g_win_b - self.wd * lyr.B_in))
             lyr.b_branch.add_(has_valid * self.lr * (g_bb_b * meta_bb - self.wd * lyr.b_branch))

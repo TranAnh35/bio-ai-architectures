@@ -612,8 +612,6 @@ class TripartiteGraphSequenceRunner:
                     int(lyr.e_alpha.data_ptr()),
                     int(lyr.x_filt_c.data_ptr()),
                     int(lyr.h_filt_c.data_ptr()),
-                    int(lyr.a_bar.data_ptr()),
-                    int(lyr.m_bar.data_ptr()),
                 )
             )
             if lyr.astrocyte is not None:

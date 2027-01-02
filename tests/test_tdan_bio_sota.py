@@ -1,13 +1,14 @@
-"""Verification Suite for Presynaptic Predictive Surprise + Tripartite Plasticity Gate & Bio-AI SOTA Baselines.
+"""Verification Suite for 2020-2026 Peer-Reviewed Bio-AI SOTA Baselines (1-Layer & 2-Layer Parity).
 
-Verifies:
-  1. Presynaptic Pattern Innovation (`a_bar`, `m_bar` in `src/tdan/core.py`):
-     - Stays quiet during stationary background (eliminates DC saturation) AND fires a strong
-       unsupervised Ca2+ transient on constant-norm polarity/channel rule flips.
-     - Preserves exact `0.0` drift on all-False `valid_mask_f`.
-  2. All 5 peer-reviewed Bio-AI SOTA baselines (2020-2026) in `src/tdan/baselines/bio_sota_models.py`:
-     - Match `TripartiteRecurrentNet` parameter count within `<= 5%` for BOTH 1-layer and 2-layer stacks.
-     - Produce finite forward/backward updates (and `AdaptiveLSNN` actively spikes and learns locally).
+Verifies all 5 Bio-AI SOTA baselines in `src/tdan/baselines/bio_sota_models.py`:
+  1. `KozachkovAstrocyteNet` (PNAS 2023 / NMI 2025) — 1-layer & 2-layer
+  2. `CfCLiquidNet` (Hasani et al., NMI 2022) — 1-layer & 2-layer
+  3. `AdaptiveLSNN` (Bellec et al., Nat. Comm. 2020) — 1-layer local e-prop spiking
+  4. `DendriticTemporalSNN` (Zheng et al., Nat. Comm. 2024) — 1-layer & 2-layer
+  5. `SynapticIntelligenceGRU` (Zenke et al., ICML 2017) — online path-integral continual learning
+
+Checks `<= 5%` parameter parity vs `TripartiteRecurrentNet` on both 1-layer and 2-layer stacks,
+non-strawman active spiking + local learning on `AdaptiveLSNN`, and finite SI consolidation.
 """
 
 from __future__ import annotations
@@ -24,43 +25,6 @@ from src.tdan.baselines.bio_sota_models import (
 )
 from src.tdan.baselines.scaled_models import match_scaled_width
 from src.tdan.core import TripartiteRecurrentNet
-
-
-def test_presynaptic_predictive_surprise_cures_dc_and_detects_rule_flip() -> None:
-    torch.manual_seed(7)
-    net = TripartiteRecurrentNet(d_in=16, hidden_dims=(32,), d_out=4, branch_fan_in=16, seed=7)
-    net.eval()
-    net.reset_state(1)
-    lyr = net.layers[0]
-    assert lyr.astrocyte is not None
-
-    # 1. Exact 0.0 drift of a_bar, m_bar, ca, ref on all-False valid_mask_f
-    x_rand = torch.randn((1, 16))
-    net.forward_step(x_rand, valid_mask_f=torch.zeros(1), save_cache=False, use_triton=False)
-    assert float(lyr.a_bar.abs().max()) == 0.0
-    assert float(lyr.m_bar.abs().max()) == 0.0
-    assert float(lyr.astrocyte.ca.abs().max()) == 0.0
-
-    # 2. Stationary AR(1) background (t < 150) followed by constant-norm polarity+channel rule flip (t >= 150)
-    g = torch.Generator().manual_seed(11)
-    base = torch.zeros((220, 16))
-    for t in range(1, 220):
-        base[t] = 0.90 * base[t - 1] + 0.43 * torch.randn(16, generator=g)
-    perm = torch.randperm(16, generator=g)
-    x_seq = base.clone()
-    x_seq[150:] = -base[150:, perm]
-
-    ca_hist = []
-    for t in range(220):
-        net.forward_step(x_seq[t : t + 1], save_cache=False, use_triton=False)
-        ca_hist.append(lyr.astrocyte.ca[0].clone())
-    ca_mat = torch.stack(ca_hist, dim=0)  # [220, 6]
-    bg_a0 = float(ca_mat[40:150, 0].mean().item())
-    flip_peak_a0 = float(ca_mat[150:165, 0].max().item())
-    assert bg_a0 < 0.25, f"Background Ca2+ still DC-saturated: bg_a0={bg_a0:.4f}"
-    assert flip_peak_a0 > bg_a0 + 0.15, (
-        f"Presynaptic surprise failed to fire on constant-norm rule flip: bg={bg_a0:.4f}, peak={flip_peak_a0:.4f}"
-    )
 
 
 def test_bio_sota_baselines_param_parity_1layer_and_2layer_and_learning() -> None:
