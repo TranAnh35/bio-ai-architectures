@@ -4,7 +4,6 @@ import Mathlib.Analysis.Calculus.Deriv.Pow
 import Mathlib.Analysis.Calculus.Deriv.Inv
 import Mathlib.Algebra.Order.BigOperators.Group.Finset
 import Mathlib.Tactic
-import TDAN.DendriteExpressivity
 
 /-!
 # TDAN `ADR-009` Formal Certification: Zero-Magic-Number Canonical Core
@@ -510,6 +509,48 @@ lemma resDendrite_zero_odd_unit_slope :
     have hdiv := hnum.div hden (by norm_num)
     convert hdiv using 1
     ring
+
+/-- Strict separation of Boolean XOR (`(0,0), (1,1)` on one side of `τ`; `(1,0), (0,1)` on the other). -/
+def SeparatesXOR (g : ℝ → ℝ → ℝ) (τ : ℝ) : Prop :=
+  (g 0 0 < τ ∧ g 1 1 < τ ∧ τ < g 1 0 ∧ τ < g 0 1) ∨
+  (τ < g 0 0 ∧ τ < g 1 1 ∧ g 1 0 < τ ∧ g 0 1 < τ)
+
+/-- No monotone or antitone point neuron `f(w₁ x₁ + w₂ x₂ + b)` can strictly separate Boolean XOR. -/
+theorem monotone_point_neuron_cannot_solve_xor
+    (f : ℝ → ℝ) (hf : Monotone f ∨ Antitone f) (w₁ w₂ b τ : ℝ) :
+    ¬ SeparatesXOR (fun x₁ x₂ => f (w₁ * x₁ + w₂ * x₂ + b)) τ := by
+  intro hsep
+  have hquad : ∀ (m : ℝ → ℝ) (t : ℝ), Monotone m →
+      ¬ ((m b < t ∧ m (w₁ + w₂ + b) < t ∧ t < m (w₁ + b) ∧ t < m (w₂ + b)) ∨
+         (t < m b ∧ t < m (w₁ + w₂ + b) ∧ m (w₁ + b) < t ∧ m (w₂ + b) < t)) := by
+    intro m t hm h
+    rcases h with ⟨h00, h11, h10, h01⟩ | ⟨h00, h11, h10, h01⟩
+    · rcases le_total w₁ 0 with hw1 | hw1
+      · have : m (w₁ + b) ≤ m b := hm (by linarith)
+        linarith
+      · have : m (w₂ + b) ≤ m (w₁ + w₂ + b) := hm (by linarith)
+        linarith
+    · rcases le_total w₁ 0 with hw1 | hw1
+      · have : m (w₁ + w₂ + b) ≤ m (w₂ + b) := hm (by linarith)
+        linarith
+      · have : m b ≤ m (w₁ + b) := hm (by linarith)
+        linarith
+  have hsimp : SeparatesXOR (fun x₁ x₂ => f (w₁ * x₁ + w₂ * x₂ + b)) τ ↔
+      ((f b < τ ∧ f (w₁ + w₂ + b) < τ ∧ τ < f (w₁ + b) ∧ τ < f (w₂ + b)) ∨
+       (τ < f b ∧ τ < f (w₁ + w₂ + b) ∧ f (w₁ + b) < τ ∧ f (w₂ + b) < τ)) := by
+    unfold SeparatesXOR
+    ring_nf
+  rw [hsimp] at hsep
+  rcases hf with hm | ha
+  · exact hquad f τ hm hsep
+  · have hm_neg : Monotone (fun z => -f z) := fun a c hac => neg_le_neg (ha hac)
+    have hsep_neg :
+        ((-f b < -τ ∧ -f (w₁ + w₂ + b) < -τ ∧ -τ < -f (w₁ + b) ∧ -τ < -f (w₂ + b)) ∨
+         (-τ < -f b ∧ -τ < -f (w₁ + w₂ + b) ∧ -f (w₁ + b) < -τ ∧ -f (w₂ + b) < -τ)) := by
+      rcases hsep with ⟨h1, h2, h3, h4⟩ | ⟨h1, h2, h3, h4⟩
+      · exact Or.inr ⟨by linarith, by linarith, by linarith, by linarith⟩
+      · exact Or.inl ⟨by linarith, by linarith, by linarith, by linarith⟩
+    exact hquad (fun z => -f z) (-τ) hm_neg hsep_neg
 
 /-- A single 3-parameter Dale-compliant (`w₁ = w₂ = 1 > 0, b = 0`) unit-slope resonant dendrite solves XOR. -/
 theorem single_resDendrite_solves_xor_dale :

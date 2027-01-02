@@ -1,7 +1,7 @@
 # Đặc Tả Triển Khai Kiến Trúc TDAN (`src/tdan/`)
 **Tripartite Dendrite–Astrocyte Network với Động Lực Ca²⁺ Hưng Phấn & Học Cục Bộ 3 Nhân Tố**
 
-> **Trạng thái:** `TDAN v1.0 (tdan-v1.0 @ 1878239, Gates 0–7 PASS) — PHASE 2 (tdan-phase2 @ 4353893, Gates 8–12 PASS) — BRANCH feat/asymmetric-li-rinzel-kernel: PHASE 3 (GATES 13–15 PASS — Task 14 ADR-006 L2 retained, Task 15 ADR-007; Tasks 16–17 PENDING)`  
+> **Trạng thái:** `TDAN v1.0 (tdan-v1.0 @ 1878239, Gates 0–7 PASS) — PHASE 2 (tdan-phase2 @ 4353893, Gates 8–12 PASS) — PHASE 3 (Gates 13–17 PASS) — ADR-009 ZERO-MAGIC-NUMBER CANONICAL CORE ACTIVE (feat/dual-compartment-scale: core.py + Triton/CUDA-Graph + 2-Tier 6-Arena Suite + Lean 4 Theorems 7–8)`  
 > **Quản lý phiên bản:** Kiến trúc sạch duy nhất trong `src/tdan/`. Mọi nghiên cứu/kiến trúc trước đó (`MGDAN`, `SDAS`) được lưu trong lịch sử Git/GitHub, không giữ thư mục đóng băng trong working tree và tuyệt đối không đặt hậu tố phiên bản (`_v2`, `_new`, `_old`) cho file/thư mục/class.  
 > **Quy ước chống trôi:** Mọi task phải tuân thủ 6 nguyên tắc trong `AGENTS.md` và vượt qua **Go/No-Go Gate** cứng trước khi mở khóa task tiếp theo. **Cấm sửa tiêu chí Pass/Fail sau khi đã chạy thực nghiệm.**
 
