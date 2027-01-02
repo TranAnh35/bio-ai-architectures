@@ -109,7 +109,7 @@ def extract_real_eeg_trajectories(
     # 1. CHB-MIT 65h seizure-containing test record
     ch_ckpt = best_dir / "chbmit__TDAN_Full__seed0_best.pt"
     if ch_ckpt.is_file():
-        cohort = load_chbmit_cohort(data_dir=data_root / "chbmit")
+        cohort = load_chbmit_cohort(cache_dir=str(data_root / "chbmit"))
         te_recs = cohort["test_records"]
         # Pick the test record with the most seizure seconds for clearest pre-ictal/ictal visualization
         best_rec = max(te_recs, key=lambda r: int(r["y"].sum().item()))
@@ -119,7 +119,7 @@ def extract_real_eeg_trajectories(
         net.load_state_dict(torch.load(ch_ckpt, map_location="cpu", weights_only=False))
         traj = extract_mechanistic_trajectories(net, best_rec["x"], best_rec["y"], device=device)
         assert net.layers[0].astrocyte is not None
-        traj["record_id"] = str(best_rec.get("record_id", "chbmit_test_seizure"))
+        traj["record_id"] = str(best_rec.get("filename", best_rec.get("record_id", "chbmit_test_seizure")))
         traj["seizure_seconds"] = int(best_rec["y"].sum().item())
         traj["astrocyte_params"] = summarize_canonical_astrocyte_diagnostics(net.layers[0].astrocyte)
         out["chbmit"] = traj

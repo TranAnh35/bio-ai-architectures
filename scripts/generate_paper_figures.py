@@ -71,22 +71,31 @@ def plot_fig1_pharmacology(pharm: Dict[str, Any], out_dir: Path) -> None:
     ip3 = pharm["ip3r2_ko"]
     dapv = pharm["d_apv"]
     labels = ["Intact", "IP3R2-KO\n(θ→∞)", "D-APV\n(Monotone)"]
-    ctx_m = [_mean_sd(ip3["ctx_intact"])[0], _mean_sd(ip3["ctx_ko"])[0], np.nan]
-    ctx_s = [_mean_sd(ip3["ctx_intact"])[1], _mean_sd(ip3["ctx_ko"])[1], 0.0]
+    ctx_m = [
+        _mean_sd(ip3["ctx_intact"])[0],
+        _mean_sd(ip3["ctx_ko"])[0],
+        _mean_sd(dapv["ca_wave_preservation_ratio"])[0],
+    ]
+    ctx_s = [
+        _mean_sd(ip3["ctx_intact"])[1],
+        _mean_sd(ip3["ctx_ko"])[1],
+        _mean_sd(dapv["ca_wave_preservation_ratio"])[1],
+    ]
     xor_m = [_mean_sd(ip3["xor_intact"])[0], _mean_sd(ip3["xor_ko"])[0], _mean_sd(dapv["xor_dapv"])[0]]
     xor_s = [_mean_sd(ip3["xor_intact"])[1], _mean_sd(ip3["xor_ko"])[1], _mean_sd(dapv["xor_dapv"])[1]]
 
     x = np.arange(3)
     w = 0.34
     ax.bar(x[:2] - w / 2, ctx_m[:2], w, yerr=ctx_s[:2], capsize=3, color="#1f77b4", label="Context Reversal")
+    ax.bar(x[2] - w / 2, ctx_m[2], w, yerr=ctx_s[2], capsize=3, color="#2ca02c", label="Ca²⁺ Wave Preserved")
     ax.bar(x + w / 2, xor_m, w, yerr=xor_s, capsize=3, color="#ff7f0e", label="1-Neuron XOR")
     ax.axhline(0.5, color="gray", ls="--", lw=0.8)
     ax.set_xticks(x)
     ax.set_xticklabels(labels)
-    ax.set_ylim(0.0, 1.15)
-    ax.set_ylabel("Accuracy")
+    ax.set_ylim(0.0, 1.32)
+    ax.set_ylabel("Accuracy / Ratio")
     ax.set_title("A. Double Dissociation (5 seeds)")
-    ax.legend(loc="lower left")
+    ax.legend(loc="upper center", ncol=1, fontsize=7.5)
 
     # Panel B: Cx43 Carbenoxolone Block (Trapping at a=0 vs Distal Wave Attenuation)
     ax = axes[1]
@@ -99,7 +108,7 @@ def plot_fig1_pharmacology(pharm: Dict[str, Any], out_dir: Path) -> None:
     ax.bar(x2 - w / 2, [a0_i, ds_i], w, yerr=[a0_is, ds_is], capsize=3, color="#2ca02c", label="Intact Cx43")
     ax.bar(x2 + w / 2, [a0_b, ds_b], w, yerr=[a0_bs, ds_bs], capsize=3, color="#d62728", label="Cx43 Block (κ→0)")
     ax.set_xticks(x2)
-    ax.set_xticklabels(["Stimulated\nMicrodomain (a=0)", "Distal Soma\nWave (a=1..5)"])
+    ax.set_xticklabels(["Stimulated\nMicrodomain (a=0)", "Distal Soma\nWave (a=1..3)"])
     ax.set_ylabel("Peak Ca²⁺ Concentration")
     ax.set_title(f"B. Cx43 Block (-{cx['distal_attenuation_pct']:.1f}% distal)")
     ax.legend(loc="upper right")
@@ -179,6 +188,16 @@ def plot_fig2_sleep_continual(
 
     # Panel B: Forgetting (BWT) vs Avg F1 scatter
     ax = axes[1]
+    lbl_offsets = {
+        "TDAN_Full": (6, 4),
+        "TDAN_wo_Astro": (6, 6),
+        "TDAN_Point_LocalOnly": (-78, -10),
+        "TDAN_LinearEMA_Astro": (7, -2),
+        "TDAN_wo_Dendrite": (6, -12),
+        "SmallGRU": (6, 4),
+        "EPropRSNN": (6, 4),
+        "DenseMLP": (6, 4),
+    }
     for m, col in zip(present, colors):
         bwts = [r["bwt"] for r in sc[m].values()]
         f1s = [r["avg_f1"] for r in sc[m].values()]
@@ -186,9 +205,10 @@ def plot_fig2_sleep_continual(
         fm, fs = _mean_sd(f1s)
         marker = "*" if m == "TDAN_Full" else ("o" if m.startswith("TDAN_") else "s")
         sz = 180 if m == "TDAN_Full" else 65
-        ax.errorbar(bm, fm, xerr=bs, yerr=fs, fmt="none", ecolor=col, alpha=0.5, lw=1.0)
+        ax.errorbar(bm, fm, xerr=bs, yerr=fs, fmt="none", ecolor=col, alpha=0.45, lw=1.0)
         ax.scatter(bm, fm, s=sz, c=col, marker=marker, edgecolors="black", lw=0.6, zorder=4)
-        ax.annotate(m.replace("TDAN_", ""), (bm, fm), textcoords="offset points", xytext=(4, 3), fontsize=7.5)
+        dx, dy = lbl_offsets.get(m, (5, 3))
+        ax.annotate(m.replace("TDAN_", ""), (bm, fm), textcoords="offset points", xytext=(dx, dy), fontsize=7.5)
     inter_txt = ""
     if pstats and "sleep_continual" in pstats and "interaction_2x2_vs_zero" in pstats["sleep_continual"]:
         it = pstats["sleep_continual"]["interaction_2x2_vs_zero"]
@@ -197,25 +217,22 @@ def plot_fig2_sleep_continual(
     ax.set_ylabel("Continual Avg Macro-F1")
     ax.set_title(f"B. Anti-Forgetting Frontier{inter_txt}")
 
-    # Panel C: Mechanistic Trajectory (Phase A vs Flipped Phase B)
+    # Panel C: Mechanistic Radial Hierarchy (6 Territories a=0..5 during real Sleep-EDF night)
     ax = axes[2]
     if trajs and "sleep_continual" in trajs:
         pa = trajs["sleep_continual"]["phase_a_night"]
-        pb = trajs["sleep_continual"]["phase_b_flipped_night"]
         ta = np.asarray(pa["t_indices"]) / max(1, pa["t_len"])
-        tb = np.asarray(pb["t_indices"]) / max(1, pb["t_len"])
-        ca_a = np.asarray(pa["ca_sub"]).mean(axis=1)
-        rf_a = np.asarray(pa["ref_sub"]).mean(axis=1)
-        ca_b = np.asarray(pb["ca_sub"]).mean(axis=1)
-        rf_b = np.asarray(pb["ref_sub"]).mean(axis=1)
-        ax.plot(ta, ca_a, color="#1f77b4", lw=1.3, label="Phase A: mean Ca²⁺")
-        ax.plot(ta, rf_a, color="#1f77b4", lw=1.1, ls="--", label="Phase A: mean Ref r")
-        ax.plot(tb, ca_b, color="#d62728", lw=1.3, alpha=0.85, label="Phase B (Flip): mean Ca²⁺")
-        ax.plot(tb, rf_b, color="#d62728", lw=1.1, ls="--", alpha=0.85, label="Phase B (Flip): mean Ref r")
-        ax.set_xlabel("Normalized Night Progression")
+        ca_arr = np.asarray(pa["ca_sub"])
+        rf_arr = np.asarray(pa["ref_sub"])
+        ax.plot(ta, ca_arr[:, 0], color="#1f77b4", lw=1.3, label="Ca²⁺ Periph (a=0)")
+        ax.plot(ta, ca_arr[:, 2], color="#2ca02c", lw=1.2, label="Ca²⁺ Mid (a=2)")
+        ax.plot(ta, ca_arr[:, -1], color="#9467bd", lw=1.3, label="Ca²⁺ Soma (a=5)")
+        ax.plot(ta, rf_arr[:, 0], color="#1f77b4", lw=1.0, ls="--", alpha=0.8, label="Ref r (a=0)")
+        ax.plot(ta, rf_arr[:, -1], color="#9467bd", lw=1.0, ls="--", alpha=0.8, label="Ref r (a=5)")
+        ax.set_xlabel("Normalized Night Progression (SC4141)")
         ax.set_ylabel("Astrocyte State [0, 1]")
-        ax.set_title("C. Live eval() (c, r) Regime Separation")
-        ax.legend(loc="best", fontsize=7.5)
+        ax.set_title("C. Learned Multi-Timescale (c, r) Hierarchy")
+        ax.legend(loc="center right", fontsize=7.2)
     else:
         ax.text(0.5, 0.5, "Trajectories unavailable", ha="center", va="center")
 
@@ -260,23 +277,32 @@ def plot_fig3_chbmit(
     n_seeds = len(next(iter(ch.values())))
     ax.set_title(f"A. CHB-MIT 65h AUPRC–VRAM Pareto ({n_seeds} seeds)")
 
-    # Panel B: Live vs Frozen eval() Ca2+ FAR/h & AUPRC
+    # Panel B: Live vs Frozen eval() Ca2+ FAR/h & AUPRC (non-negative FAR axis + per-seed points)
     ax = axes[1]
     full_runs = list(ch["TDAN_Full"].values())
-    live_prc, live_prc_s = _mean_sd([r["test_auprc"] for r in full_runs])
-    frz_prc, frz_prc_s = _mean_sd([r.get("wo_eval_ca_auprc", r["test_auprc"]) for r in full_runs])
-    live_far, live_far_s = _mean_sd([r["test_far_h"] for r in full_runs])
-    frz_far, frz_far_s = _mean_sd([r.get("wo_eval_ca_far_h", r["test_far_h"]) for r in full_runs])
+    live_prc_vals = [r["test_auprc"] for r in full_runs]
+    frz_prc_vals = [r.get("wo_eval_ca_auprc", r["test_auprc"]) for r in full_runs]
+    live_far_vals = [r["test_far_h"] for r in full_runs]
+    frz_far_vals = [r.get("wo_eval_ca_far_h", r["test_far_h"]) for r in full_runs]
+    live_prc, live_prc_s = _mean_sd(live_prc_vals)
+    frz_prc, frz_prc_s = _mean_sd(frz_prc_vals)
+    live_far, _ = _mean_sd(live_far_vals)
+    frz_far, _ = _mean_sd(frz_far_vals)
     ax2 = ax.twinx()
     ax2.spines["top"].set_visible(False)
     x = np.arange(2)
     w = 0.34
     ax.bar(x - w / 2, [live_prc, frz_prc], w, yerr=[live_prc_s, frz_prc_s], capsize=3, color="#1f77b4", label="AUPRC (↑)")
-    ax2.bar(x + w / 2, [live_far, frz_far], w, yerr=[live_far_s, frz_far_s], capsize=3, color="#d62728", alpha=0.8, label="FAR/h (↓)")
+    ax2.bar(x + w / 2, [live_far, frz_far], w, color="#d62728", alpha=0.75, label="Mean FAR/h (↓)")
+    jitter = np.linspace(-0.07, 0.07, len(live_far_vals))
+    ax2.scatter(0 + w / 2 + jitter, live_far_vals, color="#7f0000", s=18, zorder=5)
+    ax2.scatter(1 + w / 2 + jitter, frz_far_vals, color="#7f0000", s=18, zorder=5)
+    ax.set_ylim(0.0, 0.44)
+    ax2.set_ylim(0.0, max(max(frz_far_vals) * 1.15, 2.5))
     ax.set_xticks(x)
     ax.set_xticklabels(["Live eval()\nCa²⁺ ON", "Frozen eval()\nCa²⁺ OFF"])
     ax.set_ylabel("Test AUPRC", color="#1f77b4")
-    ax2.set_ylabel("False Alarm Rate (FAR/h)", color="#d62728")
+    ax2.set_ylabel("False Alarm Rate (FAR/h, dots=seeds)", color="#d62728")
     ax.set_title("B. Causal Role of Live eval() Ca²⁺")
 
     # Panel C: Real Pre-ictal & Ictal (ca, ref, prob_live vs prob_frozen)
@@ -290,18 +316,41 @@ def plot_fig3_chbmit(
         p_live = np.asarray(tr["prob_live_sub"], dtype=float)
         p_frz = np.asarray(tr["prob_frozen_sub"], dtype=float)
 
-        # Highlight ground-truth seizure window
-        seiz_idx = np.where(lbl == 1)[0]
-        if seiz_idx.size > 0:
-            ax.axvspan(t_min[seiz_idx[0]], t_min[seiz_idx[-1]], color="#ff9896", alpha=0.35, label="Seizure (Ictal)")
-        ax.plot(t_min, ca[:, 0], color="#1f77b4", lw=1.2, label="Peripheral Ca²⁺ (a=0)")
+        # Highlight each individual contiguous ground-truth seizure bout accurately
+        in_seiz = False
+        b_start = 0
+        labeled_seiz = False
+        for i in range(len(lbl)):
+            if lbl[i] == 1 and not in_seiz:
+                in_seiz = True
+                b_start = i
+            elif lbl[i] == 0 and in_seiz:
+                ax.axvspan(
+                    t_min[b_start],
+                    t_min[i],
+                    color="#ff9896",
+                    alpha=0.55,
+                    label=(None if labeled_seiz else "Seizure Bout"),
+                )
+                labeled_seiz = True
+                in_seiz = False
+        if in_seiz:
+            ax.axvspan(
+                t_min[b_start],
+                t_min[-1],
+                color="#ff9896",
+                alpha=0.55,
+                label=(None if labeled_seiz else "Seizure Bout"),
+            )
+        ax.plot(t_min, ca[:, 0], color="#1f77b4", lw=1.2, label="Periph Ca²⁺ (a=0)")
         ax.plot(t_min, rf[:, -1], color="#2ca02c", lw=1.2, ls="--", label="Soma Ref r (a=5)")
-        ax.plot(t_min, p_live, color="#111111", lw=1.1, alpha=0.85, label="P(seiz) Live")
-        ax.plot(t_min, p_frz, color="#d62728", lw=0.9, ls=":", alpha=0.85, label="P(seiz) Frozen")
+        ax.plot(t_min, p_live, color="#111111", lw=1.2, label="P(seiz) Live")
+        ax.plot(t_min, p_frz, color="#d62728", lw=0.85, ls=":", alpha=0.85, label="P(seiz) Frozen")
+        ax.set_ylim(-0.02, 1.24)
         ax.set_xlabel("Recording Time (minutes)")
         ax.set_ylabel("State / Probability [0, 1]")
         ax.set_title(f"C. Real Clinical EEG ({tr.get('record_id', 'CHB-MIT')})")
-        ax.legend(loc="upper right", fontsize=7.0)
+        ax.legend(loc="upper center", ncol=3, fontsize=6.6)
     else:
         ax.text(0.5, 0.5, "Trajectories unavailable", ha="center", va="center")
 
@@ -353,8 +402,8 @@ def plot_fig4_tier2_and_duss(
         lr_d = bd["LiRinzel_Astrocyte6"]["0"]
         em_d = bd["LinearEMA_Astrocyte6"]["0"]
         cats = ["Comb r\n(↑)", "Opto r\n(↑)", "DesMAE\n(↓)", "Worst Null\n(≤0.05)"]
-        v_lr = [lr_d["r_comb"], lr_d["r_opto"], lr_d["desens_mae"], lr_d["anti_tautology_worst_null"]]
-        v_em = [em_d["r_comb"], em_d["r_opto"], em_d["desens_mae"], em_d["anti_tautology_worst_null"]]
+        v_lr = [lr_d["r_comb"], lr_d["r_opto"], lr_d["des_mae_opto"], lr_d["worst_null_gain"]]
+        v_em = [em_d["r_comb"], em_d["r_opto"], em_d["des_mae_opto"], em_d["worst_null_gain"]]
         x2 = np.arange(len(cats))
         w2 = 0.34
         ax.bar(x2 - w2 / 2, v_lr, w2, color="#1f77b4", label="CanonicalAstrocyte (0-fit, L2)")
